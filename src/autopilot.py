@@ -174,15 +174,20 @@ def run_channel(channel) -> list[str]:
                 ai_studio.seo_audit(channel)
                 audits = ai_studio.latest(channel.id, "seo_audit")
                 notes.append(f"[autopilot] {channel.id}: weekly SEO audit done")
-            if audits and _done_today(channel.id, "topic") == 0:
+            from .guardian import _topics_allowed, propose
+
+            # Story Bot Studio (the owner's choice, 2026-12-02): a topic is only
+            # suggested, and goes into the bank when the owner approves it
+            # (Guardian action, Telegram buttons); never on fact-checked or news channels.
+            if audits and _done_today(channel.id, "topic") == 0 and _topics_allowed(channel):
                 used = {r["title"] for r in recent_log(channel.id, 500) if r["kind"] == "topic"}
                 topic = next((t for t in audits[0]["result"].get("topics") or [] if t.get("title") not in used), None)
                 if topic:
-                    from .genre_topics import generate_from_prompt
-
-                    key = generate_from_prompt(channel, f"{topic['title']}. Open with this hook: {topic.get('hook', '')}")
-                    _log(channel.id, "topic", key, topic["title"], f"SEO topic added to the bank: {key}")
-                    notes.append(f"[autopilot] {channel.id}: SEO topic added -> {topic['title']}")
+                    propose(f"seo-topic:{channel.id}:{topic['title'][:80]}", "add_topic", channel.id,
+                            f"{channel.name}: {topic['title']}",
+                            {"title": topic["title"], "hook": topic.get("hook", ""), "reason": "SEO Expert audit"})
+                    _log(channel.id, "topic", "", topic["title"], "SEO topic suggested (waits for approval)")
+                    notes.append(f"[autopilot] {channel.id}: SEO topic suggested -> {topic['title']}")
         except Exception as exc:
             notes.append(f"[autopilot] {channel.id}: SEO topics skipped: {str(exc)[:150]}")
 
@@ -191,7 +196,10 @@ def run_channel(channel) -> list[str]:
 
         # First the health check: a frame, a Shorts-shelf frame or someone
         # else's card on a video is fixed before anything is redesigned.
-        if thumbnail_upload_allowed(channel.id):
+        # The health fixes are thumbnail_audit's job in Story Bot Studio (its own
+        # daily step, 3 a channel); doing them here too would spend the same
+        # per-channel thumbnail limit twice.
+        if thumbnail_upload_allowed(channel.id) and os.getenv("AUTOPILOT_THUMB_HEALTH", "off") == "on":
             try:
                 counts = ai_studio.check_thumbnails(channel)
                 fixed = ai_studio.fix_all_thumbnails(channel, limit=3)

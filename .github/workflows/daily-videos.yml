@@ -205,6 +205,15 @@ jobs:
         continue-on-error: true
         run: python -m src.cli thumbnail-backfill
 
+      # SEO Expert and Thumbnail Studio on autopilot (copied from the Chronovanta
+      # bot): once a day per channel the weakest older videos get new titles,
+      # tags and descriptions and one a new card; every change is measured a
+      # week later (src/autopilot.py). Topics are only suggested (Guardian).
+      - name: SEO and thumbnail autopilot
+        if: ${{ always() && env.UPLOAD != 'false' }}
+        continue-on-error: true
+        run: python -m src.cli autopilot
+
       # The Channel Guardian looks at every channel like a person on duty
       # (src/guardian.py): findings, one retry, comment drafts, topic ideas.
       - name: Channel Guardian

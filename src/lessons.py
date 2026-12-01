@@ -59,3 +59,21 @@ def load_lesson_for(channel, topic_key: str) -> Lesson:
     if topic_key not in lessons:
         raise ValueError(f"Unknown {channel.genre} topic '{topic_key}'.")
     return _lesson_from_raw(topic_key, lessons[topic_key])
+
+
+# ---- copied from the Chronovanta bot (2026-12-02)
+def _strip_filler(text: str) -> str:
+    """Drop the stock padding sentences older scripts carry (video_qa.TEMPLATE_PHRASES).
+
+    Scripts written before the padding was removed are still in the topic banks;
+    without this every one of them would render for 40 minutes and then be
+    blocked by Video QA."""
+    import re
+
+    from .video_qa import TEMPLATE_PHRASES
+
+    if not text:
+        return text
+    sentences = re.split(r"(?<=[.!?])\s+", str(text))
+    kept = [s for s in sentences if not any(p in s.lower() for p in TEMPLATE_PHRASES)]
+    return " ".join(kept).strip() if kept else str(text)
