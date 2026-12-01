@@ -440,6 +440,17 @@ def _scene_clip(scene: Scene, duration: float, output_path: Path, run_dir: Path,
 
     if not stock_video_enabled(channel):
         return None
+    from .video_qa import no_stock_scenes
+
+    try:
+        number = int(output_path.stem.rsplit("_", 1)[-1])
+    except ValueError:
+        number = 0
+    if number in no_stock_scenes(run_dir):
+        # The QA gate found this scene's footage unrelated to its line; the
+        # re-edit shows a picture made from the line instead (prompt 2).
+        print(f"[video] {output_path.stem}: re-edit, the scene's own picture instead of stock")
+        return None
     clip_path = run_dir / f"clip_{output_path.stem}.mp4"
     if clip_path.exists() and clip_path.stat().st_size > 100_000:
         return clip_path
@@ -1088,6 +1099,32 @@ def add_end_screen(video_path: Path, run_dir: Path, seconds: float = END_SCREEN_
     return video_path
 
 
+def _write_scene_timings(lesson: Lesson, run_dir: Path, holds: list[float], audio_path: Path) -> None:
+    """scene_timings.json: where each scene really starts in the final video.
+
+    The crossfade join and the plain join both keep every scene on screen for
+    its `hold`, and the preview montage keeps the video's length, so the starts
+    are the running sum of the holds. Used by the QA gate (storyboard) and for
+    YouTube chapters (video_qa.py, 2026-12-02).
+    """
+    import json
+
+    try:
+        count = max(1, len(lesson.scenes))
+        if not holds:
+            total = max(2.5 * count, _audio_duration(audio_path))
+            holds = [total / count] * count
+        start, rows = 0.0, []
+        for index, (scene, hold) in enumerate(zip(lesson.scenes, holds), start=1):
+            rows.append({"scene": index, "start": round(start, 2), "end": round(start + hold, 2),
+                         "label": scene.label, "line": scene.line})
+            start += hold
+        (run_dir / "scene_timings.json").write_text(json.dumps(rows, ensure_ascii=False, indent=1),
+                                                    encoding="utf-8")
+    except Exception as exc:
+        print(f"[video] scene timings not written ({exc})")
+
+
 def _render_and_join(lesson: Lesson, audio_path: Path, output_path: Path, run_dir: Path, scene_audio_paths: list[Path] | None = None, channel=None, scene_marks: list | None = None, content_type: str = "short", reuse_from: Path | None = None) -> Path:
     """Render the lesson. With `reuse_from` (an earlier run folder), each scene
     takes that run's picture and stock clip instead of making new ones; used
@@ -1109,6 +1146,8 @@ def _render_and_join(lesson: Lesson, audio_path: Path, output_path: Path, run_di
     if settings.enable_transitions and len(holds) > 1:
         # Never let a transition eat more than a third of the shortest scene.
         transition = max(0.0, min(settings.transition_seconds, min(holds) * 0.35))
+
+    _write_scene_timings(lesson, run_dir, holds, audio_path)
 
     scene_files = []
     for index, scene in enumerate(lesson.scenes, start=1):

@@ -740,6 +740,13 @@ def publish_video(video_id: int, platform: str, channel_id: str | None = None,
         row = {**dict(row), "video_path": str(video_override or row["video_path"]),
                "title": title_override or row["title"]}
     path = Path(row["video_path"])
+    # QA gate (video_qa.py): every cross-post goes through here, and a blocked
+    # video is never posted anywhere.
+    from .video_qa import blocked_reason
+
+    blocked = blocked_reason(video_id, Path(str(row["video_path"])).parent)
+    if blocked:
+        raise RuntimeError(f"Not posted: {blocked}")
     if not path.exists():
         raise RuntimeError("Local video file is missing; restore it from Drive first.")
     platform = platform.lower()

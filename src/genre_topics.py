@@ -666,6 +666,27 @@ def lengthen_script(draft: dict, scenes: int, long_form: bool) -> dict | None:
 _PART_SCENES = 24
 
 
+def _repeats_earlier(rows: list, earlier: list) -> str | None:
+    """Why a new part is not new: a sentence of it is already in an earlier part.
+
+    Found by the QA gate (2026-12-02): Ain's 65-scene videos had scenes 44-45
+    written again word for word as scenes 50-51 by the next part.
+    """
+    def keys(line: str) -> list[str]:
+        out = []
+        for sentence in re.split(r"(?<=[.!?۔])\s+", str(line or "")):
+            key = " ".join(re.sub(r"[^\w\s]", " ", sentence.lower()).split())
+            if len(key.split()) >= 6:
+                out.append(key)
+        return out
+
+    seen = {key for row in earlier for key in keys(row.get("line"))}
+    for number, row in enumerate(rows, start=1):
+        if any(key in seen for key in keys(row.get("line"))):
+            return f"scene {number} of this part repeats an earlier scene word for word"
+    return None
+
+
 def _long_script_in_parts(prompt: str, scenes: int) -> dict:
     """One continuous long script from several answers of about 18 scenes each.
 
@@ -706,6 +727,8 @@ def _long_script_in_parts(prompt: str, scenes: int) -> dict:
                 if longer is not None:
                     answer, problem = longer, None
             rows = [row for row in answer.get("scenes") or [] if str(row.get("line") or "").strip()]
+            if not problem:
+                problem = _repeats_earlier(rows, merged["scenes"])
             if not problem:
                 break
             print(f"[script] part {index}/{parts} try {attempt + 1} not whole ({problem})")

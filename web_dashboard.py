@@ -770,6 +770,65 @@ def telegram_connect_route():
     return redirect(url_for("home", channel=ch.id) + "#connections")
 
 
+QA_PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Video QA</title><style>
+body{font-family:system-ui,Segoe UI,sans-serif;background:#0f1320;color:#e6e9f2;margin:0;padding:18px}
+a{color:#8fb3ff}h1{font-size:20px;margin:0 0 4px}.muted{color:#98a0b5;font-size:13px}
+.chip{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;font-weight:600;margin-right:4px}
+.pass{background:#12331f;color:#7be0a0}.held{background:#3a2f12;color:#ffd27a}.blocked{background:#331617;color:#ff8f8f}
+.critical{background:#331617;color:#ff8f8f}.review{background:#3a2f12;color:#ffd27a}.major{background:#3a2412;color:#ffb27a}.minor{background:#1f2638;color:#b5bdd3}
+table{border-collapse:collapse;width:100%;margin:10px 0 22px;font-size:13px}td,th{border-bottom:1px solid #262d40;padding:6px 8px;text-align:left;vertical-align:top}
+th{color:#98a0b5;font-weight:600}.card{background:#161b2b;border:1px solid #262d40;border-radius:12px;padding:14px;margin:0 0 14px;overflow-x:auto}
+</style></head><body>
+{% if rows is defined %}
+<h1>Video QA</h1><div class="muted">Last {{rows|length}} checked videos{% if ch %} of {{ch}}{% endif %}. Blocked = never published; review = went up, check it.</div>
+<div class="card"><table><tr><th>#</th><th>Verdict</th><th>Channel</th><th>Issues</th><th>Checked</th></tr>
+{% for r in rows %}<tr><td><a href="/qa/{{r.video_id}}">{{r.video_id}}</a></td><td><span class="chip {{r.verdict}}">{{r.verdict}}</span></td><td>{{r.channel}}</td>
+<td>{% for s in ('critical','review','major','minor') %}{% if r[s] %}<span class="chip {{s}}">{{r[s]}} {{s}}</span>{% endif %}{% endfor %}</td><td class="muted">{{r.created_at}}</td></tr>{% endfor %}
+</table></div>
+{% else %}
+<h1>#{{video_id}} {{rep.title}}</h1>
+<div class="muted"><span class="chip {{rep.verdict}}">{{rep.verdict}}</span> {{rep.content_type}} &middot; checked {{rep.checked_at}} &middot; <a href="/qa">all reports</a></div>
+<div class="card"><b>Issues</b><table><tr><th>Severity</th><th>Check</th><th>Scene</th><th>Time</th><th>Evidence</th><th>Fix</th></tr>
+{% for i in rep.issues %}<tr><td><span class="chip {{i.severity}}">{{i.severity}}</span></td><td>{{i.check}}</td><td>{{i.scene or ''}}</td><td>{{i.time if i.time is not none else ''}}</td><td>{{i.evidence}}</td><td class="muted">{{i.fix}}</td></tr>
+{% else %}<tr><td colspan="6">No issues.</td></tr>{% endfor %}</table></div>
+{% if rep.storyboard %}<div class="card"><b>Storyboard</b><table><tr><th>Scene</th><th>Start</th><th>Narration</th><th>On screen</th></tr>
+{% for s in rep.storyboard %}<tr><td>{{s.scene}}<div class="muted">{{s.label}}</div></td><td>{{s.start if s.start is not none else ''}}</td><td>{{s.narration}}</td>
+<td>{% for f in s.footage %}<div>{% if f.related is sameas false %}<span class="chip critical">unrelated</span>{% elif f.related is none %}<span class="chip minor">?</span>{% endif %}{{f.kind}}: {% if f.url %}<a href="{{f.url}}" target="_blank">{{f.description or 'clip'}}</a>{% else %}{{f.description}}{% endif %}</div>{% endfor %}</td></tr>{% endfor %}
+</table></div>{% endif %}
+{% endif %}</body></html>"""
+
+
+@app.get("/qa")
+def qa_list_route():
+    """The last checked videos and their QA verdicts (video_qa.py)."""
+    from src.db import connect
+    from src.video_qa import _table
+
+    ch = (request.args.get("channel") or "").strip()
+    conn = connect()
+    try:
+        _table(conn)
+        conn.row_factory = sqlite3.Row
+        sql = "SELECT video_id, channel, verdict, critical, review, major, minor, created_at FROM qa_reports"
+        rows = conn.execute(sql + (" WHERE channel = ?" if ch else "") + " ORDER BY video_id DESC LIMIT 80",
+                            (ch,) if ch else ()).fetchall()
+    finally:
+        conn.close()
+    return render_template_string(QA_PAGE, rows=[dict(r) for r in rows], ch=ch)
+
+
+@app.get("/qa/<int:video_id>")
+def qa_report_route(video_id: int):
+    """One video's QA report: issues with evidence and fix, and its storyboard."""
+    from src.video_qa import stored_report
+
+    rep = stored_report(video_id)
+    if not rep:
+        return ("No QA report for this video (made before the QA gate, 2026-12-02).", 404)
+    return render_template_string(QA_PAGE, rep=rep, video_id=video_id)
+
+
 @app.post("/accounts-info/refresh")
 def accounts_info_refresh_route():
     ch = current_channel()
@@ -3337,7 +3396,7 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
       <div class="row">
         <a href="/media?path={{v['video_path']|urlencode}}" download><button class="ghost sm" type="button">Download</button></a>
         {% if upload_pause and not v['video_url'] and v['status'] in ('rendered','upload_failed','daily_upload_pending') %}<button class="ghost sm" type="button" disabled>Waiting for YouTube quota</button>{% elif v['status']=='daily_upload_pending' %}<form method="post" action="/upload-now"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><input type="hidden" name="type" value="{{selected_type}}"><button class="green sm" type="submit">Upload Now</button></form>{% elif v['status'] in ('awaiting_approval','rendered','upload_failed') %}<form method="post" action="/upload-now"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><input type="hidden" name="type" value="{{selected_type}}"><button class="green sm" type="submit">Upload to YouTube</button></form>{% elif v['status']=='thumbnail_pending' %}<form method="post" action="/upload-one"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><button class="green sm" type="submit">Retry Thumbnail</button></form>{% endif %}
-        {% if v['status'] in ('quality_failed','awaiting_approval','rendered','thumbnail_pending','uploaded','scheduled') %}<form method="post" action="/regenerate-one"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><button class="ghost sm" type="submit">Regenerate</button></form>{% endif %}
+        {% if v['status'] in ('quality_failed','awaiting_approval','rendered','thumbnail_pending','uploaded','scheduled') %}<form method="post" action="/regenerate-one"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><button class="ghost sm" type="submit">Regenerate</button></form>{% endif %}<a class="ghost sm" href="/qa/{{v['id']}}" target="_blank" style="text-decoration:none">QA</a>
         {% if social.facebook.configured and not (vs.get('facebook') and vs.get('facebook').status=='submitted') %}<form method="post" action="/social-upload"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><input type="hidden" name="platform" value="facebook"><input type="hidden" name="type" value="{{selected_type}}"><input type="hidden" name="view" value="{{selected_view}}"><button class="ghost sm" type="submit">Share Facebook</button></form>{% endif %}
         {% if social.tiktok.configured and not (vs.get('tiktok') and vs.get('tiktok').status=='submitted') %}<form method="post" action="/social-upload" onsubmit="return confirm('Send this video to TikTok? Direct Post mode confirms your consent for this upload.')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><input type="hidden" name="platform" value="tiktok"><input type="hidden" name="consent" value="on"><input type="hidden" name="type" value="{{selected_type}}"><input type="hidden" name="view" value="{{selected_view}}"><button class="ghost sm" type="submit">Send TikTok</button></form>{% endif %}        <form method="post" action="/delete-one" onsubmit="return confirm('Delete this video?')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><button class="red sm" type="submit">Delete</button></form>
       </div>

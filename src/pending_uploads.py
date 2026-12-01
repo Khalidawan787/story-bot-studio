@@ -585,6 +585,23 @@ def _process_row(row: sqlite3.Row, *, bypass_safety_cap: bool = False) -> str:
         if not video_path.exists():
             raise FileNotFoundError(f"Video missing: {video_path}")
 
+        # QA gate (video_qa.py): a blocked video is never uploaded, whatever
+        # path asks for it (retry queue, dashboard Upload button). Videos made
+        # before the gate have no report and keep the old behaviour.
+        from .db import connect
+        from .video_qa import blocked_reason
+
+        blocked = blocked_reason(video_id, video_path.parent)
+        if blocked:
+            conn = connect()
+            try:
+                conn.execute("UPDATE videos SET status = 'quality_failed', error = ? WHERE id = ?", (blocked, video_id))
+                conn.commit()
+            finally:
+                conn.close()
+            cancel_publish_at(reservation_key)
+            return f"{video_id}: not uploaded, {blocked}"
+
         duplicate = find_uploaded_duplicate(
             channel.id, str(row["topic"]), str(row["content_type"] or "short"),
             video_path, exclude_video_id=video_id,
@@ -627,9 +644,16 @@ def _process_row(row: sqlite3.Row, *, bypass_safety_cap: bool = False) -> str:
                         "for this YouTube account) "
                         "— resumes after the YouTube quota day resets")
 
-            metadata = build_metadata(
+            # Exactly the metadata the QA gate checked (credits, source link,
+            # real chapters). Rebuilding it here used to drop the image credits
+            # and the Wikipedia source of every video uploaded from the queue.
+            # Videos made before the gate are rebuilt as before.
+            from .video_qa import load_timings, saved_metadata
+
+            metadata = saved_metadata(video_path.parent) or build_metadata(
                 load_lesson_for(channel, row["topic"]), channel,
                 content_type=row["content_type"] or "short",
+                timings=load_timings(video_path.parent),
             )
             publish_at = next_publish_at(channel.id, reservation_key=reservation_key,
                                          content_type=row["content_type"] or "short")

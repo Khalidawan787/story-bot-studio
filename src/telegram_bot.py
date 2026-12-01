@@ -141,20 +141,29 @@ def _channel_name(channel_id: str) -> str:
 
 
 def video_event(video_id: int, channel_id: str, title: str, status: str, video_url: str | None = None,
-                error: str | None = None, publish_at: str | None = None) -> None:
-    """One message for a video that was just built: up, waiting for approval, or stopped."""
+                error: str | None = None, publish_at: str | None = None, qa_note: str = "") -> None:
+    """One message for a video that was just built: up, waiting for approval, or stopped.
+
+    `qa_note`: the QA gate's review items (video_qa.warning_text); the video
+    still goes up and the owner sees what to check.
+    """
     name = _channel_name(channel_id)
+    note = f"\n\n{_e(qa_note)}" if qa_note else ""
     if status in {"scheduled", "uploaded"} and video_url:
         when = f"\nGoes public: {_e(publish_at[:16].replace('T', ' '))} UTC" if publish_at else ""
-        send(f"✅ <b>{_e(name)}</b>\n{_e(title)}\n{_e(video_url)}{when}")
+        send(f"✅ <b>{_e(name)}</b>\n{_e(title)}\n{_e(video_url)}{when}{note}")
     elif status in APPROVABLE:
-        send(f"🟡 <b>{_e(name)}</b> waits for your approval (#{video_id})\n{_e(title)}",
+        send(f"🟡 <b>{_e(name)}</b> waits for your approval (#{video_id})\n{_e(title)}{note}",
              buttons=[[("✅ Approve", f"qa:approve:{video_id}"), ("❌ Reject", f"qa:reject:{video_id}")]])
     elif status in BLOCKED:
         send(f"⛔ <b>{_e(name)}</b> blocked (#{video_id})\n{_e(title)}\n<i>{_e((error or status)[:400])}</i>")
     elif status in {"upload_failed", "thumbnail_pending"}:
         send(f"⚠️ <b>{_e(name)}</b> {'upload failed' if status == 'upload_failed' else 'up, but waits for its thumbnail'}"
-             f" (#{video_id})\n{_e(title)}\n<i>{_e((error or '')[:300])}</i>")
+             f" (#{video_id})\n{_e(title)}\n<i>{_e((error or '')[:300])}</i>{note}")
+    elif note:
+        # Not up yet (it waits for quota or its thumbnail): the QA warning is
+        # still worth knowing now.
+        send(f"🔎 <b>{_e(name)}</b> (#{video_id}, {_e(status)})\n{_e(title)}{note}")
 
 
 def attempt_failed(channel_id: str, kind: str, detail: str) -> None:

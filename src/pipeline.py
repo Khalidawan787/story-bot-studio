@@ -19,7 +19,10 @@ from .visuals import create_thumbnail, resolve_scene_image
 
 def _cleanup_run(run_dir: Path) -> None:
     """Delete big disposable render files; keep the final video, thumbnail, subtitles."""
-    keep = {"video.mp4", "thumbnail.jpg", "subtitles.srt"}
+    # The QA gate's files stay too: the queued uploader uploads metadata.json
+    # exactly as checked, and the report and timings explain a blocked video.
+    keep = {"video.mp4", "thumbnail.jpg", "subtitles.srt", "metadata.json", "qa_report.json",
+            "scene_timings.json"}
     try:
         for f in run_dir.iterdir():
             if f.is_file() and f.name not in keep:
@@ -346,42 +349,48 @@ def run_pipeline(
 
     # Kaggle lip-syncs the anchor while the video renders.
     anchor_job = start_anchor_job(channel, run_dir, scene_audio_paths, content_type)
-    video_path = render_video(
-        lesson, audio_path, run_dir / "video.mp4", run_dir,
-        scene_audio_paths=scene_audio_paths, channel=channel,
-        scene_marks=scene_marks, content_type=content_type,
-    )
-    if anchor_job:
-        try:
-            video_path = finish_anchor_job(anchor_job, video_path, run_dir, lesson, scene_audio_paths)
-        except Exception as exc:
-            print(f"[anchor] left out of this video: {exc}")
-    from .presenter import add_presenter, presenter_enabled
 
-    if presenter_enabled(channel):
-        try:
-            video_path = add_presenter(video_path, run_dir, channel, content_type)
-        except Exception as exc:
-            print(f"[presenter] left out of this video: {exc}")
-    if content_type != "long":
-        # The last seconds of every Short: LIKE / SHARE / SUBSCRIBE / COMMENT
-        # buttons on screen (the owner's request, 2026-11-12). A long video gets
-        # them on its end screen.
-        from .video import add_cta_overlay
+    def finish_video(anchor) -> tuple[Path, dict]:
+        """Join the scenes and put every whole-video overlay on. Run again after
+        a QA re-edit, so a remade scene gets the overlays too (prompt 2)."""
+        made = render_video(
+            lesson, audio_path, run_dir / "video.mp4", run_dir,
+            scene_audio_paths=scene_audio_paths, channel=channel,
+            scene_marks=scene_marks, content_type=content_type,
+        )
+        if anchor:
+            try:
+                made = finish_anchor_job(anchor, made, run_dir, lesson, scene_audio_paths)
+            except Exception as exc:
+                print(f"[anchor] left out of this video: {exc}")
+        from .presenter import add_presenter, presenter_enabled
 
-        try:
-            video_path = add_cta_overlay(video_path, run_dir, kids=bool(getattr(channel, "made_for_kids", False)))
-        except Exception as exc:
-            print(f"[video] like/share/subscribe buttons left out: {exc}")
-    # No "WATCH NEXT / SUBSCRIBE" end screen any more (the owner's decision,
-    # 2026-11-13): its empty boxes waited for Studio end-screen elements that
-    # were never placed. A long video now ends like a Short, with the narrator's
-    # like / share / subscribe / comment line (_with_end_call).
-    video_path = add_background_music(
-        video_path, run_dir, seed_text=lesson.topic_key, channel=channel, lesson=lesson,
-    )
-    validate_rendered_video(video_path, content_type=content_type)
-    quality_report = inspect_video(video_path, content_type)
+        if presenter_enabled(channel):
+            try:
+                made = add_presenter(made, run_dir, channel, content_type)
+            except Exception as exc:
+                print(f"[presenter] left out of this video: {exc}")
+        if content_type != "long":
+            # The last seconds of every Short: LIKE / SHARE / SUBSCRIBE / COMMENT
+            # buttons on screen (the owner's request, 2026-11-12). A long video gets
+            # them on its end screen.
+            from .video import add_cta_overlay
+
+            try:
+                made = add_cta_overlay(made, run_dir, kids=bool(getattr(channel, "made_for_kids", False)))
+            except Exception as exc:
+                print(f"[video] like/share/subscribe buttons left out: {exc}")
+        # No "WATCH NEXT / SUBSCRIBE" end screen any more (the owner's decision,
+        # 2026-11-13): its empty boxes waited for Studio end-screen elements that
+        # were never placed. A long video now ends like a Short, with the narrator's
+        # like / share / subscribe / comment line (_with_end_call).
+        made = add_background_music(
+            made, run_dir, seed_text=lesson.topic_key, channel=channel, lesson=lesson,
+        )
+        validate_rendered_video(made, content_type=content_type)
+        return made, inspect_video(made, content_type)
+
+    video_path, quality_report = finish_video(anchor_job)
     subtitle_path = generate_subtitles(audio_path, run_dir / "subtitles.srt", lesson.narration)
     first_stem = Path(lesson.scenes[0].image).stem
     generated_first_scene = [
@@ -423,14 +432,61 @@ def run_pipeline(
         thumbnail_problem = style_problem(thumbnail_path, channel)
         if thumbnail_problem:
             print(f"[style] the video waits: {thumbnail_problem}")
-    metadata = build_metadata(lesson, channel, content_type=content_type)
-    _append_image_credits(metadata, run_dir)
-    if channel is not None:
-        from .verified_facts import source_url
+    from . import video_qa
 
-        source = source_url(channel, lesson.topic_key)
-        if source:
-            metadata["description"] = f"{metadata['description']}\n\nSource: Wikipedia — {source}"
+    def checked_metadata() -> dict:
+        built = build_metadata(lesson, channel, content_type=content_type,
+                               timings=video_qa.load_timings(run_dir))
+        _append_image_credits(built, run_dir)
+        if channel is not None:
+            from .verified_facts import source_url
+
+            source = source_url(channel, lesson.topic_key)
+            if source:
+                built["description"] = f"{built['description']}\n\nSource: Wikipedia — {source}"
+        return built
+
+    def gate() -> dict:
+        # Video QA gate (growth prompt 1, 2026-12-02): script, facts, storyboard,
+        # render, subtitles and metadata. Blocked = never published anywhere and
+        # never approvable; review items still go up, with a Telegram warning
+        # (the owner's choice). A gate that crashes is a review item, never a pass.
+        try:
+            return video_qa.run_gate(lesson, channel, content_type, run_dir, video_path, metadata,
+                                     quality_report, subtitle_path)
+        except Exception as exc:
+            return video_qa.crash_report(exc, lesson)
+
+    metadata = checked_metadata()
+    qa_report = gate()
+    print(f"[qa] {video_qa.summary(qa_report)}")
+    # Re-edit instead of discarding (growth prompt 2): blocked ONLY by footage
+    # that does not match its narration, the flagged scenes are remade with a
+    # picture from their own line, the video is joined and finished again, and
+    # checked again. At most 2 re-edits. Not with the Kaggle anchor (its clips
+    # are laid over this exact render).
+    while qa_report["verdict"] == "blocked" and not anchor_job:
+        remade = video_qa.prepare_reedit(run_dir, qa_report)
+        if not remade:
+            break
+        print(f"[qa] re-edit: scenes {remade} get pictures made from their own lines")
+        try:
+            video_path, quality_report = finish_video(None)
+        except Exception as exc:
+            print(f"[qa] re-edit failed ({exc}); the video stays blocked")
+            break
+        metadata = checked_metadata()
+        qa_report = gate()
+        print(f"[qa] after re-edit: {video_qa.summary(qa_report)}")
+    try:
+        # The queued uploader uploads exactly this checked metadata.
+        video_qa.write_files(run_dir, metadata, qa_report)
+    except Exception as exc:
+        print(f"[qa] report not written ({exc})")
+    if qa_report["verdict"] == "blocked":
+        quality_report = {**quality_report, "passed": False,
+                          "issues": [*quality_report["issues"], video_qa.summary(qa_report)]}
+    quality_report["qa_verdict"] = qa_report["verdict"]
 
     approval_required = upload and quality_report["passed"] and not is_daily and approval_mode_enabled(channel_id)
     # There is no timed upload queue: a rendered video uploads straight away,
@@ -572,6 +628,11 @@ def run_pipeline(
         account=account_id,
         )
 
+    try:
+        video_qa.save_report(video_db_id, job_id, channel_id, qa_report)
+    except Exception as exc:
+        print(f"[qa] report not saved in the database ({exc})")
+
     if upload:
         # Phone alert: up (with its link), waiting for approval (with buttons),
         # blocked or failed (src/telegram_bot.py). Never stops a video.
@@ -579,7 +640,8 @@ def run_pipeline(
             from .telegram_bot import video_event
 
             video_event(video_db_id, channel_id, str(metadata["title"]), status, video_url, error,
-                        publish_at.isoformat() if publish_at else None)
+                        publish_at.isoformat() if publish_at else None,
+                        qa_note=video_qa.warning_text(qa_report))
         except Exception as exc:
             print(f"[telegram] skipped ({exc})")
 

@@ -262,6 +262,9 @@ jobs:
             runs/**/video.mp4
             runs/**/thumbnail.jpg
             runs/**/synthetic_media.txt
+            runs/**/metadata.json
+            runs/**/qa_report.json
+            runs/**/scene_timings.json
           retention-days: 7
           if-no-files-found: ignore
 

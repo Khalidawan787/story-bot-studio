@@ -21,7 +21,10 @@ import zipfile
 from pathlib import Path
 
 # synthetic_media.txt: the AI anchor is in the video (anchor_lipsync.py).
-KEPT_FILES = ("video.mp4", "thumbnail.jpg", "synthetic_media.txt")
+# The QA gate's files come back too: the queued upload uses metadata.json as it
+# was checked, and refuses a video whose qa_report.json says blocked.
+KEPT_FILES = ("video.mp4", "thumbnail.jpg", "synthetic_media.txt",
+              "metadata.json", "qa_report.json", "scene_timings.json")
 
 
 class _DropAuthOnRedirect(urllib.request.HTTPRedirectHandler):

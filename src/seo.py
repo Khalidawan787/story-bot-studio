@@ -293,8 +293,11 @@ def _kids_short_title(lesson: Lesson, labels: list[str]) -> str:
     return f"{challenge} | {tail}"[:100]
 
 
-def build_metadata(lesson: Lesson, channel=None, content_type: str = "short") -> dict[str, object]:
-    metadata = _build_metadata(lesson, channel, content_type)
+def build_metadata(lesson: Lesson, channel=None, content_type: str = "short",
+                   timings: list | None = None) -> dict[str, object]:
+    """`timings`: the rendered video's scene_timings.json rows; a long video's
+    chapters are built from them, and without them it has no chapters."""
+    metadata = _build_metadata(lesson, channel, content_type, timings)
     from .language import channel_language
 
     metadata["language"] = channel_language(channel) if channel is not None else "en"
@@ -363,9 +366,10 @@ def watch_next_block(channel, lesson: Lesson, count: int = 3) -> str:
     return "WATCH NEXT\n" + "\n".join(lines) if lines else ""
 
 
-def _build_metadata(lesson: Lesson, channel=None, content_type: str = "short") -> dict[str, object]:
+def _build_metadata(lesson: Lesson, channel=None, content_type: str = "short",
+                    timings: list | None = None) -> dict[str, object]:
     if content_type == "long":
-        return _long_metadata(lesson, channel)
+        return _long_metadata(lesson, channel, timings)
     # Non-kids genre channels get their own SEO; kids keeps the original output.
     if channel is not None and not getattr(channel, "builtin", False):
         return _genre_metadata(lesson, channel)
@@ -403,7 +407,7 @@ def _build_metadata(lesson: Lesson, channel=None, content_type: str = "short") -
     return {"title": title[:TITLE_LIMIT], "description": description, "tags": tags}
 
 
-def _long_metadata(lesson: Lesson, channel=None) -> dict[str, object]:
+def _long_metadata(lesson: Lesson, channel=None, timings: list | None = None) -> dict[str, object]:
     genre = getattr(channel, "genre", "kids")
     if genre == "trending":
         return _news_metadata(lesson, channel, "long")
@@ -415,15 +419,17 @@ def _long_metadata(lesson: Lesson, channel=None) -> dict[str, object]:
     core = _with_urdu(channel, list(getattr(channel, "keywords", ()) or ()) or _GENRE_KEYWORDS.get(genre, [genre]))
     title = _seo_title(clean_title, f"| {suffix or genre.title() + ' Video'}", _title_keywords(channel, core))
 
-    chapter_step = max(10, int(300 / max(1, len(labels))))
-    chapters = [
-        f"{(index * chapter_step) // 60}:{(index * chapter_step) % 60:02d} {label}"
-        for index, label in enumerate(labels)
-    ]
+    # Chapters at the real scene starts (video_qa.chapter_points). They used to
+    # be fixed 10 s steps whatever the scene lengths, so a 15-minute video had
+    # 65 chapters in its first 11 minutes, none at the right place (2026-12-02).
+    # No timings (an old video rebuilt later): no chapters.
+    from .video_qa import chapters_text
+
+    chapters = chapters_text(timings or [])
     description = _assemble_description([
         lesson.intro or f"Enjoy this complete {genre} video: {clean_title}.",
         (STORY_MARKER, _story_body(lesson, skip_intro=True)),
-        "Chapters:\n" + "\n".join(chapters),
+        ("Chapters:\n" + chapters) if chapters else "",
         "In this video:\n" + "\n".join(f"- {label}" for label in labels[:20]),
         _keyword_line(core[:5] + keywords[:5]),
         f"Subscribe for a full-length {genre} video every week.",

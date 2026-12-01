@@ -61,7 +61,7 @@ def inspect_video(video_path: Path, content_type: str) -> dict[str, object]:
     except Exception:
         pass
 
-    mean_volume = None
+    mean_volume = max_volume = None
     try:
         volume = subprocess.run(
             [ffmpeg_bin(), "-v", "info", "-i", str(video_path), "-af", "volumedetect",
@@ -73,6 +73,9 @@ def inspect_video(video_path: Path, content_type: str) -> dict[str, object]:
             mean_volume = float(match.group(1))
             if mean_volume < -40:
                 issues.append(f"audio is too quiet ({mean_volume:.1f} dB)")
+        peak = re.search(r"max_volume:\s*(-?[0-9.]+) dB", volume.stderr)
+        if peak:
+            max_volume = float(peak.group(1))
     except Exception:
         pass
 
@@ -80,4 +83,8 @@ def inspect_video(video_path: Path, content_type: str) -> dict[str, object]:
         "passed": not issues, "issues": issues, "duration": round(duration, 2),
         "width": width, "height": height, "file_mb": round(size / 1048576, 2),
         "black_seconds": round(black_seconds, 2), "mean_volume_db": mean_volume,
+        # For the QA gate (video_qa.check_render).
+        "max_volume_db": max_volume,
+        "video_codec": (video or {}).get("codec_name") or "",
+        "audio_codec": (audio or {}).get("codec_name") or "",
     }
