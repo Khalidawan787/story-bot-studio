@@ -119,12 +119,51 @@ def due_slots(now: datetime | None = None) -> set[int]:
     return passed
 
 
+# GitHub's scheduler starts only 2-3 of the ten runs a day (25 Nov - 1 Dec 2026:
+# runs 8-14 hours apart). A channel whose slot fell in a dropped run got no
+# video that day: Crime and World Valor (4 Shorts a day each) made 0-1 a day
+# from 27 Nov. So a scheduled run also builds the channels of the next AHEAD
+# slots (8 hours); their videos are uploaded with their own release times, so
+# being built early changes nothing on YouTube (2026-12-02).
+AHEAD = 4
+# A run stops starting new channels after this many minutes, so the job's
+# 330-minute limit is never reached; what is left goes to the next run.
+RUN_BUDGET_MINUTES = 240
+
+
+def upcoming_slots(now: datetime | None = None, ahead: int = AHEAD) -> set[int]:
+    """The next `ahead` slots of today after the current one."""
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    minutes = now.hour * 60 + now.minute
+    later = [i for i, (h, m) in enumerate(SLOTS_UTC) if h * 60 + m > minutes]
+    return set(later[:ahead])
+
+
 def wanted_slots(value: str | None) -> set[int] | None:
-    """--slot as given on the command line: 'all' -> None, 'auto' -> due_slots(), '2' -> {2}."""
+    """--slot as given on the command line: 'all' -> None, 'auto' -> due and upcoming slots, '2' -> {2}."""
     wanted = str(value or "all").strip().lower()
     if wanted == "all":
         return None
-    return due_slots() if wanted == "auto" else {int(wanted)}
+    return (due_slots() | upcoming_slots()) if wanted == "auto" else {int(wanted)}
+
+
+def overdue_first(channels: list, now: datetime | None = None) -> list:
+    """Channels whose slot already passed first (they are behind), then the rest in slot order."""
+    due = due_slots(now)
+    return sorted(channels, key=lambda c: (channel_slot(c) not in due, channel_slot(c)))
+
+
+def out_of_time() -> bool:
+    """True once this GitHub job has run RUN_BUDGET_MINUTES (JOB_STARTED is set by the workflow)."""
+    import os
+    import time
+
+    try:
+        started = float(os.environ["JOB_STARTED"])
+    except (KeyError, ValueError):
+        return False
+    budget = float(os.getenv("RUN_BUDGET_MINUTES", RUN_BUDGET_MINUTES))
+    return time.time() - started > budget * 60
 
 
 def describe(slots: set[int] | None) -> str:

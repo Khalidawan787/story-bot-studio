@@ -708,12 +708,15 @@ def run_daily_long_all(
     either way, so running a slot twice never makes a second one.
     """
     from .channels import load_channels
-    from .slots import channel_slot
+    from .slots import channel_slot, out_of_time, overdue_first
 
     slots = {slot} if isinstance(slot, int) else slot
     results: list[tuple[str, str]] = []
-    for channel in load_channels():
+    for channel in overdue_first(load_channels()):
         if slots is not None and channel_slot(channel) not in slots:
+            continue
+        if out_of_time():
+            results.append((channel.id, "LEFT for the next run (this run is already long)"))
             continue
         if not _can_publish(channel):
             results.append((channel.id, "SKIPPED not connected"))

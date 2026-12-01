@@ -66,6 +66,11 @@ jobs:
       PYTHONUNBUFFERED: "1"
 
     steps:
+      # When this job started: a run stops starting new channels after
+      # RUN_BUDGET_MINUTES (slots.out_of_time), well inside timeout-minutes.
+      - name: Note the start time
+        run: echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Check out the code
         uses: actions/checkout@v4
 

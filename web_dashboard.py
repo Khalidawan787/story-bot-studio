@@ -1114,7 +1114,7 @@ def _studio_view_safe(ch) -> dict:
     except Exception as exc:
         return {"videos": [], "loaded": False, "error": str(exc)[:200], "vid": "", "selected": None, "audit": None,
                 "hooks": None, "seo_video": None, "variants": [], "analytics_on": False, "changes": [], "rows": [],
-                "health": [], "cv_analysis": None, "autopilot": {}, "editable": [], "style": ""}
+                "health": [], "cv_analysis": None, "autopilot": _autopilot_view(ch), "editable": [], "style": ""}
 
 
 def _guardian_view() -> dict:
@@ -1248,7 +1248,8 @@ a{color:#8fb3ff}h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:18px 0
 .card{background:#161b2b;border:1px solid #262d40;border-radius:12px;padding:12px 14px;margin:0 0 10px}
 button{background:#2b5cff;color:#fff;border:0;border-radius:8px;padding:6px 12px;cursor:pointer}button.ghost{background:#262d40}
 .flash{background:#12331f;color:#7be0a0;padding:8px 12px;border-radius:8px;margin:0 0 12px}
-details summary{cursor:pointer;color:#98a0b5}.cols{display:grid;grid-template-columns:1fr;gap:18px}@media(min-width:1100px){.cols{grid-template-columns:1fr 1fr}}
+details summary{cursor:pointer;color:#98a0b5}.cols{display:grid;grid-template-columns:minmax(0,1fr);gap:18px}@media(min-width:1100px){.cols{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+.card,.flash{overflow-wrap:anywhere;word-break:break-word;max-width:100%;box-sizing:border-box}.cols>div{min-width:0}
 </style></head><body>
 <h1>Channel Guardian</h1>
 <div class="muted">Har channel par nazar: masle, ek dafa retry, comment ke jawab ke drafts, topic ideas. Public kaam aap ki ijazat se hi hota hai.

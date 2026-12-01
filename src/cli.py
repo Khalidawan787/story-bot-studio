@@ -251,11 +251,16 @@ def main() -> None:
         from .daily_runner import _can_publish, short_videos_generated_today_count
         from .slots import channel_slot, describe, wanted_slots
 
+        from .slots import out_of_time, overdue_first
+
         override = str(getattr(args, "count", "") or "").strip()
         slot = wanted_slots(args.slot)
         print(f"Build slot: {describe(slot)}")
-        for channel in load_channels():
+        for channel in overdue_first(load_channels()):
             if slot is not None and channel_slot(channel) not in slot:
+                continue
+            if out_of_time():
+                print(f"[{channel.id}] LEFT for the next run (this run is already long)")
                 continue
             if not _can_publish(channel):
                 # Rendering for a channel nobody signed in to only wastes the run.
@@ -273,9 +278,11 @@ def main() -> None:
         return
     elif args.command == "page-posts":
         from .page_posts import run_daily_posts
-        from .slots import wanted_slots
+        from .slots import due_slots, wanted_slots
 
-        slot = wanted_slots(args.slot)
+        # Picture posts go out at once (not scheduled), so they keep their own
+        # time: only the slots that have begun, never the upcoming ones.
+        slot = due_slots() if str(args.slot).strip().lower() == "auto" else wanted_slots(args.slot)
         for channel_id, status in run_daily_posts(slot=slot, dry_run=_bool(args.dry_run)):
             print(f"[{channel_id}] {status}")
         return
