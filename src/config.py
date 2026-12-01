@@ -143,6 +143,8 @@ class Settings:
     google_image_api_key: str = os.getenv("GOOGLE_IMAGE_API_KEY", "")
     google_image_cx: str = os.getenv("GOOGLE_IMAGE_CX", "")
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
+    # Copied from the Chronovanta bot: more Gemini keys (other projects, own quota).
+    gemini_extra_keys: str = ",".join(k for k in (os.getenv("GEMINI_API_KEY_2", ""), os.getenv("GEMINI_API_KEY_3", "")) if k)
     # A second key (another Google project) used when the first one's daily
     # free quota is full (HTTP 429).
     gemini_api_key_2: str = os.getenv("GEMINI_API_KEY_2", "")

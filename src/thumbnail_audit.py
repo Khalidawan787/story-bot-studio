@@ -392,3 +392,26 @@ def audit(days: int = 7, fix: bool = True, channel_id: str | None = None) -> lis
                 f"{counts['verified']} confirmed as our own card on YouTube"
             )
     return messages
+
+
+# ---- copied from the Chronovanta bot (2026-12-02)
+import urllib.error
+import urllib.request
+
+
+def shorts_card_shown(video_id: str) -> bool | None:
+    """Does the Shorts shelf have the custom thumbnail? None when it cannot be told.
+
+    The Shorts lists do not use hqdefault but sardefault.jpg, YouTube's own
+    copy of the custom thumbnail for Shorts. A thumbnail set within the first
+    minutes of an upload can land on hqdefault but never make that copy, and the
+    shelf then shows a video frame. Setting the thumbnail again makes it."""
+    request = urllib.request.Request(f"https://i.ytimg.com/vi/{video_id}/sardefault.jpg",
+                                     headers={"User-Agent": "Mozilla/5.0 story-bot-studio"})
+    try:
+        with urllib.request.urlopen(request, timeout=20):
+            return True
+    except urllib.error.HTTPError as exc:
+        return False if exc.code == 404 else None
+    except Exception:
+        return None

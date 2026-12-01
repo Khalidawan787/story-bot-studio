@@ -221,6 +221,12 @@ def check_script(lesson, channel, timings: list[dict]) -> list[dict]:
                 issues.append(_issue("script", "major", f"stock filler: \"{found.group(0)}\" in \"{line[:160]}\"",
                                      "write the scene again in its own words", number, when))
                 break
+        else:
+            # The Chronovanta bot's list of padding phrases (TEMPLATE_PHRASES, copied).
+            hit = next((phrase for phrase in TEMPLATE_PHRASES if phrase in line.lower()), None)
+            if hit:
+                issues.append(_issue("script", "major", f"stock filler: \"{hit}\" in \"{line[:160]}\"",
+                                     "write the scene again in its own words", number, when))
     # The same sentence in two scenes.
     seen: dict[str, int] = {}
     for number, line in enumerate(lines, start=1):
@@ -741,3 +747,25 @@ def warning_text(report: dict | None) -> str:
     lines = [f"⚠️ QA: {total} item(s) to check (the video still went up):"]
     lines += [f"• {('scene ' + str(i['scene']) + ': ') if i['scene'] else ''}{i['evidence'][:160]}" for i in items]
     return "\n".join(lines)
+
+
+# ---- copied from the Chronovanta bot (2026-12-02)
+TEMPLATE_PHRASES = (
+    "this moment adds useful context",
+    "explains why the detail matters",
+    "connects it clearly to the next part of the story",
+    "this detail matters because it changes how the evidence",
+    "the atmosphere grows more unsettling as small details gain meaning",
+    "this moment reveals more about the characters, their feelings",
+    "the lesson becomes practical when we connect it to one clear action",
+    "this part matters because it shows how the situation developed",
+    "look closely at the details, think about what they teach us",
+    "this next moment builds on",
+    "we look at what changes, why it matters, and how it connects with the main idea",
+    "keep the central subject",
+    "as the explanation continues step by step",
+    "this scene also reinforces the central idea",
+    "with a fresh, easy-to-follow detail for the viewer",
+    "let us begin our complete look at",
+    "that completes our journey through",
+)

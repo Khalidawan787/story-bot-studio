@@ -1,0 +1,238 @@
+"""Autopilot: the SEO Expert and the Thumbnail Studio work on every channel by themselves.
+
+Once a day per channel (the daily GitHub run calls `python -m src.cli autopilot`;
+the dashboard has a "Run autopilot now" button):
+
+  SEO         up to SEO_PER_DAY videos that are at least MIN_AGE_DAYS old, are
+              doing worse than the channel's usual video (views per day), and
+              were not changed in the last COOLDOWN_DAYS: new title, tags and
+              description from the SEO Expert, applied on YouTube
+  thumbnails  up to THUMBS_PER_DAY such videos get a new card in the channel's
+              style, checked and set on YouTube
+  cleanup     up to CLEANUPS_PER_DAY descriptions that still carry the old stock
+              filler sentences of their scripts get those sentences removed
+              (no AI; credits and source lines stay)
+  measure     changes that are 7 days old are measured (before/after)
+
+Every change goes into seo_changes, so the SEO Expert tab shows whether it
+helped. Switch off with AUTOPILOT=off in .env, or per part with
+AUTOPILOT_SEO=off / AUTOPILOT_THUMBNAILS=off; AUTOPILOT_SKIP=channel_a,channel_b
+leaves those channels alone.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import statistics
+from datetime import datetime, timedelta, timezone
+
+from .config import settings
+
+SEO_PER_DAY = 2
+CLEANUPS_PER_DAY = 10   # descriptions cleared of the old stock filler sentences
+THUMBS_PER_DAY = 1
+MIN_AGE_DAYS = 3
+COOLDOWN_DAYS = 30
+
+
+def _on(name: str) -> bool:
+    return os.getenv(name, "on").strip().lower() not in ("off", "false", "0", "no")
+
+
+def enabled(channel) -> dict:
+    skip = {c.strip() for c in os.getenv("AUTOPILOT_SKIP", "").split(",") if c.strip()}
+    base = _on("AUTOPILOT") and channel.id not in skip
+    return {"seo": base and _on("AUTOPILOT_SEO"), "thumbnails": base and _on("AUTOPILOT_THUMBNAILS")}
+
+
+def _conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(settings.db_path, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("""CREATE TABLE IF NOT EXISTS autopilot_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT, day TEXT, kind TEXT,
+        video_id TEXT, title TEXT, result TEXT, at TEXT)""")
+    return conn
+
+
+def _log(channel_id: str, kind: str, video_id: str, title: str, result: str) -> None:
+    now = datetime.now(timezone.utc)
+    conn = _conn()
+    try:
+        conn.execute("INSERT INTO autopilot_log (channel, day, kind, video_id, title, result, at) VALUES (?,?,?,?,?,?,?)",
+                     (channel_id, now.date().isoformat(), kind, video_id, title[:120], result[:300],
+                      now.isoformat(timespec="seconds")))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _done_today(channel_id: str, kind: str) -> int:
+    conn = _conn()
+    try:
+        return int(conn.execute("SELECT COUNT(*) FROM autopilot_log WHERE channel = ? AND kind = ? AND day = ?",
+                                (channel_id, kind, datetime.now(timezone.utc).date().isoformat())).fetchone()[0])
+    finally:
+        conn.close()
+
+
+def recent_log(channel_id: str, limit: int = 30) -> list[dict]:
+    conn = _conn()
+    try:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM autopilot_log WHERE channel = ? ORDER BY id DESC LIMIT ?", (channel_id, limit))]
+    finally:
+        conn.close()
+
+
+def _recently_changed(channel_id: str, field: str) -> set[str]:
+    from .seo_data import changes
+
+    since = (datetime.now(timezone.utc) - timedelta(days=COOLDOWN_DAYS)).isoformat()
+    return {c["video_id"] for c in changes(channel_id, 500)
+            if c["applied_at"] >= since and field in (c["fields"] or "")}
+
+
+def candidates(channel, videos: list[dict], field: str) -> list[dict]:
+    """Public videos old enough to judge, below the channel's usual pace, weakest first."""
+    now = datetime.now(timezone.utc)
+    rows = []
+    for v in videos:
+        if v.get("privacy") != "public" or not v.get("published"):
+            continue
+        age = (now - datetime.fromisoformat(v["published"].replace("Z", "+00:00"))).total_seconds() / 86400
+        if age < MIN_AGE_DAYS:
+            continue
+        rows.append((v["views"] / max(age, 1.0), v))
+    if not rows:
+        return []
+    usual = statistics.median(r[0] for r in rows)
+    skip = _recently_changed(channel.id, field)
+    weak = [(pace, v) for pace, v in rows if pace <= usual and v["id"] not in skip]
+    return [v for _pace, v in sorted(weak, key=lambda r: r[0])]
+
+
+def run_channel(channel) -> list[str]:
+    from . import ai_studio
+    from .seo_data import record_change
+
+    switch = enabled(channel)
+    if not (switch["seo"] or switch["thumbnails"]):
+        return [f"[autopilot] {channel.id}: off"]
+    notes = []
+    try:
+        measured = ai_studio.measure_changes(channel)
+        if measured:
+            notes.append(f"[autopilot] {channel.id}: measured {measured} change(s) from a week ago")
+    except Exception as exc:
+        notes.append(f"[autopilot] {channel.id}: measuring failed: {exc}")
+    try:
+        videos = ai_studio.our_videos(channel, 50)
+    except Exception as exc:
+        return notes + [f"[autopilot] {channel.id}: could not read the channel's videos: {exc}"]
+
+    if switch["seo"]:
+        from .lessons import _strip_filler
+        from .bot_api import update_video_seo
+        from .video_qa import TEMPLATE_PHRASES
+
+        room = CLEANUPS_PER_DAY - _done_today(channel.id, "cleanup")
+        dirty = [v for v in videos if any(p in v["description"].lower() for p in TEMPLATE_PHRASES)]
+        for video in dirty[:max(0, room)]:
+            try:
+                clean = "\n".join(_strip_filler(line) if any(p in line.lower() for p in TEMPLATE_PHRASES) else line
+                                  for line in video["description"].splitlines())
+                update_video_seo(channel, video["id"], description=clean)
+                _log(channel.id, "cleanup", video["id"], video["title"],
+                     f"filler removed from the description ({len(video['description'])} -> {len(clean)} chars)")
+            except Exception as exc:
+                _log(channel.id, "cleanup", video["id"], video["title"], f"skipped: {str(exc)[:200]}")
+        if dirty:
+            notes.append(f"[autopilot] {channel.id}: {min(len(dirty), max(0, room))} of {len(dirty)} "
+                         "descriptions cleared of filler sentences")
+        room = SEO_PER_DAY - _done_today(channel.id, "seo")
+        for video in candidates(channel, videos, "title")[:max(0, room)]:
+            try:
+                result = ai_studio.seo_for_video(channel, video["id"])
+                if result.get("warnings") or not result.get("titles"):
+                    raise ValueError(f"the suggestion did not pass its checks {result.get('warnings')}")
+                title = result["titles"][result.get("best", 0)]
+                changed = ai_studio.apply_seo(channel, video["id"], title, result["description"], result["tags"])
+                _log(channel.id, "seo", video["id"], video["title"], f"applied {', '.join(changed)}: {title}")
+                notes.append(f"[autopilot] {channel.id}: SEO on '{video['title'][:50]}' -> '{title}'")
+            except Exception as exc:
+                _log(channel.id, "seo", video["id"], video["title"], f"skipped: {str(exc)[:200]}")
+                notes.append(f"[autopilot] {channel.id}: SEO skipped on {video['id']}: {str(exc)[:150]}")
+
+    if switch["seo"]:
+        # The SEO Expert picks the topics too: a fresh audit once a week, and its
+        # best unused topic goes into the topic bank every day (no clicking).
+        try:
+            audits = ai_studio.latest(channel.id, "seo_audit")
+            stale = not audits or (datetime.now(timezone.utc) - datetime.fromisoformat(
+                audits[0]["created_at"])).days >= 7
+            if stale:
+                ai_studio.seo_audit(channel)
+                audits = ai_studio.latest(channel.id, "seo_audit")
+                notes.append(f"[autopilot] {channel.id}: weekly SEO audit done")
+            if audits and _done_today(channel.id, "topic") == 0:
+                used = {r["title"] for r in recent_log(channel.id, 500) if r["kind"] == "topic"}
+                topic = next((t for t in audits[0]["result"].get("topics") or [] if t.get("title") not in used), None)
+                if topic:
+                    from .genre_topics import generate_from_prompt
+
+                    key = generate_from_prompt(channel, f"{topic['title']}. Open with this hook: {topic.get('hook', '')}")
+                    _log(channel.id, "topic", key, topic["title"], f"SEO topic added to the bank: {key}")
+                    notes.append(f"[autopilot] {channel.id}: SEO topic added -> {topic['title']}")
+        except Exception as exc:
+            notes.append(f"[autopilot] {channel.id}: SEO topics skipped: {str(exc)[:150]}")
+
+    if switch["thumbnails"] and getattr(channel, "thumbnail_style", "") in ai_studio.EDITABLE:
+        from .pending_uploads import thumbnail_upload_allowed
+
+        # First the health check: a frame, a Shorts-shelf frame or someone
+        # else's card on a video is fixed before anything is redesigned.
+        if thumbnail_upload_allowed(channel.id):
+            try:
+                counts = ai_studio.check_thumbnails(channel)
+                fixed = ai_studio.fix_all_thumbnails(channel, limit=3)
+                for note in fixed:
+                    _log(channel.id, "thumb_fix", "", note[:60], note)
+                if fixed:
+                    notes.append(f"[autopilot] {channel.id}: thumbnail check {counts}; fixed {len(fixed)}")
+            except Exception as exc:
+                notes.append(f"[autopilot] {channel.id}: thumbnail check failed: {exc}")
+        room = THUMBS_PER_DAY - _done_today(channel.id, "thumbnail")
+        if not thumbnail_upload_allowed(channel.id):
+            room = 0
+        for video in candidates(channel, videos, "thumbnail")[:max(0, room)]:
+            try:
+                made = ai_studio.design_variants(channel, video["id"], 1, "make it clearer and more curious than the current one")
+                card = next((m for m in made if m["check"] == "ok"), None)
+                if card is None:
+                    raise ValueError("the new card did not pass the thumbnail check")
+                ai_studio.set_on_youtube(channel, video["id"], card["file"])
+                record_change(channel, video["id"], ["thumbnail"], video["title"], video["title"],
+                              video["views"], video["published"])
+                _log(channel.id, "thumbnail", video["id"], video["title"], f"new card set: {card['file']}")
+                notes.append(f"[autopilot] {channel.id}: new thumbnail on '{video['title'][:50]}'")
+            except Exception as exc:
+                _log(channel.id, "thumbnail", video["id"], video["title"], f"skipped: {str(exc)[:200]}")
+                notes.append(f"[autopilot] {channel.id}: thumbnail skipped on {video['id']}: {str(exc)[:150]}")
+    return notes or [f"[autopilot] {channel.id}: nothing to do today"]
+
+
+def run_all() -> list[str]:
+    from .channels import load_channels
+
+    notes = []
+    for channel in load_channels():
+        if not channel.token_path.exists():
+            continue
+        notes += run_channel(channel)
+    changed = [n.replace("[autopilot] ", "• ") for n in notes
+               if ("->" in n or "new thumbnail" in n or "cleared of filler" in n or "measured" in n)]
+    if changed:
+        from .notifier import notify
+
+        notify("🤖 Autopilot today\n" + "\n".join(changed)[:3500])
+    return notes

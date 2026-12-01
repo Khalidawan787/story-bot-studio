@@ -374,3 +374,15 @@ def connect_and_verify(client_secret_file, token_file) -> str:
     if not items:
         return "Connected, but no YouTube channel found on this account."
     return items[0]["snippet"]["title"]
+
+
+# ---- copied from the Chronovanta bot (2026-12-02)
+def can_manage(token_file: Path | None) -> bool:
+    """True when this login may change a video's privacy (MANAGE_SCOPE or full youtube)."""
+    import json as _json
+
+    try:
+        scopes = set(_json.loads(Path(token_file).read_text(encoding="utf-8")).get("scopes") or [])
+    except Exception:
+        return False
+    return bool(scopes & {MANAGE_SCOPE, "https://www.googleapis.com/auth/youtube"})

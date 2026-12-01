@@ -135,3 +135,27 @@ def load_check(path: str | Path) -> dict | None:
         return json.loads(Path(path).with_suffix(".style.json").read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+# ---- copied from the Chronovanta bot (2026-12-02)
+DESIGNED_STYLES = {"future"}
+PASS_SCORE = 60
+
+
+def style_ok(path, channel) -> tuple[bool, str]:
+    """Is this card in the channel's own designed style? (True, '') when the
+    channel has no designed style or no examples to compare with."""
+    style = str(getattr(channel, "thumbnail_style", "") or "")
+    if style not in DESIGNED_STYLES:
+        return True, ""
+    try:
+        check = compare(path, str(getattr(channel, "id", "") or "_"))
+    except Exception as exc:
+        return False, f"style could not be measured ({exc})"
+    if check.get("score") is None:
+        return True, ""
+    edge = any("edge" in issue for issue in check["issues"])
+    if check["score"] < PASS_SCORE or edge:
+        return False, (f"not in the channel's {style} style (score {check['score']}: "
+                       f"{'; '.join(check['issues']) or 'different design'})")
+    return True, ""

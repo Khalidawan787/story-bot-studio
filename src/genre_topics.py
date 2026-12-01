@@ -937,3 +937,10 @@ def generate_genre_topics(channel: Channel, count: int = 5, scenes: int = SHORT_
 
 def added_titles(lessons: dict, keys: list[str]) -> list[str]:
     return [lessons[k]["title"] for k in keys if k in lessons]
+
+
+# ---- copied from the Chronovanta bot (2026-12-02)
+def gemini_keys() -> list[str]:
+    """Every Gemini key: GEMINI_API_KEY, then GEMINI_API_KEY_2 / _3 (other projects, own quota)."""
+    keys = [settings.gemini_api_key] + [k.strip() for k in settings.gemini_extra_keys.split(",")]
+    return [k for i, k in enumerate(keys) if k and k not in keys[:i]]

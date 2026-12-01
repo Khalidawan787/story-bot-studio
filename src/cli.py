@@ -91,6 +91,8 @@ def main() -> None:
     rviews.add_argument("--channel", default="", help="Only this channel id (blank = all).")
 
     sub.add_parser("scorecard", help="Views at 24/72 h, YouTube Analytics per video, and the weekly scorecard.")
+    # Copied from the Chronovanta bot (2026-12-02).
+    sub.add_parser("autopilot", help="SEO and thumbnails on every channel by themselves (once a day).")
     sub.add_parser("telegram-poll", help="Act on the owner's Telegram presses (Approve/Reject, /status).")
     guard = sub.add_parser("guardian", help="Channel Guardian: every watcher once (findings, phone alerts, decisions).")
     guard.add_argument("--source", default="ci", choices=["ci", "pc"], help="ci = the scheduled run (does everything).")
@@ -403,6 +405,11 @@ def main() -> None:
                 print(f"[telegram] {line}")
         except Exception as exc:
             print(f"[telegram] could not read presses ({exc})")
+        return
+    elif args.command == "autopilot":
+        from .autopilot import run_all
+        for note in run_all():
+            print(note)
         return
     elif args.command == "guardian":
         from . import guardian
