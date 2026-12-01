@@ -39,14 +39,18 @@ def validate_rendered_video(video_path: Path, content_type: str = "short") -> No
             "-show_entries",
             "stream=codec_type",
             "-of",
-            "csv=p=0",
+            "json",
             str(video_path),
         ],
         check=True,
         capture_output=True,
         text=True,
     )
-    streams = {line.strip() for line in result.stdout.splitlines() if line.strip()}
+    # JSON, not CSV: a stream with an ICC colour profile printed "video," and a
+    # valid video was refused as having no video stream (growth guard 12).
+    import json as _json
+
+    streams = {str(s.get("codec_type")) for s in (_json.loads(result.stdout or "{}").get("streams") or [])}
     if "video" not in streams:
         raise RuntimeError(f"Rendered video has no video stream: {video_path}")
     if "audio" not in streams:

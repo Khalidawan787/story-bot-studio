@@ -9,9 +9,27 @@ from zoneinfo import ZoneInfo
 from .config import settings
 
 
+# Database files whose tables and migrations are already in place in this
+# process. connect() used to run every CREATE/ALTER and an UPDATE on each call,
+# so every dashboard page took the write lock and failed with "database is
+# locked" while a job was writing (growth guard 12, 2026-12-02).
+_READY: set[str] = set()
+
+
 def connect() -> sqlite3.Connection:
     settings.db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(settings.db_path)
+    # Wait up to 30 s for a writer instead of failing at once.
+    conn = sqlite3.connect(settings.db_path, timeout=30)
+    conn.execute("PRAGMA busy_timeout = 30000")
+    key = str(Path(settings.db_path).resolve())
+    if key in _READY:
+        return conn
+    _migrate(conn)
+    _READY.add(key)
+    return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS videos (
@@ -54,10 +72,12 @@ def connect() -> sqlite3.Connection:
         conn.execute("ALTER TABLE videos ADD COLUMN upload_started_at TEXT")
     if "is_daily" not in cols:
         conn.execute("ALTER TABLE videos ADD COLUMN is_daily INTEGER NOT NULL DEFAULT 0")
-    conn.execute(
-        "UPDATE videos SET content_type = 'long' "
-        "WHERE topic LIKE 'long_%' AND COALESCE(content_type, 'short') != 'long'"
-    )
+    if conn.execute("SELECT 1 FROM videos WHERE topic LIKE 'long_%' "
+                    "AND COALESCE(content_type, 'short') != 'long' LIMIT 1").fetchone():
+        conn.execute(
+            "UPDATE videos SET content_type = 'long' "
+            "WHERE topic LIKE 'long_%' AND COALESCE(content_type, 'short') != 'long'"
+        )
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS publish_slots (
@@ -147,7 +167,6 @@ def connect() -> sqlite3.Connection:
     if "scheduled_for" not in social_cols:
         conn.execute("ALTER TABLE social_uploads ADD COLUMN scheduled_for TEXT")
     conn.commit()
-    return conn
 
 
 def save_video(

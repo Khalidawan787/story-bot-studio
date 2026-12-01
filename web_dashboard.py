@@ -44,6 +44,40 @@ app = Flask(__name__)
 app.secret_key = "story-bot-studio"
 
 
+@app.errorhandler(Exception)
+def _dashboard_error(exc):
+    """A crash shows its reason and is logged in full (growth guard 12, 2026-12-02).
+
+    A bare "Internal Server Error" left nothing to go on. The whole traceback
+    goes to logs/dashboard_errors.log; the page shows its last line.
+    """
+    from werkzeug.exceptions import HTTPException
+
+    if isinstance(exc, HTTPException):
+        return exc  # 404, 400 and the like stay as they are
+    import html as _html
+    import traceback
+
+    text = traceback.format_exc()
+    log = Path(__file__).resolve().parent / "logs" / "dashboard_errors.log"
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(f"\n=== {datetime.now().isoformat(timespec='seconds')} {request.method} {request.path}\n{text}")
+    except OSError:
+        pass
+    last = (text.strip().splitlines() or [str(exc)])[-1]
+    return (
+        "<!doctype html><meta charset='utf-8'><title>Dashboard error</title>"
+        "<body style='font-family:system-ui;background:#0f1424;color:#e9edff;padding:32px'>"
+        "<h2>This page hit an error</h2>"
+        f"<p style='font-family:monospace;background:#1a2036;padding:12px;border-radius:8px'>{_html.escape(last)}</p>"
+        f"<p>The full details are in <code>{_html.escape(str(log))}</code>.</p>"
+        "<p><a style='color:#8fb3ff' href='/'>Back to the dashboard</a></p></body>",
+        500,
+    )
+
+
 @app.template_filter("localdt")
 def local_datetime(value):
     if not value:

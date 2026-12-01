@@ -472,7 +472,7 @@ def run_pipeline(
                 status = "daily_upload_pending"
         else:
             try:
-                from .youtube_upload import ThumbnailUploadError, upload_video
+                from .youtube_upload import DuplicateTitle, ThumbnailUploadError, upload_video
                 from .schedule import next_publish_at
                 from .pending_uploads import (
                     _UPLOAD_GATE, daily_upload_cap_reached, upload_limit_for_channel, find_uploaded_duplicate,
@@ -520,6 +520,12 @@ def run_pipeline(
                             upload_thumbnail=thumbnail_upload_allowed(channel_id),
                         )
                         status = "scheduled" if publish_at else "uploaded"
+            except DuplicateTitle as exc:
+                from .schedule import cancel_publish_at
+
+                cancel_publish_at(reservation_key)
+                status, error, publish_at = "duplicate", str(exc), None
+                print(f"[youtube] {exc}")
             except ThumbnailUploadError as exc:
                 video_url = exc.video_url
                 error = str(exc)

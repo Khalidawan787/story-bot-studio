@@ -19,7 +19,7 @@ from .db import (
 from .lessons import load_lesson_for
 from .schedule import cancel_publish_at, next_publish_at
 from .seo import build_metadata
-from .youtube_upload import ThumbnailUploadError, set_thumbnail, upload_video
+from .youtube_upload import DuplicateTitle, ThumbnailUploadError, set_thumbnail, upload_video
 
 
 # Serialize cap checks and upload starts across dashboard background jobs.
@@ -658,6 +658,18 @@ def _process_row(row: sqlite3.Row, *, bypass_safety_cap: bool = False) -> str:
             return f"{video_id}: scheduled for {publish_at.isoformat()} {video_url}"
         mark_uploaded(video_id, video_url)
         return f"{video_id}: uploaded {video_url}"
+    except DuplicateTitle as exc:
+        # Not retried: the channel already has this title (growth guard 12).
+        cancel_publish_at(reservation_key)
+        from .db import connect
+
+        conn = connect()
+        try:
+            conn.execute("UPDATE videos SET status = 'duplicate', error = ? WHERE id = ?", (str(exc), video_id))
+            conn.commit()
+        finally:
+            conn.close()
+        return f"{video_id}: not uploaded, {exc}"
     except ThumbnailUploadError as exc:
         apply_upload_error_backoff(channel.id, str(exc))
         mark_thumbnail_pending(video_id, exc.video_url, str(exc))

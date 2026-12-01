@@ -150,17 +150,18 @@ _CLOUDFLARE_MODELS = (
     # that allowance is used up or the model is busy.
     "@cf/black-forest-labs/flux-2-klein-4b",
     "@cf/black-forest-labs/flux-1-schnell",
-    "@cf/bytedance/stable-diffusion-xl-lightning",
-    "@cf/stabilityai/stable-diffusion-xl-base-1.0",
+    # Both SDXL models were retired by Cloudflare on 2026-11-20 (HTTP 410).
 )
 
 
 def _cloudflare_body(model: str, prompt: str, seed: int, landscape: bool) -> dict:
     """Both families honour width/height; they differ on the step parameter."""
+    if "flux-1-schnell" in model:
+        # schnell accepts only prompt and steps: width, height or seed made it
+        # answer 400, so this fallback never worked (tested 2026-12-02).
+        return {"prompt": prompt, "steps": 8}
     width, height = (1344, 768) if landscape else (768, 1344)
     body = {"prompt": prompt, "width": width, "height": height, "seed": seed}
-    # flux-1-schnell caps steps at 8 and names the field "steps"; the SDXL
-    # models use "num_steps".
     body["steps" if "flux" in model else "num_steps"] = 8
     return body
 

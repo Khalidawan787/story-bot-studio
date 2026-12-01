@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,6 +51,55 @@ def youtube_description(text: str) -> str:
 
 class HoldNotAllowed(RuntimeError):
     """The login cannot change a video's status (no full YouTube scope)."""
+
+
+class DuplicateTitle(RuntimeError):
+    """The channel already has a video with this title (private and scheduled ones too)."""
+
+
+# channel token file -> (read at, {normalised title: video id}); read once per run.
+_UPLOADED_TITLES: dict[str, tuple[float, dict[str, str]]] = {}
+
+
+def title_key(title: str) -> str:
+    """'Belle Starr, Outlaw Queen | True Crime Story #shorts' -> 'belle outlaw queen starr'.
+
+    The '| Channel' tail, hashtags, emoji and punctuation do not count, and the
+    same words in another order are the same title.
+    """
+    import unicodedata
+
+    main = re.split(r"\s+\|\s+", str(title or ""))[0]
+    main = re.sub(r"#\w+", " ", main)
+    main = "".join(ch if unicodedata.category(ch)[0] in "LN" else " " for ch in main.lower())
+    return " ".join(sorted(main.split()))
+
+
+def channel_titles(youtube, cache_key: str, pages: int = 10) -> dict[str, str]:
+    """{title key: video id} of the channel's own last ~500 uploads, read once per run."""
+    import time as _time
+
+    cached = _UPLOADED_TITLES.get(cache_key)
+    if cached and _time.time() - cached[0] < 6 * 3600:
+        return cached[1]
+    items = youtube.channels().list(part="contentDetails", mine=True).execute().get("items") or []
+    titles: dict[str, str] = {}
+    if items:
+        playlist = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+        token = None
+        for _ in range(pages):
+            page = youtube.playlistItems().list(part="snippet", playlistId=playlist, maxResults=50,
+                                                pageToken=token).execute()
+            for item in page.get("items") or []:
+                snippet = item.get("snippet") or {}
+                key = title_key(snippet.get("title", ""))
+                if key:
+                    titles.setdefault(key, (snippet.get("resourceId") or {}).get("videoId", ""))
+            token = page.get("nextPageToken")
+            if not token:
+                break
+    _UPLOADED_TITLES[cache_key] = (_time.time(), titles)
+    return titles
 
 
 class ThumbnailUploadError(RuntimeError):
@@ -194,6 +244,19 @@ def upload_video(video_path: Path, thumbnail_path: Path, metadata: dict[str, obj
 
     youtube = _youtube(client_secret_file, token_file)
 
+    # Duplicate guard: the channel's own uploads (private and scheduled ones
+    # too) are read once per run; a title that is already there is refused
+    # before anything is sent (growth guard 12, 2026-12-02).
+    wanted = title_key(str(metadata.get("title") or ""))
+    try:
+        existing = channel_titles(youtube, str(token_file or "default"))
+    except Exception as exc:
+        existing = {}
+        print(f"[youtube] duplicate check skipped ({exc})")
+    if wanted and wanted in existing:
+        raise DuplicateTitle(f"the channel already has this title (https://www.youtube.com/watch?v="
+                             f"{existing[wanted]}); not uploaded again")
+
     def insert():
         return youtube.videos().insert(
             part="snippet,status",
@@ -234,6 +297,9 @@ def upload_video(video_path: Path, thumbnail_path: Path, metadata: dict[str, obj
         progress_callback(100)
     video_id = response["id"]
     video_url = f"https://www.youtube.com/watch?v={video_id}"
+    if wanted:
+        # Later uploads in this run see this one as taken.
+        _UPLOADED_TITLES.get(str(token_file or "default"), (0, {}))[1].setdefault(wanted, video_id)
 
     # The owner's rule (2026-11-04): no video goes public without its
     # thumbnail. If it cannot be set now, the video is held private with no
