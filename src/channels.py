@@ -78,6 +78,13 @@ class Channel:
     # A news channel's audience: ("US", "EU") reads American, then European
     # sources (trending._REGION_FEEDS). Empty keeps the world mix.
     news_regions: tuple = ()
+    # Copied from the Chronovanta bot (2026-12-02): where this channel's clips
+    # come from, in order: "pexels", "pixabay", "nasa", "commons", "coverr",
+    # "nps", "smithsonian" (clip_sources.py); empty = Pexels then Pixabay.
+    clip_sources: tuple = ()
+    # Stock clips with no people in them (a fact channel always: no stranger
+    # next to a real name).
+    clips_without_people: bool = False
     # Long videos only on these weekdays ("Mon", "Wed", "Fri"); empty = every
     # day. long_scenes sets their length (55 scenes ~ 14-16 minutes); 0 keeps
     # the daily run's default (~5 minutes).
