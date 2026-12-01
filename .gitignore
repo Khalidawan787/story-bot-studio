@@ -90,3 +90,5 @@ data/youtube_identity/
 # The bot's sample thumbnails (brand.make_samples), remade on each PC
 data/brand/*/samples/
 data/ci_bot_state.sqlite3
+remotion/node_modules/
+remotion/out/

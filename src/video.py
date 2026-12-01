@@ -773,13 +773,22 @@ def render_video(lesson: Lesson, audio_path: Path, output_path: Path, run_dir: P
     except Exception as exc:
         print(f"[video] end card skipped ({exc})")
     if settings.enable_preview and scene_audio_paths:
+        from .motion_graphics import available as motion_available, hook_over
+
         first = max(2.5, _audio_duration(scene_audio_paths[0]) + 0.35)
+        animated = motion_available()
+        question = ""
         try:
+            question = preview_question(lesson, channel, run_dir)
             add_preview(result, run_dir, lesson.title, first, content_type,
-                        question=preview_question(lesson, channel, run_dir))
+                        question=question, show_title=not animated)
         except Exception as exc:
             # The video is finished without it; a preview must never cost it.
             print(f"[video] preview skipped ({exc})")
+        if animated:
+            # The opener replaces scene 1's picture, so the animated hook goes
+            # over the finished video's first seconds instead.
+            hook_over(result, run_dir, question or lesson.title, lesson, channel, content_type)
     return result
 
 
@@ -825,7 +834,7 @@ def preview_question(lesson: Lesson, channel, run_dir: Path) -> str:
 
 
 def add_preview(video_path: Path, run_dir: Path, title: str, first_seconds: float, content_type: str,
-                question: str = "") -> Path:
+                question: str = "", show_title: bool = True) -> Path:
     """Replace the picture under the hook line with fast cuts from the whole video.
 
     The hook's voice stays as it is; only its picture changes, to 5-7 shots of
@@ -870,13 +879,17 @@ def add_preview(video_path: Path, run_dir: Path, title: str, first_seconds: floa
         f"[z]crop=iw:{zone_h}:0:{zone_y},gblur=sigma=26,format=yuva420p,"
         f"geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='255*min(1,min(Y,H-1-Y)/{feather})'[zb]"
     )
-    parts.append(
-        f"[m][zb]overlay=0:{zone_y},"
-        f"drawtext=textfile='{escape_filter_path(str(title_file))}'{font_arg}:fontsize={title_size}:"
-        f"fontcolor=white:borderw=6:bordercolor=black@0.85:shadowx=0:shadowy=5:shadowcolor=black@0.6:"
-        f"line_spacing=-14:x=(w-text_w)/2:y={zone_y}+({zone_h}-text_h)/2:"
-        f"alpha='min(1,t/0.25)'[pre]"
-    )
+    if show_title:
+        parts.append(
+            f"[m][zb]overlay=0:{zone_y},"
+            f"drawtext=textfile='{escape_filter_path(str(title_file))}'{font_arg}:fontsize={title_size}:"
+            f"fontcolor=white:borderw=6:bordercolor=black@0.85:shadowx=0:shadowy=5:shadowcolor=black@0.6:"
+            f"line_spacing=-14:x=(w-text_w)/2:y={zone_y}+({zone_h}-text_h)/2:"
+            f"alpha='min(1,t/0.25)'[pre]"
+        )
+    else:
+        # The animated hook (motion_graphics.hook_over) is laid over afterwards.
+        parts.append(f"[m][zb]overlay=0:{zone_y}[pre]")
     parts.append(f"[0:v]trim=start={span:.3f},setpts=PTS-STARTPTS[rest]")
     parts.append("[pre][rest]concat=n=2:v=1:a=0,format=yuv420p[v]")
     out = run_dir / "with_preview.mp4"
@@ -1169,6 +1182,17 @@ def _render_and_join(lesson: Lesson, audio_path: Path, output_path: Path, run_di
             scene, scene_duration, scene_file, run_dir, embedded_audio, channel, marks,
             content_type, edge_fades=not transition, reuse_from=reuse_from,
         ))
+
+    # Motion graphics (Remotion) over the hook scene and one dated scene; a
+    # failure leaves the scenes as they were (motion_graphics.py, copied from
+    # the Chronovanta bot).
+    try:
+        from .motion_graphics import apply as add_motion_graphics
+
+        add_motion_graphics(lesson, channel, content_type, run_dir, scene_files,
+                            skip_hook=bool(settings.enable_preview and scene_audio_paths))
+    except Exception as exc:
+        print(f"[motion] skipped: {exc}")
 
     if transition and len(scene_files) > 1:
         for attempt_transition in (transition, 0.0):

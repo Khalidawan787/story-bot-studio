@@ -131,6 +131,23 @@ jobs:
           pip install -q kaggle six
           kaggle --version
 
+      # Remotion draws the motion graphics (src/motion_graphics.py, copied from
+      # the Chronovanta bot): Node, its packages, and the headless Chrome it
+      # renders with. A failure here only means videos without the overlays.
+      - name: Set up Node for motion graphics
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: remotion/package-lock.json
+
+      - name: Install Remotion
+        continue-on-error: true
+        working-directory: remotion
+        run: |
+          npm ci --no-audit --no-fund
+          npx remotion browser ensure
+
       - name: Restore private files
         env:
           BOT_SECRETS_B64: ${{ secrets.BOT_SECRETS_B64 }}
