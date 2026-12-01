@@ -266,6 +266,11 @@ def poll() -> list[str]:
             reply = "Unknown button"
             if len(parts) == 3 and parts[0] == "qa" and parts[1] in {"approve", "reject"} and parts[2].isdigit():
                 reply = decide(int(parts[2]), parts[1] == "approve")
+            elif len(parts) == 3 and parts[0] == "g" and parts[1] in {"approve", "reject"} and parts[2].isdigit():
+                # A Guardian decision (reply to a comment, hide one, add a topic).
+                from .guardian import decide as guardian_decide
+
+                reply = guardian_decide(int(parts[2]), parts[1] == "approve")
             try:
                 api("answerCallbackQuery", callback_query_id=press["id"], text=reply[:190])
             except Exception:
@@ -305,6 +310,12 @@ def daily_summary(force: bool = False) -> str:
     lines = [f"🗓 <b>Daily summary</b> {today}"]
     lines += [f"• {_e(_channel_name(ch))}: {up or 0} up of {made} made" for ch, up, made in rows] \
         or ["No videos were made today."]
+    try:
+        from .guardian import report_lines
+
+        lines += report_lines()
+    except Exception:
+        pass
     try:
         from . import run_log
 

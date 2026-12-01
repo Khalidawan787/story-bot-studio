@@ -799,6 +799,102 @@ th{color:#98a0b5;font-weight:600}.card{background:#161b2b;border:1px solid #262d
 {% endif %}</body></html>"""
 
 
+GUARDIAN_PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Channel Guardian</title><style>
+body{font-family:system-ui,Segoe UI,sans-serif;background:#0f1320;color:#e6e9f2;margin:0;padding:18px}
+a{color:#8fb3ff}h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:18px 0 8px}.muted{color:#98a0b5;font-size:13px}
+.chip{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;font-weight:600;margin-right:4px}
+.critical{background:#331617;color:#ff8f8f}.warn{background:#3a2f12;color:#ffd27a}.info{background:#1f2638;color:#b5bdd3}
+.pending{background:#3a2f12;color:#ffd27a}.done{background:#12331f;color:#7be0a0}.failed,.rejected{background:#331617;color:#ff8f8f}
+.card{background:#161b2b;border:1px solid #262d40;border-radius:12px;padding:12px 14px;margin:0 0 10px}
+button{background:#2b5cff;color:#fff;border:0;border-radius:8px;padding:6px 12px;cursor:pointer}button.ghost{background:#262d40}
+.flash{background:#12331f;color:#7be0a0;padding:8px 12px;border-radius:8px;margin:0 0 12px}
+details summary{cursor:pointer;color:#98a0b5}.cols{display:grid;grid-template-columns:1fr;gap:18px}@media(min-width:1100px){.cols{grid-template-columns:1fr 1fr}}
+</style></head><body>
+<h1>Channel Guardian</h1>
+<div class="muted">Har channel par nazar: masle, ek dafa retry, comment ke jawab ke drafts, topic ideas. Public kaam aap ki ijazat se hi hota hai.
+ <a href="/">Dashboard</a></div>
+{% for m in messages %}<div class="flash">{{m}}</div>{% endfor %}
+<form method="post" action="/guardian/check" style="margin:12px 0"><button type="submit">Check now (this PC)</button></form>
+<div class="cols">
+{% for part in parts %}
+<div>
+<h2>{{part.label}}</h2><div class="muted">{{part.note}}</div>
+{% set pend = part.view.actions|selectattr('status','equalto','pending')|list %}
+<h2>Decisions waiting ({{pend|length}})</h2>
+{% for a in pend %}<div class="card"><span class="chip pending">{{a.kind}}</span> <b>{{a.title}}</b>
+{% if a.data.text %}<div class="muted">“{{a.data.text[:300]}}”</div>{% endif %}
+{% if a.data.reply %}<div>Draft reply: {{a.data.reply}}</div>{% endif %}
+{% if a.data.hook %}<div>Hook: {{a.data.hook}}</div><div class="muted">{{a.data.reason}}</div>{% endif %}
+{% if part.local %}<form method="post" action="/guardian/decide" style="margin-top:6px"><input type="hidden" name="id" value="{{a.id}}">
+<button name="approve" value="1">Approve</button> <button class="ghost" name="approve" value="0">Reject</button></form>
+{% else %}<div class="muted">Approve / Reject on Telegram (the scheduled run carries it out).</div>{% endif %}</div>
+{% else %}<div class="muted">Nothing waits for you.</div>{% endfor %}
+<h2>Open findings ({{part.view.open|length}})</h2>
+{% for f in part.view.open %}<div class="card"><span class="chip {{f.severity}}">{{f.severity}}</span> <b>{{f.title}}</b>
+<span class="muted">{{f.watcher}}{% if f.channel %} &middot; {{f.channel}}{% endif %} &middot; since {{f.first_seen}} &middot; last seen {{f.last_seen}}</span>
+{% if f.detail %}<div class="muted">{{f.detail}}</div>{% endif %}{% if f.done %}<div>Done: {{f.done}}</div>{% endif %}</div>
+{% else %}<div class="muted">No open problems.</div>{% endfor %}
+<details><summary>Resolved ({{part.view.closed|length}}) and decided actions</summary>
+{% for f in part.view.closed %}<div class="card"><span class="chip done">fixed</span> {{f.title}} <span class="muted">closed {{f.resolved_at}}</span></div>{% endfor %}
+{% for a in part.view.actions if a.status != 'pending' %}<div class="card"><span class="chip {{a.status}}">{{a.status}}</span> {{a.title}} <span class="muted">{{a.result or ''}}</span></div>{% endfor %}
+</details>
+</div>
+{% endfor %}
+</div></body></html>"""
+
+
+def _ci_state_db() -> Path | None:
+    """A copy of the scheduled runs' database from the bot-state branch (refreshed every 10 min)."""
+    import subprocess
+    import time
+
+    target = settings.root / "data" / "ci_bot_state.sqlite3"
+    if target.exists() and time.time() - target.stat().st_mtime < 600:
+        return target
+    try:
+        subprocess.run(["git", "fetch", "-q", "origin", "bot-state"], cwd=settings.root, check=True, timeout=60,
+                       capture_output=True)
+        data = subprocess.run(["git", "show", "origin/bot-state:bot.sqlite3"], cwd=settings.root, check=True,
+                              timeout=60, capture_output=True).stdout
+        target.write_bytes(data)
+        return target
+    except Exception:
+        return target if target.exists() else None
+
+
+@app.get("/guardian")
+def guardian_route():
+    from src import guardian
+
+    ci = _ci_state_db()
+    parts = [
+        {"label": "What the scheduled runs found (GitHub)", "local": False,
+         "note": "Copied from the bot-state branch; decisions on Telegram.",
+         "view": guardian.overview(ci) if ci else {"actions": [], "open": [], "closed": []}},
+        {"label": "What this PC found", "local": True, "note": "From 'Check now' on this PC.",
+         "view": guardian.overview()},
+    ]
+    messages = [m for m in (request.args.get("msg") or "").split("\n") if m]
+    return render_template_string(GUARDIAN_PAGE, parts=parts, messages=messages)
+
+
+@app.post("/guardian/check")
+def guardian_check_route():
+    from src import guardian
+
+    lines = guardian.run("pc")
+    return redirect(url_for("guardian_route", msg="\n".join(lines)))
+
+
+@app.post("/guardian/decide")
+def guardian_decide_route():
+    from src import guardian
+
+    reply = guardian.decide(int(request.form.get("id") or 0), request.form.get("approve") == "1")
+    return redirect(url_for("guardian_route", msg=reply))
+
+
 @app.get("/qa")
 def qa_list_route():
     """The last checked videos and their QA verdicts (video_qa.py)."""
@@ -3294,7 +3390,7 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
       <span class="chip">Gemini: {{'ready' if api.gemini else 'not configured'}}</span>
       <span class="chip">OpenAI: {{'ready' if api.openai else 'not configured'}}</span>
       <span class="chip">Pollinations: {{'ready' if api.pollinations else 'off'}}</span>
-      <span class="chip">Openverse: ready</span><span class="chip">Wikimedia: ready</span><span class="chip">Notifications: {{'ready' if api.notifications else 'optional setup'}}</span>
+      <span class="chip">Openverse: ready</span><span class="chip">Wikimedia: ready</span><span class="chip">Notifications: {{'ready' if api.notifications else 'optional setup'}}</span> <a class="chip" href="/guardian" target="_blank">Channel Guardian &#8599;</a> <a class="chip" href="/qa" target="_blank">Video QA &#8599;</a>
     </div>
     <div class="hint" style="margin-top:12px">Paid OpenAI images today: <strong>{{api.openai_images_used}} / {{api.openai_images_limit}}</strong>. When OpenAI billing/quota is unavailable, the next free source is selected automatically.</div>
     <div class="row" style="margin-top:10px"><strong>Image fallback order:</strong><span class="chip">1. OpenAI</span><span class="chip">2. Openverse (free)</span><span class="chip">3. Wikimedia (free)</span><span class="chip">Kids cartoon fallback: Pollinations</span></div>

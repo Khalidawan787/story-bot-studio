@@ -92,6 +92,8 @@ def main() -> None:
 
     sub.add_parser("scorecard", help="Views at 24/72 h, YouTube Analytics per video, and the weekly scorecard.")
     sub.add_parser("telegram-poll", help="Act on the owner's Telegram presses (Approve/Reject, /status).")
+    guard = sub.add_parser("guardian", help="Channel Guardian: every watcher once (findings, phone alerts, decisions).")
+    guard.add_argument("--source", default="ci", choices=["ci", "pc"], help="ci = the scheduled run (does everything).")
     tsum = sub.add_parser("telegram-summary", help="Send the daily Telegram summary (once a day, after 16:00 UTC).")
     tsum.add_argument("--force", action="store_true", help="Send now, whatever the time.")
 
@@ -401,6 +403,12 @@ def main() -> None:
                 print(f"[telegram] {line}")
         except Exception as exc:
             print(f"[telegram] could not read presses ({exc})")
+        return
+    elif args.command == "guardian":
+        from . import guardian
+
+        for line in guardian.run(args.source):
+            print(f"[guardian] {line}")
         return
     elif args.command == "telegram-summary":
         from . import telegram_bot

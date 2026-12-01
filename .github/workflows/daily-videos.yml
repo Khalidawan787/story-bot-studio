@@ -205,6 +205,15 @@ jobs:
         continue-on-error: true
         run: python -m src.cli thumbnail-backfill
 
+      # The Channel Guardian looks at every channel like a person on duty
+      # (src/guardian.py): findings, one retry, comment drafts, topic ideas.
+      - name: Channel Guardian
+        if: always()
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python -m src.cli guardian --source ci
+
       - name: Report
         if: always()
         run: python -m src.cli quota-status
