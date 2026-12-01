@@ -384,6 +384,12 @@ def run_pipeline(
         # 2026-11-13): its empty boxes waited for Studio end-screen elements that
         # were never placed. A long video now ends like a Short, with the narrator's
         # like / share / subscribe / comment line (_with_end_call).
+        # Hits, whooshes and an ambient bed from the real scene times
+        # (sound_design.py, copied from the Chronovanta bot); the music goes on
+        # top and ducks under the voice.
+        from .sound_design import add_sound_design
+
+        made = add_sound_design(made, run_dir, channel)
         made = add_background_music(
             made, run_dir, seed_text=lesson.topic_key, channel=channel, lesson=lesson,
         )
