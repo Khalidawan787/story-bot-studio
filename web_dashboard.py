@@ -359,6 +359,7 @@ def home():
         PAGE, channels=channels, ch=ch, idents=_channel_idents(channels), kit=_brand_kit(ch),
         acct=_account_overview(),
         tg=_telegram_view(),
+        guard=_guardian_view(), qa=_qa_view(ch.id),
         thumb_checks=thumb_checks, thumb_required=thumbnail_required(),
         timelines=timelines, thumb_audit=_thumb_audit_summary(ch.id), comp=_competitor_view(ch.id),
         topics=[(k, v.get("title", k)) for k, v in topics.items()],
@@ -725,6 +726,55 @@ def _account_overview() -> dict:
         return account_info.overview()
     except Exception as exc:
         return {"error": str(exc)}
+
+
+def _guardian_view() -> dict:
+    """Waiting decisions and open problems: the scheduled runs' (bot-state copy) and this PC's."""
+    import threading
+    import time
+
+    try:
+        from src import guardian
+
+        target = settings.root / "data" / "ci_bot_state.sqlite3"
+        if not target.exists() or time.time() - target.stat().st_mtime > 600:
+            threading.Thread(target=_ci_state_db, daemon=True).start()
+        ci = guardian.overview(target) if target.exists() else {"actions": [], "open": []}
+        pc = guardian.overview()
+        pending = [{**a, "ci": True} for a in ci["actions"] if a["status"] == "pending"] + \
+                  [{**a, "ci": False} for a in pc["actions"] if a["status"] == "pending"]
+        seen, open_ = set(), []
+        for f in ci["open"] + pc["open"]:
+            if f["key"] not in seen:
+                seen.add(f["key"])
+                open_.append(f)
+        age = (f"copy from {int((time.time() - target.stat().st_mtime) / 60)} min ago"
+               if target.exists() else "not copied yet")
+        return {"pending": pending, "open": open_, "waiting": len(pending),
+                "urgent": sum(1 for f in open_ if f["severity"] == "critical"), "ci_age": age}
+    except Exception as exc:
+        return {"pending": [], "open": [], "waiting": 0, "urgent": 0, "ci_age": f"unavailable ({exc})"}
+
+
+def _qa_view(channel_id: str) -> dict:
+    """This channel's latest QA verdicts (this PC's database)."""
+    try:
+        from src.db import connect
+        from src.video_qa import _table
+
+        conn = connect()
+        try:
+            _table(conn)
+            conn.row_factory = sqlite3.Row
+            rows = [dict(r) for r in conn.execute(
+                "SELECT video_id, verdict, critical, review, major, minor, created_at FROM qa_reports "
+                "WHERE channel = ? ORDER BY video_id DESC LIMIT 40", (channel_id,))]
+        finally:
+            conn.close()
+        counts = {v: sum(1 for r in rows if r["verdict"] == v) for v in ("pass", "held", "blocked")}
+        return {"rows": rows, "counts": counts, "blocked": counts["blocked"]}
+    except Exception:
+        return {"rows": [], "counts": {}, "blocked": 0}
 
 
 def _telegram_view() -> dict:
@@ -2371,6 +2421,24 @@ PAGE = r"""
   .section-nav button{white-space:nowrap;background:transparent;color:var(--muted);border:1px solid transparent;padding:9px 14px}
   .section-nav button.active{color:#fff;border-color:#5268a5;background:linear-gradient(135deg,#283455,#202945)}
   .dash-section{display:none}.dash-section.active{display:block;animation:sectionIn .16s ease-out}
+  /* Wide screens: the menu is a fixed left sidebar, content uses the full width (2026-12-02). */
+  @media(min-width:901px){
+    .wrap{max-width:none;padding:22px 32px 80px 276px}
+    .section-nav{position:fixed;left:0;top:85px;bottom:0;width:244px;flex-direction:column;gap:4px;
+      overflow-y:auto;overflow-x:hidden;margin:0;padding:18px 12px;border-width:0 1px 0 0;border-radius:0;
+      background:rgba(12,15,27,.97)}
+    .section-nav::before{content:"MENU";font-size:11px;letter-spacing:.12em;color:var(--muted);padding:0 14px 8px}
+    .section-nav button{width:100%;text-align:left;padding:11px 14px;border-radius:10px;font-size:14.5px}
+    .section-nav button:hover{background:#1a2036;color:#e8ebff}
+    .section-nav .nav-sep{height:1px;background:var(--line);margin:8px 6px}
+    .section-nav .nav-badge{float:right;font-size:11px;padding:1px 7px;border-radius:99px;background:#3a2f12;color:var(--warn)}
+  }
+  @media(max-width:900px){.section-nav .nav-sep{display:none}.section-nav .nav-badge{margin-left:6px;font-size:11px;color:var(--warn)}}
+  .g-list{display:flex;flex-direction:column;gap:8px}.g-item{border:1px solid var(--line);border-left:4px solid #59607a;border-radius:10px;padding:9px 12px;background:#161b2e}
+  .g-item.critical{border-left-color:#ff6b6b}.g-item.warn{border-left-color:var(--warn)}.g-item.info{border-left-color:#5b7cff}
+  .g-item .muted{font-size:12.5px}.qa-chip{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;font-weight:600}
+  .qa-chip.pass{background:#12331f;color:#7be0a0}.qa-chip.held{background:#3a2f12;color:#ffd27a}.qa-chip.blocked{background:#331617;color:#ff8f8f}
+  .table-scroll{overflow-x:auto;max-width:100%}
   .section-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:4px 0 14px}
   .section-head h2{font-size:19px;color:#f1f3ff;margin:0}.section-head .muted{max-width:620px;text-align:right}
   details.advanced-card{height:auto}details.advanced-card>summary{cursor:pointer;list-style:none;font-size:16px;font-weight:700;color:#edf0ff}
@@ -2458,12 +2526,15 @@ PAGE = r"""
   </div>
   {% endmacro %}
   <nav class="section-nav" aria-label="Dashboard sections">
-    <button type="button" data-section="overview" class="active">Overview</button>
-    <button type="button" data-section="connections">Connections</button>
-    <button type="button" data-section="create">Create Videos</button>
-    <button type="button" data-section="analytics">Analytics &amp; Queue</button>
-    <button type="button" data-section="library">Video Library</button>
-    <button type="button" data-section="system">System</button>
+    <button type="button" data-section="overview" class="active">🏠 Overview</button>
+    <button type="button" data-section="connections">🔗 Connections</button>
+    <button type="button" data-section="create">🎬 Create Videos</button>
+    <button type="button" data-section="analytics">📊 Analytics &amp; Queue</button>
+    <button type="button" data-section="library">🗂 Video Library</button>
+    <button type="button" data-section="system">⚙️ System</button>
+    <div class="nav-sep"></div>
+    <button type="button" data-section="guardian">🛡 Guardian{% if guard.waiting or guard.urgent %}<span class="nav-badge">{{guard.waiting + guard.urgent}}</span>{% endif %}</button>
+    <button type="button" data-section="videoqa">✅ Video QA{% if qa.blocked %}<span class="nav-badge">{{qa.blocked}}</span>{% endif %}</button>
   </nav>
 
   <section class="dash-section active" id="section-overview">
@@ -3501,6 +3572,39 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
     {% else %}<div class="muted">No videos yet for {{ch.name}}.</div>{% endfor %}
   </div>
   </section>
+
+  <section class="dash-section" id="section-guardian">
+  <div class="section-head"><h2>🛡 Channel Guardian</h2><div class="muted">Har run ke aakhir mein har channel ko dekhta hai. Public kaam aap ki ijazat se.</div></div>
+  <div class="row" style="gap:8px;margin-bottom:12px">
+    <form method="post" action="/guardian/check"><button type="submit">Check now (this PC)</button></form>
+    <a class="chip" href="/guardian" target="_blank">Full page &#8599;</a>
+    <span class="muted" style="font-size:12.5px">GitHub runs: {{guard.ci_age}}</span>
+  </div>
+  <h3 style="margin:6px 0">Decisions waiting ({{guard.pending|length}})</h3>
+  <div class="g-list">{% for a in guard.pending %}<div class="g-item warn"><b>{{a.title}}</b>
+    {% if a.data.text %}<div class="muted">“{{a.data.text[:240]}}”</div>{% endif %}
+    {% if a.data.reply %}<div>Draft reply: {{a.data.reply}}</div>{% endif %}{% if a.data.hook %}<div>Hook: {{a.data.hook}}</div>{% endif %}
+    <div class="muted">{{'Approve / Reject on Telegram.' if a.ci else ''}}</div>
+    {% if not a.ci %}<form method="post" action="/guardian/decide" class="row" style="gap:6px;margin-top:6px"><input type="hidden" name="id" value="{{a.id}}"><button name="approve" value="1">Approve</button><button class="ghost" name="approve" value="0">Reject</button></form>{% endif %}
+  </div>{% else %}<div class="muted">Nothing waits for you.</div>{% endfor %}</div>
+  <h3 style="margin:16px 0 6px">Open problems ({{guard.open|length}})</h3>
+  <div class="g-list">{% for f in guard.open[:40] %}<div class="g-item {{f.severity}}"><b>{{f.title}}</b>
+    <div class="muted">{{f.watcher}}{% if f.channel %} &middot; {{f.channel}}{% endif %} &middot; since {{f.first_seen[:16]}}{% if f.done %} &middot; done: {{f.done}}{% endif %}</div>
+    {% if f.detail %}<div class="muted">{{f.detail[:300]}}</div>{% endif %}</div>{% else %}<div class="muted">No open problems.</div>{% endfor %}</div>
+  </section>
+
+  <section class="dash-section" id="section-videoqa">
+  <div class="section-head"><h2>✅ Video QA</h2><div class="muted">{{ch.name}}: har video upload se pehle jaanchi jati hai. Blocked = kahin nahi jati; review = upload hui, dekh lein.</div></div>
+  <div class="analytics-grid" style="grid-template-columns:repeat(3,minmax(0,1fr))">
+    <div class="metric"><div class="n">{{qa.counts.pass or 0}}</div><div class="l">Passed</div></div>
+    <div class="metric"><div class="n">{{qa.counts.held or 0}}</div><div class="l">Went up, check</div></div>
+    <div class="metric"><div class="n">{{qa.counts.blocked or 0}}</div><div class="l">Blocked</div></div>
+  </div>
+  <div class="table-scroll"><table class="analytics-table"><tr><th>#</th><th>Verdict</th><th>Issues</th><th>Checked</th></tr>
+  {% for r in qa.rows %}<tr><td><a href="/qa/{{r.video_id}}" target="_blank">{{r.video_id}}</a></td><td><span class="qa-chip {{r.verdict}}">{{r.verdict}}</span></td>
+  <td>{% for s in ('critical','review','major','minor') %}{% if r[s] %}<span class="chip">{{r[s]}} {{s}}</span> {% endif %}{% endfor %}</td><td class="muted">{{(r.created_at or '')[:16]}}</td></tr>
+  {% else %}<tr><td colspan="4" class="muted">No video of this channel has been checked on this PC yet. The scheduled runs' reports: <a href="/qa" target="_blank">/qa</a>.</td></tr>{% endfor %}</table></div>
+  </section>
 </div>
 <script>
 function showPlatform(name){
@@ -3514,7 +3618,7 @@ document.querySelectorAll('.platform-tabs button').forEach(x=>x.addEventListener
 function openPlatform(name){showSection('connections');showPlatform(name);}
 function openSetup(){showSection('overview');const el=document.getElementById('yt-setup');if(el)el.scrollIntoView({behavior:'smooth',block:'start'});}
 showPlatform(localStorage.getItem('storybot-platform')||'youtube');function showSection(name){
-  const valid=['overview','connections','create','analytics','library','system'];
+  const valid=['overview','connections','create','analytics','library','system','guardian','videoqa'];
   if(!valid.includes(name)) name='overview';
   document.querySelectorAll('.dash-section').forEach(x=>x.classList.toggle('active',x.id==='section-'+name));
   document.querySelectorAll('.section-nav button').forEach(x=>x.classList.toggle('active',x.dataset.section===name));
