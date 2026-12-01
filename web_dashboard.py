@@ -750,7 +750,15 @@ def telegram_connect_route():
             if ":" not in new_token or " " in new_token:
                 raise RuntimeError("this does not look like a BotFather token (digits:letters)")
             telegram_bot.save(token_value=new_token)
-        me = telegram_bot.api("getMe")
+        try:
+            me = telegram_bot.api("getMe")
+        except RuntimeError as exc:
+            if "could not be reached" not in str(exc) or not telegram_bot.token():
+                raise
+            # This PC's network blocks Telegram: GitHub connects it instead.
+            flash("Token saved. Yeh PC Telegram tak nahi pahunch sakta, is liye GitHub jodega: bot mein Start "
+                  "dabayein, phir Send to GitHub. Agle run par phone par test message aayega.", "ok")
+            return redirect(url_for("home", channel=ch.id) + "#connections")
         chat, name = telegram_bot.find_owner_chat()
         telegram_bot.save(chat=chat)
         if not telegram_bot.send(f"✅ Story Bot Studio is connected, {html.escape(name)}. Alerts and approvals will come here."

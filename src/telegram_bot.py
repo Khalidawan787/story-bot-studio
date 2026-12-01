@@ -45,7 +45,10 @@ def token() -> str:
 
 
 def chat_id() -> str:
-    return str(_saved().get("chat_id") or os.getenv("TELEGRAM_CHAT_ID") or settings.telegram_chat_id or "").strip()
+    # The state copy is found by GitHub when this PC cannot reach Telegram
+    # (its network blocks it; see connect_from_here).
+    return str(_saved().get("chat_id") or os.getenv("TELEGRAM_CHAT_ID") or settings.telegram_chat_id
+               or _state().get("chat_id") or "").strip()
 
 
 def configured() -> bool:
@@ -211,8 +214,26 @@ def status_text() -> str:
     return "\n".join(lines)
 
 
+def connect_from_here() -> str:
+    """Token saved but no chat yet: find the owner's chat from wherever this runs.
+
+    The owner's PC network blocks api.telegram.org (2026-12-02), so the dashboard
+    only saves the token; the next GitHub run finds the chat (the owner pressed
+    Start), keeps its id in data/telegram_state.json and sends a test message.
+    """
+    chat, name = find_owner_chat()
+    state = _state()
+    state["chat_id"] = chat
+    _save_state(state)
+    send(f"✅ Story Bot Studio is connected, {_e(name)}. Alerts will come here.\n"
+         "Commands: /status, /approve &lt;id&gt;")
+    return f"connected to {name}'s chat"
+
+
 def poll() -> list[str]:
     """Read new presses and commands; act on the owner's only, each once."""
+    if token() and not chat_id():
+        return [connect_from_here()]
     if not configured():
         return ["Telegram is not set up; nothing read"]
     state = _state()
