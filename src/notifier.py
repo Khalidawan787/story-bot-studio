@@ -1,25 +1,16 @@
+"""Plain text alerts; kept for old callers. Sent by src/telegram_bot.py."""
 from __future__ import annotations
 
-import json
-import urllib.parse
-import urllib.request
-
-from .config import settings
+import html
 
 
 def is_configured() -> bool:
-    return bool(settings.telegram_bot_token and settings.telegram_chat_id)
+    from .telegram_bot import configured
+
+    return configured()
 
 
 def notify(message: str) -> bool:
-    if not is_configured():
-        return False
-    url = f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage"
-    data = urllib.parse.urlencode({"chat_id": settings.telegram_chat_id, "text": message[:3500]}).encode()
-    try:
-        request = urllib.request.Request(url, data=data, method="POST")
-        with urllib.request.urlopen(request, timeout=15) as response:
-            json.loads(response.read())
-        return True
-    except Exception:
-        return False
+    from .telegram_bot import send
+
+    return send(html.escape(str(message or "")))

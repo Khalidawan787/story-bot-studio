@@ -477,10 +477,21 @@ def _run_short_batch(
                     results.append((label, f"OK {assets.job_id}"))
                 except Exception as exc:
                     results.append((label, f"FAILED {exc}"))
+                    _phone_alert(target.id, "Short", str(exc))
         return results
     finally:
         if locked:
             release_generation_lock(lock_name)
+
+
+def _phone_alert(channel_id: str, kind: str, detail: str) -> None:
+    """A video that could not be made: one Telegram message (never raises)."""
+    try:
+        from .telegram_bot import attempt_failed
+
+        attempt_failed(channel_id, kind, detail)
+    except Exception:
+        pass
 
 
 def run_daily_batch(
@@ -634,6 +645,7 @@ def run_long_video(
         raise
     except Exception as exc:
         run_log.record(channel.id, "long", False, str(exc), title)
+        _phone_alert(channel.id, "long", str(exc))
         raise
     run_log.record(channel.id, "long", True, assets.job_id, title)
     return key, assets

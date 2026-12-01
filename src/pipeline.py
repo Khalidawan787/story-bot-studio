@@ -524,7 +524,7 @@ def run_pipeline(
                 from .schedule import cancel_publish_at
 
                 cancel_publish_at(reservation_key)
-                status, error, publish_at = "duplicate", str(exc), None
+                status, error, publish_at = "duplicate_blocked", str(exc), None
                 print(f"[youtube] {exc}")
             except ThumbnailUploadError as exc:
                 video_url = exc.video_url
@@ -571,6 +571,17 @@ def run_pipeline(
         is_daily=is_daily,
         account=account_id,
         )
+
+    if upload:
+        # Phone alert: up (with its link), waiting for approval (with buttons),
+        # blocked or failed (src/telegram_bot.py). Never stops a video.
+        try:
+            from .telegram_bot import video_event
+
+            video_event(video_db_id, channel_id, str(metadata["title"]), status, video_url, error,
+                        publish_at.isoformat() if publish_at else None)
+        except Exception as exc:
+            print(f"[telegram] skipped ({exc})")
 
     # Cross-platform publishing is independent from YouTube. A social failure
     # is recorded per platform and never marks a valid rendered video failed.

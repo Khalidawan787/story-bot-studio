@@ -91,6 +91,9 @@ def main() -> None:
     rviews.add_argument("--channel", default="", help="Only this channel id (blank = all).")
 
     sub.add_parser("scorecard", help="Views at 24/72 h, YouTube Analytics per video, and the weekly scorecard.")
+    sub.add_parser("telegram-poll", help="Act on the owner's Telegram presses (Approve/Reject, /status).")
+    tsum = sub.add_parser("telegram-summary", help="Send the daily Telegram summary (once a day, after 16:00 UTC).")
+    tsum.add_argument("--force", action="store_true", help="Send now, whatever the time.")
 
     upg = sub.add_parser("upgrade-images", help="Replace tiny/low-quality asset images with fresh AI ones.")
     upg.add_argument("--limit", default="30", help="Maximum images to upgrade.")
@@ -389,6 +392,20 @@ def main() -> None:
         print("\nMost watched:")
         for line in top_videos(10):
             print(line)
+        return
+    elif args.command == "telegram-poll":
+        from . import telegram_bot
+
+        try:
+            for line in telegram_bot.poll():
+                print(f"[telegram] {line}")
+        except Exception as exc:
+            print(f"[telegram] could not read presses ({exc})")
+        return
+    elif args.command == "telegram-summary":
+        from . import telegram_bot
+
+        print(f"[telegram] {telegram_bot.daily_summary(force=args.force)}")
         return
     elif args.command == "scorecard":
         from . import scorecard

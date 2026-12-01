@@ -33,6 +33,8 @@ SECRET_FILES = [
     "credentials/drive_token.json",
     # Facebook Page / TikTok settings, so the daily run can cross-post too.
     "credentials/social_accounts.json",
+    # Telegram bot token and the owner's chat id (src/telegram_bot.py).
+    "credentials/telegram.json",
     "data/pexels_api_key.txt",
     "data/pollinations_api_key.txt",
     "data/cloudflare_account_id.txt",

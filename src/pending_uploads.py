@@ -665,7 +665,7 @@ def _process_row(row: sqlite3.Row, *, bypass_safety_cap: bool = False) -> str:
 
         conn = connect()
         try:
-            conn.execute("UPDATE videos SET status = 'duplicate', error = ? WHERE id = ?", (str(exc), video_id))
+            conn.execute("UPDATE videos SET status = 'duplicate_blocked', error = ? WHERE id = ?", (str(exc), video_id))
             conn.commit()
         finally:
             conn.close()

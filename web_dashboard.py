@@ -358,6 +358,7 @@ def home():
     return render_template_string(
         PAGE, channels=channels, ch=ch, idents=_channel_idents(channels), kit=_brand_kit(ch),
         acct=_account_overview(),
+        tg=_telegram_view(),
         thumb_checks=thumb_checks, thumb_required=thumbnail_required(),
         timelines=timelines, thumb_audit=_thumb_audit_summary(ch.id), comp=_competitor_view(ch.id),
         topics=[(k, v.get("title", k)) for k, v in topics.items()],
@@ -724,6 +725,41 @@ def _account_overview() -> dict:
         return account_info.overview()
     except Exception as exc:
         return {"error": str(exc)}
+
+
+def _telegram_view() -> dict:
+    try:
+        from src import telegram_bot
+
+        return {"token": bool(telegram_bot.token()), "chat": bool(telegram_bot.chat_id())}
+    except Exception:
+        return {"token": False, "chat": False}
+
+
+@app.post("/telegram/connect")
+def telegram_connect_route():
+    """Save the bot token (if given), find the owner's chat, send a test message."""
+    import html
+
+    ch = current_channel()
+    from src import telegram_bot
+
+    new_token = (request.form.get("token") or "").strip()
+    try:
+        if new_token:
+            if ":" not in new_token or " " in new_token:
+                raise RuntimeError("this does not look like a BotFather token (digits:letters)")
+            telegram_bot.save(token_value=new_token)
+        me = telegram_bot.api("getMe")
+        chat, name = telegram_bot.find_owner_chat()
+        telegram_bot.save(chat=chat)
+        if not telegram_bot.send(f"✅ Story Bot Studio is connected, {html.escape(name)}. Alerts and approvals will come here."
+                                 "\nCommands: /status, /approve &lt;id&gt;"):
+            raise RuntimeError("the test message could not be sent")
+        flash(f"Telegram connected to @{me.get('username')}. Test message sent. Ab Send to GitHub dabayein.", "ok")
+    except Exception as exc:
+        flash(f"Telegram: {exc}", "error")
+    return redirect(url_for("home", channel=ch.id) + "#connections")
 
 
 @app.post("/accounts-info/refresh")
@@ -2651,6 +2687,17 @@ PAGE = r"""
   <div class="section-head"><h2>Connections</h2><div class="muted">{{ch.name}}: kaun sa account juda hai aur kya khud post hota hai</div></div>
   {{ connection_cards() }}
   <div class="hint" style="margin:-6px 0 14px">Koi setting ya login badla? Overview &rarr; Setup mein <b>Send to GitHub</b> dabayein, warna roz ka GitHub run purani settings se chalega.</div>
+  <div class="card" style="margin-bottom:18px">
+    <div class="comp-head">
+      <div><strong>Telegram alerts</strong> <span class="chip">{{'connected' if tg.token and tg.chat else 'not set up'}}</span>
+        <div class="hint">Har video ka link, fail/blocked ki wajah, din ka summary, aur approval wali video par Approve / Reject button phone par. 1) Telegram mein <b>@BotFather</b> &rarr; /newbot, token copy karein. 2) Apne naye bot ko kholein aur <b>Start</b> dabayein. 3) Token yahan paste kar ke Connect dabayein. Phir <b>Send to GitHub</b>.</div></div>
+    </div>
+    <form method="post" action="/telegram/connect" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+      <input type="hidden" name="channel" value="{{ch.id}}">
+      <input type="password" name="token" autocomplete="off" placeholder="{{'Token saved (blank = keep it)' if tg.token else 'Bot token from BotFather'}}" style="flex:1;min-width:240px">
+      <button class="green sm" type="submit">{{'Connect and test' if not (tg.token and tg.chat) else 'Test again'}}</button>
+    </form>
+  </div>
   {% if acct and not acct.error %}{% set gh = acct.github %}
   <div class="card" style="margin-bottom:18px">
     <div class="comp-head">

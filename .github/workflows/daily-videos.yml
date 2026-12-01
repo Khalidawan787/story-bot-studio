@@ -136,6 +136,12 @@ jobs:
           BOT_SECRETS_B64: ${{ secrets.BOT_SECRETS_B64 }}
         run: python scripts/ci_secrets.py unpack
 
+      # Approve / Reject pressed on the phone since the last run: an approved
+      # video is uploaded by "Upload anything still waiting" in this same run.
+      - name: Read Telegram presses
+        continue-on-error: true
+        run: python -m src.cli telegram-poll
+
       - name: Use Linux ffmpeg, not the Windows paths from .env
         run: |
           sed -i '/^FFMPEG_BIN=/d;/^FFPROBE_BIN=/d' .env
@@ -202,6 +208,11 @@ jobs:
       - name: Report
         if: always()
         run: python -m src.cli quota-status
+
+      - name: Daily Telegram summary
+        if: always()
+        continue-on-error: true
+        run: python -m src.cli telegram-summary
 
       # A readable table on the run's own page, instead of digging through logs.
       - name: Write the run summary
