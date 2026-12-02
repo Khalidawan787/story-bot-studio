@@ -464,8 +464,17 @@ def _classify(channel, comment: dict) -> tuple[str, str]:
 
 
 def watch_competitors(channels) -> list[dict]:
-    from .competitors import _conn as comp_conn
+    from .competitors import _conn as comp_conn, refresh
 
+    # Read every channel's competitors (at most every 12 hours, refresh's own
+    # limit): Crime and Kids rarely ask for a competitor topic, so their
+    # "Trending abhi" went days old (2026-12-02).
+    for ch in channels:
+        if getattr(ch, "competitors", ()):
+            try:
+                refresh(ch)
+            except Exception as exc:
+                print(f"[guardian] {ch.id}: competitors not read ({exc})")
     found = []
     since = _iso(_now() - timedelta(days=3))
     conn = comp_conn()

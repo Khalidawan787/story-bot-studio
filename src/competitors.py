@@ -358,6 +358,41 @@ def _age(published: str | None) -> str:
     return f"{days}d ago" if days < 30 else f"{days // 30}mo ago"
 
 
+def trending(channel_id: str, days: int = 2, limit: int = 12, db_path=None) -> list[dict]:
+    """Competitor videos published in the last `days`, fastest first (views per day).
+
+    "Trending" means now: the owner saw month-old videos under "Trending abhi"
+    (2026-12-02). A video younger than MIN_AGE has no ratio yet, so the order is
+    by views per day; the ratio is shown when there is one. `db_path`: read
+    another copy (the GitHub runs' database, refreshed every 12 hours there)."""
+    import sqlite3 as _sq
+
+    now = datetime.now(timezone.utc)
+    since = (now - timedelta(days=days)).isoformat()
+    conn = _sq.connect(f"file:{db_path}?mode=ro", uri=True) if db_path else _conn()
+    conn.row_factory = _sq.Row
+    try:
+        rows = [dict(r) for r in conn.execute(
+            """SELECT video_id, competitor_id, competitor_name, title, views, published_at, short, ratio,
+                      used_at, our_title, fetched_at
+               FROM competitor_videos WHERE channel = ? AND published_at >= ?""", (channel_id, since))]
+    except _sq.Error:
+        rows = []
+    finally:
+        conn.close()
+    for v in rows:
+        try:
+            age = now - datetime.fromisoformat(str(v["published_at"]).replace("Z", "+00:00"))
+        except ValueError:
+            age = timedelta(days=days)
+        v["per_day"] = round(int(v["views"] or 0) / max(age.total_seconds() / 86400, 0.25))
+        v.update(views_text=_short_number(v["views"]), per_day_text=_short_number(v["per_day"]),
+                 age=_age(v["published_at"]), thumb=f"https://i.ytimg.com/vi/{v['video_id']}/mqdefault.jpg",
+                 state="made" if v["our_title"] else "making" if v["used_at"] else "new")
+    rows.sort(key=lambda v: -v["per_day"])
+    return rows[:limit]
+
+
 def overview(channel_id: str, limit: int = 30) -> dict:
     """Competitor channels (with picture, subscribers, best topic) and their top recent videos."""
     since = (datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)).isoformat()

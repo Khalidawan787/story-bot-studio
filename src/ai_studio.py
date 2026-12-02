@@ -227,6 +227,15 @@ def seo_audit(channel) -> dict:
     data, used = _data_block(summary, demand, {v["id"]: v["title"] for v in videos})
     theirs = "\n".join(f"- {v['ratio']}x their usual | {v['views']} views | {v['title']}"
                        for v in overview(channel.id, 20)["videos"]) or "- (no competitors set)"
+    # What is trending NOW (the owner's request, 2026-12-02): the competitors'
+    # videos of the last 2 days, fastest first. The topics are built on these.
+    from .competitors import trending
+
+    hot = trending(channel.id, days=2, limit=12)
+    if hot:
+        theirs = ("TRENDING NOW, published in the last 2 days (views per day):\n"
+                  + "\n".join(f"- {v['per_day']}/day | {v['age']} | {v['title']}" for v in hot)
+                  + "\n\nTheir best of the last 30 days:\n" + theirs)
     result = _ai(
         f"{_SEO_RULES}\n\n{_channel_brief(channel)}\n\nOur latest videos (views so far):\n{ours}\n\n"
         f"Competitors' best recent videos (views per day against their usual):\n{theirs}\n\n{data}\n\n"
@@ -241,7 +250,8 @@ def seo_audit(channel) -> dict:
         '"topics": [{"title": "<our original title>", "why": "<evidence from the data above>", '
         '"search_intent": "...", "hook": "<first spoken line>"}], '
         '"title_formulas": ["<pattern with an example>"]}\n'
-        "Give 5-8 problems, 10-15 keywords, 8 topics, 4 title formulas.", strong=True)
+        "Give 5-8 problems, 10-15 keywords, 8 topics, 4 title formulas. Build the topics on what is "
+        "TRENDING NOW (the last 2 days) where it fits this channel, then on the rest.", strong=True)
     result["videos_seen"] = len(videos)
     result["data_used"] = used
     _save(channel.id, "seo_audit", result)

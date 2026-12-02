@@ -360,7 +360,7 @@ def home():
         acct=_account_overview(),
         tg=_telegram_view(),
         guard=_guardian_view(), qa=_qa_view(ch.id), studio=_studio_view_safe(ch),
-        queue=_queue_view(ch), seo_log=_seo_activity(ch), topics_audit=_topics_audit(ch),
+        queue=_queue_view(ch), seo_log=_seo_activity(ch), topics_audit=_topics_audit(ch), trending=_trending_view(ch),
         thumb_checks=thumb_checks, thumb_required=thumbnail_required(),
         timelines=timelines, thumb_audit=_thumb_audit_summary(ch.id), comp=_competitor_view(ch.id),
         topics=[(k, v.get("title", k)) for k, v in topics.items()],
@@ -1209,6 +1209,36 @@ def queue_up():
     except Exception as exc:
         flash(f"Nahi hila saka: {exc}", "error")
     return redirect(url_for("home", channel=ch.id, _anchor="topics"))
+
+
+def _trending_view(ch) -> dict:
+    """Competitor videos of the last 2 days from the freshest data: this PC's, or the
+    GitHub runs' copy (they read the competitors every 12 hours)."""
+    import sqlite3 as _sq
+
+    from src import competitors
+
+    def newest(db):
+        try:
+            conn = _sq.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                return conn.execute("SELECT MAX(fetched_at) FROM competitor_videos WHERE channel = ?",
+                                    (ch.id,)).fetchone()[0] or ""
+            finally:
+                conn.close()
+        except _sq.Error:
+            return ""
+
+    local = newest(settings.db_path)
+    ci = _github_state_db()
+    remote = newest(ci) if ci else ""
+    use_ci = bool(remote) and remote > local
+    try:
+        rows = competitors.trending(ch.id, days=2, limit=12, db_path=ci if use_ci else None)
+    except Exception:
+        rows = []
+    return {"rows": rows, "read": (remote if use_ci else local)[:16].replace("T", " "),
+            "from_github": use_ci}
 
 
 def _topics_audit(ch) -> dict | None:
@@ -4402,19 +4432,18 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
   </div>
 
   <div class="card" style="margin-bottom:14px">
-    <b>🔥 Trending abhi</b> <span class="hint">competitors ki woh videos jo is waqt un ke aam se 2 guna ya zyada chal rahi hain; sirf subject liya jata hai, title aur script hamari apni.</span>
-    {% set hot = comp.videos|selectattr('ratio')|selectattr('ratio', 'ge', 2)|list %}
-    {% for v in hot[:12] %}
+    <b>🔥 Trending abhi</b> <span class="hint">competitors ki pichle 2 din ki videos, sab se tez (views/din) upar; sirf subject liya jata hai, title aur script hamari apni.{% if trending.read %} Padha gaya: {{trending.read}} UTC{{ ' (GitHub)' if trending.from_github else '' }}.{% endif %}</span>
+    {% for v in trending.rows %}
     <form method="post" action="/queue/add" class="st-row">
       <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="competitor"><input type="hidden" name="title" value="{{v.title}}"><input type="hidden" name="from_title" value="{{v.title}}"><input type="hidden" name="ratio" value="{{v.ratio}}"><input type="hidden" name="kind" value="{{ 'short' if v.short else 'long' }}"><input type="hidden" name="anchor" value="topics">
       <img src="{{v.thumb}}" width="96" loading="lazy">
       <div style="flex:1;min-width:0"><b>{{v.title}}</b><div class="muted" style="font-size:12px">{{v.competitor_name}} · {{v.views_text}} views · {{v.age}} · {{ 'Short' if v.short else 'Long' }}</div></div>
-      <span class="st-badge good">{{v.ratio}}x</span>
+      <span class="st-badge good">{{v.per_day_text}}/din</span>{% if v.ratio %}<span class="st-badge">{{v.ratio}}x aam se</span>{% endif %}
       {% if v.state == 'made' %}<span class="st-badge better">✅ hamari bani</span>
       {% elif v.title|lower in lined %}<span class="st-badge measuring">📋 line mein</span>
       {% else %}<button class="green sm" type="submit">➕ Line</button>{% endif %}
     </form>
-    {% else %}<div class="muted" style="margin-top:8px">{% if ch.competitors %}Abhi koi competitor video aam se 2 guna nahi chal rahi.{% else %}Is channel ke competitors nahi hain; <a href="#rivals" onclick="showSection('rivals');return false;">Competitors</a> tab mein daalein.{% endif %}</div>{% endfor %}
+    {% else %}<div class="muted" style="margin-top:8px">{% if ch.competitors %}Pichle 2 din mein competitors ki koi nayi video nahi (ya abhi padhi nahi gayi).{% else %}Is channel ke competitors nahi hain; <a href="#rivals" onclick="showSection('rivals');return false;">Competitors</a> tab mein daalein.{% endif %}</div>{% endfor %}
   </div>
 
   <div class="card" style="margin-bottom:14px;border-color:#3f7a5a" id="next-line">
