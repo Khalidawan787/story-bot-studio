@@ -3308,58 +3308,6 @@ PAGE = r"""
         {% if not setup.github %}<form method="post" action="/github-sync" style="margin-top:6px"><input type="hidden" name="channel" value="{{ch.id}}"><button class="green sm" type="submit">⬆ Send to GitHub</button></form>{% endif %}
       </li>
     </ol>
-    <div class="quick-bar">
-      <span class="hint"><b>Quick links</b> (open them in the Incognito window where the channel owner's Gmail is signed in):</span>
-      <div class="row" style="margin-top:8px;gap:8px;align-items:center">
-        <label class="field" style="flex:0 1 330px">Project ID of this channel's Cloud project
-          <input type="text" id="project-id" placeholder="e.g. protean-atom-511418-d3" value="{{setup.project_id}}" autocomplete="off" spellcheck="false"></label>
-        <span class="hint" id="project-hint">{% if setup.project_id %}Read from the uploaded JSON.{% else %}Paste it after step 1 — every link below then opens straight on that project, no project picking.{% endif %}</span>
-      </div>
-      <ol class="quick-steps">
-        {% for label, url in quick_links %}<li><a href="{{url}}" target="_blank" rel="noopener" data-url="{{url}}" data-base="{{url.split('?')[0]}}" data-first="{{'1' if loop.first else ''}}"><b>{{loop.index}}</b> {{label}} ↗</a> <span class="hint">{{quick_steps[loop.index0][2]}}</span></li>{% endfor %}
-        <li><a href="#own-project"><b>{{quick_links|length + 1}}</b> Upload JSON ↓</a> <span class="hint">Choose the downloaded file → Save Separate Project → Connect &amp; verify → ⬆ Send to GitHub.</span></li>
-      </ol>
-      <button type="button" class="ghost sm" id="copy-links">📋 Copy all links</button>
-      <div class="hint" style="margin-top:10px"><b>For “Branding links”</b> (click to copy): {% for name, value in branding %}{{name}} <code class="cp" title="Click to copy">{{value}}</code>{{ ' · ' if not loop.last else '' }}{% endfor %}</div>
-    </div>
-    <div class="setup-links">
-      <a class="btn-link green" href="/guide?channel={{ch.id}}">📘 Quick guide with screenshots</a>
-      <a class="btn-link ghost" href="/guide?channel={{ch.id}}&mode=full">Full guide (client does part 1)</a>
-    </div>
-    <script>
-    (function () {
-      // Project ID box: rewrites links 2+ to open on that project, remembered per channel.
-      var box = document.getElementById('project-id'), key = 'project-id:{{ch.id}}';
-      if (box) {
-        try { if (!box.value) box.value = localStorage.getItem(key) || ''; } catch (e) {}
-        var apply = function () {
-          var id = box.value.trim().replace(/[^a-z0-9-]/gi, '');
-          document.querySelectorAll('.quick-steps a[data-base]').forEach(function (a) {
-            var url = a.dataset.first || !id ? a.dataset.base : a.dataset.base + '?project=' + id;
-            a.href = url; a.dataset.url = url;
-          });
-          try { localStorage.setItem(key, id); } catch (e) {}
-        };
-        box.addEventListener('input', apply); apply();
-      }
-    })();
-    (function () {
-      var b = document.getElementById('copy-links'); if (!b) return;
-      b.addEventListener('click', function () {
-        var text = Array.prototype.map.call(document.querySelectorAll('.quick-steps a[data-url]'), function (a, i) {
-          return (i + 1) + '. ' + a.textContent.replace(/^\s*\d+\s*/, '').replace(' ↗', '') + ': ' + a.dataset.url;
-        }).join('\n');
-        var done = function () { b.textContent = '✅ Copied'; setTimeout(function () { b.textContent = '📋 Copy all links'; }, 1500); };
-        if (navigator.clipboard) navigator.clipboard.writeText(text).then(done); else done();
-      });
-    })();
-    document.querySelectorAll('code.cp').forEach(function (c) {
-      c.addEventListener('click', function () {
-        var v = c.textContent, back = function () { c.textContent = v; };
-        if (navigator.clipboard) navigator.clipboard.writeText(v).then(function () { c.textContent = '✅ copied'; setTimeout(back, 1200); });
-      });
-    });
-    </script>
     {% if factory %}
     <details style="margin-top:10px"><summary class="hint" style="cursor:pointer">Channel plan{% if ch.topic %}: "{{ch.topic}}"{% endif %}</summary>
       <div class="hint" style="margin-top:6px"><b>Look:</b> {{ {'stock':'real video clips','cartoon':'animated cartoon pictures','still':'AI pictures'}.get(ch.visuals, ch.visuals) }} &middot; <b>Voice:</b> {{ch.voice}} &middot; <b>Tone:</b> {{ch.tone}}</div>
@@ -3526,6 +3474,61 @@ PAGE = r"""
           <span class="hint">{{ a.email or '' }} &middot; aaj {{a.used_today}} / {{a.limit}}</span>
         </div>
         {% else %}<div class="hint">Koi channel nahi.</div>{% endfor %}
+      </div>
+      <div class="tt-group">
+        <h4>Naya Google Cloud project / login (owner ka setup)</h4>
+    <div class="quick-bar">
+      <span class="hint"><b>Quick links</b> (open them in the Incognito window where the channel owner's Gmail is signed in):</span>
+      <div class="row" style="margin-top:8px;gap:8px;align-items:center">
+        <label class="field" style="flex:0 1 330px">Project ID of this channel's Cloud project
+          <input type="text" id="project-id" placeholder="e.g. protean-atom-511418-d3" value="{{setup.project_id}}" autocomplete="off" spellcheck="false"></label>
+        <span class="hint" id="project-hint">{% if setup.project_id %}Read from the uploaded JSON.{% else %}Paste it after step 1 — every link below then opens straight on that project, no project picking.{% endif %}</span>
+      </div>
+      <ol class="quick-steps">
+        {% for label, url in quick_links %}<li><a href="{{url}}" target="_blank" rel="noopener" data-url="{{url}}" data-base="{{url.split('?')[0]}}" data-first="{{'1' if loop.first else ''}}"><b>{{loop.index}}</b> {{label}} ↗</a> <span class="hint">{{quick_steps[loop.index0][2]}}</span></li>{% endfor %}
+        <li><a href="#own-project" onclick="showSection('overview');setTimeout(function(){var e=document.getElementById('own-project');if(e)e.scrollIntoView({behavior:'smooth',block:'start'});},60);return false;"><b>{{quick_links|length + 1}}</b> Upload JSON ↓</a> <span class="hint">Choose the downloaded file → Save Separate Project → Connect &amp; verify → ⬆ Send to GitHub.</span></li>
+      </ol>
+      <button type="button" class="ghost sm" id="copy-links">📋 Copy all links</button>
+      <div class="hint" style="margin-top:10px"><b>For “Branding links”</b> (click to copy): {% for name, value in branding %}{{name}} <code class="cp" title="Click to copy">{{value}}</code>{{ ' · ' if not loop.last else '' }}{% endfor %}</div>
+    </div>
+    <div class="setup-links">
+      <a class="btn-link green" href="/guide?channel={{ch.id}}">📘 Quick guide with screenshots</a>
+      <a class="btn-link ghost" href="/guide?channel={{ch.id}}&mode=full">Full guide (client does part 1)</a>
+    </div>
+    <script>
+    (function () {
+      // Project ID box: rewrites links 2+ to open on that project, remembered per channel.
+      var box = document.getElementById('project-id'), key = 'project-id:{{ch.id}}';
+      if (box) {
+        try { if (!box.value) box.value = localStorage.getItem(key) || ''; } catch (e) {}
+        var apply = function () {
+          var id = box.value.trim().replace(/[^a-z0-9-]/gi, '');
+          document.querySelectorAll('.quick-steps a[data-base]').forEach(function (a) {
+            var url = a.dataset.first || !id ? a.dataset.base : a.dataset.base + '?project=' + id;
+            a.href = url; a.dataset.url = url;
+          });
+          try { localStorage.setItem(key, id); } catch (e) {}
+        };
+        box.addEventListener('input', apply); apply();
+      }
+    })();
+    (function () {
+      var b = document.getElementById('copy-links'); if (!b) return;
+      b.addEventListener('click', function () {
+        var text = Array.prototype.map.call(document.querySelectorAll('.quick-steps a[data-url]'), function (a, i) {
+          return (i + 1) + '. ' + a.textContent.replace(/^\s*\d+\s*/, '').replace(' ↗', '') + ': ' + a.dataset.url;
+        }).join('\n');
+        var done = function () { b.textContent = '✅ Copied'; setTimeout(function () { b.textContent = '📋 Copy all links'; }, 1500); };
+        if (navigator.clipboard) navigator.clipboard.writeText(text).then(done); else done();
+      });
+    })();
+    document.querySelectorAll('code.cp').forEach(function (c) {
+      c.addEventListener('click', function () {
+        var v = c.textContent, back = function () { c.textContent = v; };
+        if (navigator.clipboard) navigator.clipboard.writeText(v).then(function () { c.textContent = '✅ copied'; setTimeout(back, 1200); });
+      });
+    });
+    </script>
       </div>
       <div class="row" style="margin-top:12px">
         <button type="button" class="{{ 'ghost' if setup.youtube and setup.project else 'green' }} sm" onclick="openSetup()">{{ 'Channels / login manage karein' if setup.youtube else 'Setup required →' }}</button>
