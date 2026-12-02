@@ -77,6 +77,13 @@ def pollinations_api_key() -> str:
         return ""
 
 
+def pollinations_model() -> str:
+    """The Pollinations image model. "zimage" became paid (HTTP 402) in Nov 2026;
+    "flux" stays free, with or without a key. POLLINATIONS_MODEL overrides it
+    (copied from the Chronovanta bot, 2026-12-02)."""
+    return (os.getenv("POLLINATIONS_MODEL") or "flux").strip()
+
+
 def pollinations_key_configured() -> bool:
     return bool(pollinations_api_key())
 
@@ -1116,6 +1123,10 @@ def _generate_pollinations_scene_image(scene: Scene, output_path: Path, channel=
     best_data: bytes | None = None
     last_error = "no attempts"
     key = pollinations_api_key()
+    if not key:
+        # The keyless endpoint answers 402 when busy, and its free images are
+        # blurry and watermarked: never a channel's scene (prompt 23, 2026-12-02).
+        raise RuntimeError("Pollinations without a key is not used for scenes")
     for i in range(max(1, attempts)):
         seed = (base_seed + i * 97) % 1_000_000
         params = urllib.parse.urlencode(
@@ -1123,7 +1134,7 @@ def _generate_pollinations_scene_image(scene: Scene, output_path: Path, channel=
                 "width": "1920" if landscape else "1080",
                 "height": "1080" if landscape else "1920",
                 "seed": str(seed),
-                "model": "zimage" if key else "flux",
+                "model": pollinations_model(),
                 "enhance": "true",
                 "nologo": "true",
                 "safe": "true",

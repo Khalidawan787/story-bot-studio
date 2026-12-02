@@ -492,8 +492,31 @@ def _never_written(video_id: int) -> bool:
         conn.close()
 
 
+def studio_manual_ids(channel_id: str | None = None) -> set[int]:
+    """Videos the owner uploads by hand in YouTube Studio (data/studio_manual.json)."""
+    import json
+
+    try:
+        data = json.loads((settings.root / "data" / "studio_manual.json").read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    ids: set[int] = set()
+    for key, values in data.items():
+        if key.startswith("_") or (channel_id and key != channel_id):
+            continue
+        ids.update(int(v) for v in values if str(v).isdigit())
+    return ids
+
+
 def _process_row(row: sqlite3.Row, *, bypass_safety_cap: bool = False) -> str:
     video_id = int(row["id"])
+    if video_id in studio_manual_ids():
+        # The owner uploads this one in YouTube Studio; uploading it here too
+        # would put it on the channel twice (copied from the Chronovanta bot).
+        with sqlite3.connect(settings.db_path) as conn:
+            conn.execute("UPDATE videos SET status = 'studio_manual', error = ? WHERE id = ?",
+                         ("Handed to the owner for a YouTube Studio upload; the bot does not upload it.", video_id))
+        return f"{video_id}: handed to YouTube Studio (owner uploads it), skipped"
     video_path = Path(row["video_path"])
     thumbnail_path = Path(row["thumbnail_path"])
     channel = _row_channel(row)

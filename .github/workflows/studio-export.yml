@@ -1,0 +1,76 @@
+name: Studio export
+
+# A channel's waiting videos for a manual YouTube Studio upload (the website has
+# no API quota). Each video becomes its own small artifact, so a slow or
+# unstable connection only has to retry one video. The videos are listed in
+# data/studio_manual.json, which makes the bot skip them. This run does not
+# change the bot's state, so it can run beside the daily run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Channel id"
+        default: "crime"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      folders: ${{ steps.list.outputs.folders }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore the bot's state
+        run: |
+          for try in 1 2 3; do
+            git fetch --depth=1 origin +bot-state:refs/remotes/origin/bot-state && break
+            [ "$try" = 3 ] && exit 1
+            sleep 15
+          done
+          git archive origin/bot-state | tar -x -C .
+          git checkout HEAD -- data/verified_subjects.json
+          git checkout HEAD -- data/topic_queue.json data/studio_manual.json 2>/dev/null || true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -q -r requirements.txt
+      - name: Restore private files
+        env:
+          BOT_SECRETS_B64: ${{ secrets.BOT_SECRETS_B64 }}
+        run: python scripts/ci_secrets.py unpack > /dev/null
+      - name: Export the waiting videos
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ github.event.inputs.channel }}
+        run: python scripts/studio_export.py --channel "$CHANNEL" --out studio
+      - id: list
+        run: echo "folders=$(cat studio/list.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-all
+          path: studio/**
+          retention-days: 1
+
+  split:
+    needs: export
+    if: needs.export.outputs.folders != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        folder: ${{ fromJson(needs.export.outputs.folders) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: studio-all
+          path: studio
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-${{ matrix.folder }}
+          path: studio/${{ matrix.folder }}/**
+          retention-days: 7
