@@ -297,10 +297,30 @@ def seo_for_video(channel, video_id: str) -> dict:
     return result
 
 
+_SMALL_WORDS = {"a", "an", "and", "as", "at", "but", "by", "for", "in", "of", "on", "or", "the", "to", "vs", "via"}
+
+
+def _title_case(title: str) -> str:
+    """A title the writer returned in lower case ("Why african elephants have
+    names" went live on Pondermals) gets the channel's Title Case. Words that
+    already carry a capital (DNA, iPhone, 2045) are left as they are."""
+    words = title.split(" ")
+    long_words = [w for w in words[1:] if len(w) > 3 and w[:1].isalpha()]
+    if not long_words or any(w[:1].isupper() for w in long_words):
+        return title
+    out = []
+    for i, word in enumerate(words):
+        if any(ch.isupper() for ch in word) or (i and word.lower() in _SMALL_WORDS):
+            out.append(word)
+        else:
+            out.append(word[:1].upper() + word[1:])
+    return " ".join(out)
+
+
 def _clean_seo(result: dict, video: dict) -> dict:
     from .video_qa import TEMPLATE_PHRASES
 
-    titles = [str(t).strip()[:100] for t in result.get("titles") or [] if str(t).strip()][:3]
+    titles = [_title_case(str(t).strip()[:100]) for t in result.get("titles") or [] if str(t).strip()][:3]
     tags, used = [], 0
     for tag in result.get("tags") or []:
         tag = str(tag).strip().lstrip("#")[:60]

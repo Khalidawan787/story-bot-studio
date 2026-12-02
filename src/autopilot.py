@@ -88,8 +88,9 @@ def _recently_changed(channel_id: str, field: str) -> set[str]:
     from .seo_data import changes
 
     since = (datetime.now(timezone.utc) - timedelta(days=COOLDOWN_DAYS)).isoformat()
-    return {c["video_id"] for c in changes(channel_id, 500)
-            if c["applied_at"] >= since and field in (c["fields"] or "")}
+    # Any change counts, not only one of the same kind: a new thumbnail the
+    # day after a new title (it happened) leaves neither one measurable.
+    return {c["video_id"] for c in changes(channel_id, 500) if c["applied_at"] >= since}
 
 
 def candidates(channel, videos: list[dict], field: str) -> list[dict]:
@@ -174,20 +175,19 @@ def run_channel(channel) -> list[str]:
                 ai_studio.seo_audit(channel)
                 audits = ai_studio.latest(channel.id, "seo_audit")
                 notes.append(f"[autopilot] {channel.id}: weekly SEO audit done")
-            from .guardian import _topics_allowed, propose
+            from . import topic_queue
 
-            # Story Bot Studio (the owner's choice, 2026-12-02): a topic is only
-            # suggested, and goes into the bank when the owner approves it
-            # (Guardian action, Telegram buttons); never on fact-checked or news channels.
-            if audits and _done_today(channel.id, "topic") == 0 and _topics_allowed(channel):
+            # The SEO Expert puts its best unused topic in the line of next
+            # videos (the owner's prompt 19, 2026-12-02); at most 3 of its picks
+            # wait. Not on a news channel: its videos are today's news.
+            if audits and _done_today(channel.id, "topic") == 0                     and getattr(channel, "genre", "") != "trending"                     and topic_queue.waiting_count(channel.id, "seo") < 3:
                 used = {r["title"] for r in recent_log(channel.id, 500) if r["kind"] == "topic"}
                 topic = next((t for t in audits[0]["result"].get("topics") or [] if t.get("title") not in used), None)
                 if topic:
-                    propose(f"seo-topic:{channel.id}:{topic['title'][:80]}", "add_topic", channel.id,
-                            f"{channel.name}: {topic['title']}",
-                            {"title": topic["title"], "hook": topic.get("hook", ""), "reason": "SEO Expert audit"})
-                    _log(channel.id, "topic", "", topic["title"], "SEO topic suggested (waits for approval)")
-                    notes.append(f"[autopilot] {channel.id}: SEO topic suggested -> {topic['title']}")
+                    topic_queue.add_auto(channel.id, topic["title"], topic.get("hook", ""), source="seo")
+                    _log(channel.id, "topic", "", topic["title"],
+                         f"put in the line of next videos (hook: {topic.get('hook', '')[:120]})")
+                    notes.append(f"[autopilot] {channel.id}: SEO topic in the line -> {topic['title']}")
         except Exception as exc:
             notes.append(f"[autopilot] {channel.id}: SEO topics skipped: {str(exc)[:150]}")
 

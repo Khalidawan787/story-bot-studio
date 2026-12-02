@@ -273,6 +273,23 @@ def _suggested_subjects(channel: Channel, used: set[str]) -> list[str]:
 def next_article(channel: Channel, long_form: bool = False) -> Article:
     """A real person this channel has not covered yet in this format."""
     used = _used_subjects(channel, long_form)
+    # The owner's line of next videos (dashboard → GitHub) comes first; its
+    # topic still has to be a real Wikipedia article (copied from the Chronovanta bot).
+    from . import topic_queue
+
+    kind = "long" if long_form else "short"
+    queued = topic_queue.take(channel, kind)
+    if queued:
+        try:
+            article = fetch_article(queued["title"], long_form)
+            topic_queue.record_used(queued["id"], channel.id, kind, article.title)
+            print(f"[topic-queue] {channel.id}: next {kind} from the line: {article.title}")
+            return article
+        except Exception as exc:
+            # Marked so it is not tried on every run; the dashboard shows why.
+            topic_queue.record_used(queued["id"], channel.id, kind, "(skipped: no Wikipedia article found)")
+            print(f"[topic-queue] {channel.id}: '{queued['title'][:60]}' has no usable Wikipedia article ({exc}); "
+                  "using the channel's own list")
     names = [name for name in _listed_subjects(channel) if name.lower() not in used]
     # Each channel walks the list in its own order, and its long videos in
     # another, so a channel's Short and long video are not the same person.

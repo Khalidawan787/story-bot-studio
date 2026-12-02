@@ -443,7 +443,9 @@ def _generate_one(channel: Channel, avoid_titles: list[str], scenes: int = SHORT
                 f"Write all {scenes} scenes in full.") if problem else ""
         raw = _script_json(prompt + insights + already_exist_note(clashes) + own_title_note + note)
         clash = title_clash(channel, str(raw.get("title") or ""), avoid_titles)
-        if not clash and inspiration:
+        # A topic from our own line ("own": the owner's or the SEO Expert's) may
+        # keep its wording; only a competitor's title must be rewritten.
+        if not clash and inspiration and not inspiration.get("own"):
             from .competitors import too_similar
 
             if too_similar(str(raw.get("title") or ""), inspiration["title"]):
@@ -478,7 +480,7 @@ def _generate_one(channel: Channel, avoid_titles: list[str], scenes: int = SHORT
     if inspiration:
         from .competitors import mark_written
 
-        mark_written(channel.id, inspiration["video_id"], title)
+        mark_written(channel.id, inspiration["video_id"], title, "short")
     lesson_scenes = []
     for i, sc in enumerate(raw.get("scenes", []), start=1):
         lesson_scenes.append({

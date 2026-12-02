@@ -106,6 +106,9 @@ jobs:
             # Settings kept in the repository, not run state: the copy saved
             # in bot-state is older and must not replace the committed one.
             git checkout HEAD -- data/verified_subjects.json
+            # The line of next videos and the Studio-upload list are set on
+            # the dashboard and live on main (topic_queue.py, studio export).
+            git checkout HEAD -- data/topic_queue.json data/studio_manual.json 2>/dev/null || true
             echo "State restored from the bot-state branch:"
             ls -la bot.sqlite3
             test -s bot.sqlite3
@@ -234,6 +237,9 @@ jobs:
       - name: SEO and thumbnail autopilot
         if: ${{ always() && env.UPLOAD != 'false' }}
         continue-on-error: true
+        env:
+          # Cloudflare's free image allowance is left for the videos.
+          CLOUDFLARE_OFF: "1"
         run: python -m src.cli autopilot
 
       # The Channel Guardian looks at every channel like a person on duty
@@ -243,6 +249,7 @@ jobs:
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          CLOUDFLARE_OFF: "1"
         run: python -m src.cli guardian --source ci
 
       - name: Report

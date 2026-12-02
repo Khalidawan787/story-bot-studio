@@ -5,6 +5,7 @@ import html
 import importlib.util
 import json
 import math
+import os
 import random
 import re
 import subprocess
@@ -121,8 +122,15 @@ def cloudflare_api_token() -> str:
     )
 
 
+def cloudflare_off() -> bool:
+    """CLOUDFLARE_OFF=1 keeps a process (the autopilot and Guardian steps on
+    GitHub) off Cloudflare's free 10,000-a-day allowance, so it is left for the
+    videos (copied from the Chronovanta bot, 2026-12-02)."""
+    return os.getenv("CLOUDFLARE_OFF", "").strip().lower() in ("1", "true", "yes")
+
+
 def cloudflare_image_ready() -> bool:
-    return bool(cloudflare_account_id() and cloudflare_api_token())
+    return bool(cloudflare_account_id() and cloudflare_api_token()) and not cloudflare_off()
 
 
 def save_cloudflare_credentials(account_id: str, api_token: str) -> None:
