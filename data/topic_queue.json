@@ -1,17 +1,5 @@
 {
  "_note": "Next videos, written by the dashboard. The daily GitHub run makes them in order; used ones are recorded in the bot's database.",
- "items": [
-  {
-   "id": "c3d19138ff",
-   "channel": "crime",
-   "title": "TEST TOPIC (delete me): Bass Reeves, Lawman",
-   "hook": "He arrested 3,000 outlaws.",
-   "kind": "short",
-   "source": "owner",
-   "from_title": "",
-   "ratio": 0.0,
-   "added_at": "2026-12-02T14:41:56+00:00"
-  }
- ],
+ "items": [],
  "skip": []
 }
