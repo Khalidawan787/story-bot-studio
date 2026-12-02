@@ -414,6 +414,13 @@ def _prompt(channel: Channel, article: Article, scenes: int, long_form: bool, fe
     if hook:
         # The hook test (hook_tests.py): which TRUE fact opens the video.
         shape = f"{shape}\n{hook}"
+    try:
+        # The SEO Expert's audit: wording, title and opening only, facts stay the SOURCE's.
+        from .ai_studio import audit_brief
+
+        shape += audit_brief(channel, facts_only=True)
+    except Exception:
+        pass
     return (
         f"You write true stories for the video channel '{channel.name}'. Tone: {tone}.\n"
         f"{shape}\n"

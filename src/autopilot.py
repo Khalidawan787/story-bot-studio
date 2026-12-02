@@ -169,8 +169,9 @@ def run_channel(channel) -> list[str]:
         # best unused topic goes into the topic bank every day (no clicking).
         try:
             audits = ai_studio.latest(channel.id, "seo_audit")
-            stale = not audits or (datetime.now(timezone.utc) - datetime.fromisoformat(
-                audits[0]["created_at"])).days >= 7
+            # Every day (the owner's request, 2026-12-02; it was once a week): the
+            # script writer and the daily SEO report always have today's audit.
+            stale = not audits or str(audits[0]["created_at"])[:10] != datetime.now(timezone.utc).date().isoformat()
             if stale:
                 ai_studio.seo_audit(channel)
                 audits = ai_studio.latest(channel.id, "seo_audit")
@@ -237,10 +238,36 @@ def run_all() -> list[str]:
         if not channel.token_path.exists():
             continue
         notes += run_channel(channel)
-    changed = [n.replace("[autopilot] ", "• ") for n in notes
-               if ("->" in n or "new thumbnail" in n or "cleared of filler" in n or "measured" in n)]
-    if changed:
+    try:
         from .notifier import notify
 
-        notify("🤖 Autopilot today\n" + "\n".join(changed)[:3500])
+        notify(daily_report(notes))
+    except Exception as exc:
+        print(f"[autopilot] daily SEO report not sent ({exc})")
     return notes
+
+
+def daily_report(notes: list[str]) -> str:
+    """The SEO Expert's report of the day (the owner's request, 2026-12-02): per
+    channel the audit score, the two biggest reasons views are low with their fix,
+    the topic put in the line and what was changed on YouTube today."""
+    from . import ai_studio
+    from .channels import load_channels
+
+    parts = ["🔎 SEO Expert: aaj ki report"]
+    for channel in load_channels():
+        if not channel.token_path.exists():
+            continue
+        audit = (ai_studio.latest(channel.id, "seo_audit") or [{}])[0]
+        result = audit.get("result") or {}
+        mine = [n.split(": ", 1)[-1] for n in notes if n.startswith(f"[autopilot] {channel.id}:")]
+        lines = [f"\n{channel.name}: score {result.get('score', '?')}/100"]
+        for p in [p for p in result.get("problems") or [] if isinstance(p, dict)][:2]:
+            lines.append(f"• Masla: {str(p.get('issue', ''))[:140]}\n  Hal: {str(p.get('fix', ''))[:160]}")
+        done = [m for m in mine if "nothing to do" not in m and "off" != m]
+        lines += [f"✔ {m[:160]}" for m in done[:4]]
+        if not result:
+            lines.append("• Aaj audit nahi ho saka (AI ya YouTube ne jawab nahi diya).")
+        parts.append("\n".join(lines))
+    parts.append("\nYeh audit har channel ki agli script ko bhi diya jata hai (title, hook, pehle seconds).")
+    return "\n".join(parts)[:3900]

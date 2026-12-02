@@ -292,24 +292,29 @@ def poll() -> list[str]:
 
 
 def daily_summary(force: bool = False) -> str:
-    """Once a day, from the first run after 16:00 UTC: what went up and what did not."""
+    """Once a day, from the day's first run: the last 24 hours. It waited for a run
+    after 16:00 UTC, but from 1 Dec GitHub ran only once a day, in the morning, so
+    it was never sent (2026-12-02)."""
+    from datetime import timedelta
+
     state = _state()
     now = datetime.now(timezone.utc)
     today = now.date().isoformat()
-    if not force and (state.get("summary_day") == today or now.hour < 16):
+    if not force and state.get("summary_day") == today:
         return "summary not due"
+    since = (now - timedelta(hours=24)).isoformat()
     from .db import connect
 
     conn = connect()
     try:
         rows = conn.execute(
             "SELECT channel, SUM(video_url IS NOT NULL), COUNT(*) FROM videos WHERE created_at >= ? "
-            "GROUP BY channel ORDER BY channel", (today,)).fetchall()
+            "GROUP BY channel ORDER BY channel", (since,)).fetchall()
     finally:
         conn.close()
-    lines = [f"🗓 <b>Daily summary</b> {today}"]
+    lines = [f"🗓 <b>Daily summary</b> (last 24 hours, {today})"]
     lines += [f"• {_e(_channel_name(ch))}: {up or 0} up of {made} made" for ch, up, made in rows] \
-        or ["No videos were made today."]
+        or ["No videos were made in the last 24 hours."]
     try:
         from .guardian import report_lines
 
@@ -319,9 +324,9 @@ def daily_summary(force: bool = False) -> str:
     try:
         from . import run_log
 
-        failed = [a for a in run_log.read() if not a.get("ok") and str(a.get("at", "")).startswith(today)]
+        failed = [a for a in run_log.read() if not a.get("ok") and str(a.get("at", "")) >= since]
         if failed:
-            lines.append(f"⚠️ {len(failed)} attempt(s) failed today; /status for what waits.")
+            lines.append(f"⚠️ {len(failed)} attempt(s) failed in 24 hours; /status for what waits.")
     except Exception:
         pass
     if send("\n".join(lines)):

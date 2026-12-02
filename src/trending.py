@@ -601,6 +601,14 @@ def _news_prompt(channel: Channel, trend: Trend, scenes: int, long_form: bool, h
         if hook:
             # The hook test (hook_tests.py) decides how scene 1 opens.
             shape = f"{shape} {hook}"
+        try:
+            # The SEO Expert's audit: wording, title and opening only; the facts
+            # stay the headlines' (2026-12-02).
+            from .ai_studio import audit_brief
+
+            shape += audit_brief(channel, facts_only=True)
+        except Exception:
+            pass
     sport_rule = (
         "   This is a SPORT story. Report only the results, scores, injuries, "
         "transfers and records the headlines state. Do not predict the outcome, "

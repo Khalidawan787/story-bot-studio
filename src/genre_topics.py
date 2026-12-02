@@ -518,13 +518,22 @@ def _insights_note(channel: Channel) -> str:
     """
     if str(channel.genre).lower() == "trending":
         return ""
+    note = ""
     try:
         from .youtube_insights import prompt_note
 
-        return prompt_note(channel)
+        note = prompt_note(channel)
     except Exception as exc:
         print(f"[insights] skipped ({exc})")
-        return ""
+    try:
+        # The SEO Expert's audit: why views are low and what to do in the next
+        # video (the owner's request, 2026-12-02).
+        from .ai_studio import audit_brief
+
+        note += audit_brief(channel)
+    except Exception as exc:
+        print(f"[insights] audit skipped ({exc})")
+    return note
 
 
 def _speech_field(channel: Channel) -> str:

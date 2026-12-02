@@ -359,6 +359,40 @@ def _clean_seo(result: dict, video: dict) -> dict:
             "current": {"title": video["title"], "tags": video["tags"], "description": video["description"]}}
 
 
+def audit_brief(channel, facts_only: bool = False) -> str:
+    """The newest SEO audit of this channel as a note for the script writer, so the
+    next video is made with what the audit found (why views are low, the title
+    formulas and search words that work). "" when there is no audit yet.
+
+    facts_only: a fact-checked or news script; the audit may change the wording,
+    the title and which TRUE fact opens, never the facts themselves."""
+    try:
+        audit = latest(channel.id, "seo_audit")
+    except Exception:
+        return ""
+    if not audit:
+        return ""
+    result = audit[0].get("result") or {}
+    lines = [f"\nSEO EXPERT'S AUDIT of this channel ({str(audit[0].get('created_at', ''))[:10]}, "
+             f"score {result.get('score', '?')}/100). Make this video with it: the TITLE, the HOOK "
+             "(scene 1) and the first seconds must follow it."]
+    problems = [p for p in result.get("problems") or [] if isinstance(p, dict)][:5]
+    if problems:
+        lines.append("Why our views are low, and the fix:")
+        lines += [f"- {str(p.get('issue', ''))[:160]} -> {str(p.get('fix', ''))[:200]}" for p in problems]
+    formulas = result.get("title_formulas") or result.get("formulas") or []
+    formulas = [str(f.get("formula") if isinstance(f, dict) else f)[:120] for f in formulas][:4]
+    if formulas:
+        lines.append("Title formulas that work here: " + " | ".join(formulas))
+    words = [str(k.get("term") if isinstance(k, dict) else k)[:40] for k in result.get("keywords") or []][:10]
+    if words:
+        lines.append("Words viewers search for (use one in the title where it is true): " + ", ".join(words))
+    if facts_only:
+        lines.append("These lessons change only the wording, the title and which TRUE fact opens; every "
+                     "fact still comes from the SOURCE alone.")
+    return "\n".join(lines)[:1800] + "\n"
+
+
 def apply_seo(channel, video_id: str, title: str | None, description: str | None, tags: list[str] | None) -> list[str]:
     """Put the chosen parts on YouTube and keep the change for the before/after check."""
     from .bot_api import update_video_seo
