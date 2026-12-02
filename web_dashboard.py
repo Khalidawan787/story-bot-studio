@@ -3158,109 +3158,6 @@ PAGE = r"""
     </div>
   </div>
 
-  <div class="card comp" style="margin-bottom:18px">
-    <div class="comp-head">
-      <div><strong>Competitors</strong>
-        <div class="hint">Their topics that are working right now become our next videos, written as our own: own script, pictures, thumbnail and a clearly different title. Nothing of theirs is copied.</div></div>
-      <div class="row" style="gap:8px">
-        {% if ch.competitors %}<form method="post" action="/competitors/refresh"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">↻ Read them now</button></form>{% endif %}
-        <button class="ghost sm" type="button" onclick="document.getElementById('comp-edit').toggleAttribute('open')">✎ Edit list</button>
-      </div>
-    </div>
-
-    <details id="comp-edit" {{'' if ch.competitors else 'open'}}>
-      <summary class="hint" style="cursor:pointer;margin-top:8px">Competitor channels ({{ (ch.competitors or [])|length }})</summary>
-      <form method="post" action="/competitors/save" style="margin-top:8px">
-        <input type="hidden" name="channel" value="{{ch.id}}">
-        <textarea name="urls" rows="4" class="comp-ta" placeholder="One per line: https://www.youtube.com/@channelname  or  @channelname">{{ (ch.competitors or [])|join('\n') }}</textarea>
-        <button class="green sm" type="submit" style="margin-top:8px">Save competitors</button>
-      </form>
-    </details>
-
-    {% if comp.channels %}
-    <div class="comp-chans">
-      <button type="button" class="comp-chan active" data-comp-tab="all">
-        <span class="comp-av all">★</span>
-        <span class="comp-meta"><b>All channels</b><small>{{comp.videos|length}} top videos</small></span>
-      </button>
-      {% for c in comp.channels %}
-      <button type="button" class="comp-chan{{' bad' if c.error else ''}}" data-comp-tab="{{c.competitor_id or c.url}}" title="{{c.error or c.name}}">
-        {% if c.avatar %}<img class="comp-av" src="{{c.avatar}}" alt="" loading="lazy" referrerpolicy="no-referrer">{% else %}<span class="comp-av">{{ (c.name or c.url)[:1]|upper }}</span>{% endif %}
-        <span class="comp-meta"><b>{{c.name or c.url}}</b>
-          {% if c.error %}<small style="color:var(--err)">could not read</small>
-          {% else %}<small>{{c.subs_text}} subscribers</small><small>{{c.n}} videos in 30 days{% if c.best %} · best <i class="x {{'hot' if c.best >= 2 else ''}}">{{'%.1f'|format(c.best)}}×</i>{% endif %}</small>{% endif %}
-        </span>
-        {% if not c.error %}<a class="comp-open" href="{{c.link}}" target="_blank" title="Open on YouTube" onclick="event.stopPropagation()">↗</a>{% endif %}
-      </button>
-      {% endfor %}
-    </div>
-
-    <div class="comp-bar">
-      <div class="seg" role="tablist">
-        <button type="button" class="active" data-comp-kind="all">All</button>
-        <button type="button" data-comp-kind="short">Shorts</button>
-        <button type="button" data-comp-kind="long">Long</button>
-      </div>
-      <div class="seg">
-        <button type="button" class="active" data-comp-state="all">Every video</button>
-        <button type="button" data-comp-state="next">Next in line</button>
-        <button type="button" data-comp-state="made">Ours made</button>
-      </div>
-      <span class="hint">Read {{ comp.channels[0].fetched_at|localdt if comp.channels[0].fetched_at else '—' }}</span>
-    </div>
-
-    <div class="comp-grid">
-      {% for v in comp.videos %}
-      <div class="comp-vid" data-comp="{{v.competitor_id}}" data-kind="{{'short' if v.short else 'long'}}" data-state="{{v.state}}">
-        <a class="comp-thumb" href="https://www.youtube.com/watch?v={{v.video_id}}" target="_blank">
-          <img src="{{v.thumb}}" alt="" loading="lazy" referrerpolicy="no-referrer">
-          <span class="x-badge {{'hot' if v.ratio >= 2 else ('warm' if v.ratio >= 1 else 'cold')}}">{{'%.1f'|format(v.ratio)}}× usual</span>
-          {% if v.short %}<span class="kind-badge">SHORT</span>{% endif %}
-        </a>
-        <div class="comp-body">
-          <a class="comp-title" href="https://www.youtube.com/watch?v={{v.video_id}}" target="_blank">{{v.title}}</a>
-          <div class="comp-by">{% if v.avatar %}<img src="{{v.avatar}}" alt="" referrerpolicy="no-referrer">{% endif %}{{v.competitor_name}}</div>
-          <div class="hint">{{v.views_text}} views · {{v.age}}</div>
-          <div class="ours {{v.state}}">
-            {% if v.state == 'made' %}✓ Ours: {{v.our_title}}
-            {% elif v.state == 'making' %}⏳ Our video on this is being made
-            {% elif v.state == 'next' %}➜ Next in line for our video
-            {% else %}— Below their usual, skipped{% endif %}
-          </div>
-        </div>
-      </div>
-      {% endfor %}
-      <div class="comp-empty hint" style="display:none">No videos match this filter.</div>
-    </div>
-    {% elif ch.competitors %}
-    <div class="hint" style="margin-top:10px">Not read yet. Press <b>Read them now</b>.</div>
-    {% endif %}
-  </div>
-  <script>
-  (function () {
-    var root = document.querySelector('.card.comp'); if (!root) return;
-    var f = {comp: 'all', kind: 'all', state: 'all'};
-    function apply() {
-      var shown = 0;
-      root.querySelectorAll('.comp-vid').forEach(function (el) {
-        var ok = (f.comp === 'all' || el.dataset.comp === f.comp) &&
-                 (f.kind === 'all' || el.dataset.kind === f.kind) &&
-                 (f.state === 'all' || el.dataset.state === f.state || (f.state === 'next' && el.dataset.state === 'making'));
-        el.style.display = ok ? '' : 'none'; if (ok) shown++;
-      });
-      var empty = root.querySelector('.comp-empty'); if (empty) empty.style.display = shown ? 'none' : '';
-    }
-    function bind(attr, key) {
-      root.querySelectorAll('[' + attr + ']').forEach(function (b) {
-        b.addEventListener('click', function () {
-          root.querySelectorAll('[' + attr + ']').forEach(function (x) { x.classList.remove('active'); });
-          b.classList.add('active'); f[key] = b.getAttribute(attr); apply();
-        });
-      });
-    }
-    bind('data-comp-tab', 'comp'); bind('data-comp-kind', 'kind'); bind('data-comp-state', 'state');
-  })();
-  </script>
 
   {% if upload_pause %}
   <div class="flash error"><strong>YouTube uploads are temporarily paused.</strong> Video creation still continues and finished videos appear below; YouTube upload/retry will wait until <strong>{{upload_pause[1]|localdt}}</strong>. Reason: {{upload_pause[0]}}</div>
@@ -3300,7 +3197,7 @@ PAGE = r"""
       </li>
       <li class="{{'done' if setup.youtube else ''}}">
         <b>{{'✅' if setup.youtube else '2️⃣'}} YouTube connected</b>
-        <span class="hint">{% if setup.youtube %}Signed in{% if accounts and accounts[0].email %} with <b class="email">{{accounts[0].email}}</b>. Uploads go to the channel named in the table below.{% else %}. <span style="color:var(--warn)">Which Gmail is not known yet: this login is older than the email feature. Press <b>🔗 Reconnect</b> in the table below once (same Gmail), then <b>Send to GitHub</b>.</span>{% endif %}{% else %}Press "Connect &amp; verify" below and sign in with the Google account that owns the YouTube channel.{% endif %}</span>
+        <span class="hint">{% if setup.youtube %}Signed in{% if accounts and accounts[0].email %} with <b class="email">{{accounts[0].email}}</b>. Uploads go to the channel listed in <a href="#youtube" onclick="openPlatform('youtube');return false;">Connections → YouTube</a>.{% else %}. <span style="color:var(--warn)">Which Gmail is not known yet: this login is older than the email feature. Press <b>🔗 Reconnect</b> in <a href="#youtube" onclick="openPlatform('youtube');return false;">Connections → YouTube</a> once (same Gmail), then <b>Send to GitHub</b>.</span>{% endif %}{% else %}Press "Connect &amp; verify" below and sign in with the Google account that owns the YouTube channel.{% endif %}</span>
       </li>
       <li class="{{'done' if setup.github else ''}}">
         <b>{{'✅' if setup.github else '3️⃣'}} Sent to GitHub</b>
@@ -3317,57 +3214,6 @@ PAGE = r"""
     {% endif %}
   </div>
 
-  <div class="card" style="margin-bottom:18px">
-    <div>
-      <strong>YouTube channels for {{ch.name}}</strong>
-      <div class="hint">{{ch.name}} can publish to as many YouTube channels as you like. Each one gets its <b>own topics</b> — the same video is never sent to two of them, so YouTube never sees reused content.</div>
-      {% if api.youtube_project.independent %}
-        <div class="hint" style="color:var(--ok)"><strong>Independent YouTube API project active</strong> for {{ch.name}}.</div>
-      {% else %}
-        <div class="hint" style="color:#ffd27a"><strong>Google quota is shared with:</strong> {{api.youtube_project.shared_with|join(', ')}}. Give an account its own OAuth JSON below for a truly separate quota.</div>
-      {% endif %}
-    </div>
-    <table style="width:100%;margin-top:12px;border-collapse:collapse">
-      <tr style="text-align:left;color:var(--muted);font-size:13px">
-        <th style="padding:6px 8px">Account</th><th style="padding:6px 8px">YouTube channel</th>
-        <th style="padding:6px 8px">Channel Gmail <span class="hint">(YouTube channel)</span></th>
-        <th style="padding:6px 8px">Quota Gmail <span class="hint">(Google Cloud project)</span></th>
-        <th style="padding:6px 8px">Today</th><th style="padding:6px 8px">Status</th><th></th>
-      </tr>
-      {% for a in accounts %}
-      <tr style="border-top:1px solid var(--line)">
-        <td style="padding:8px"><span class="chip">{{a.id}}</span></td>
-        <td style="padding:8px">{{a.name}}</td>
-        <td style="padding:8px">{% if a.email %}<span class="email">{{a.email}}</span>{% elif a.connected %}<span class="hint">not saved — press Reconnect once to show it</span>{% else %}<span class="hint">—</span>{% endif %}</td>
-        <td style="padding:8px">{% if a.project %}<form method="post" action="/project-email" class="row" style="gap:6px;align-items:center;flex-wrap:nowrap"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="project" value="{{a.project}}"><input name="email" type="email" value="{{a.project_email}}" placeholder="project owner's Gmail" style="width:210px;padding:4px 8px;font-size:13px"><button class="ghost sm" type="submit">Save</button></form><div class="hint" style="margin-top:3px">project: {{a.project}}</div>{% else %}<span class="hint">no OAuth JSON found</span>{% endif %}</td>
-        <td style="padding:8px">{{a.used_today}} / {{a.limit}}</td>
-        <td style="padding:8px">{% if a.connected %}<span style="color:var(--ok)">● Connected</span>{% else %}<span style="color:var(--warn)">● Not connected</span>{% endif %}</td>
-        <td style="padding:8px"><div class="row" style="justify-content:flex-end">
-          <form method="post" action="/connect"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="account" value="{{a.id}}"><button class="{{'ghost' if a.connected else 'green'}} sm" type="submit">🔗 {{'Reconnect' if a.connected else 'Connect & verify'}}</button></form>
-          {% if a.connected %}<form method="post" action="/disconnect" onsubmit="return confirm('Disconnect {{a.name}}?')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="account" value="{{a.id}}"><button class="ghost sm" type="submit">Disconnect</button></form>{% endif %}
-          {% if a.id != 'main' %}<form method="post" action="/account-remove" onsubmit="return confirm('Remove {{a.id}} from {{ch.name}}?')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="account" value="{{a.id}}"><button class="red sm" type="submit">Remove</button></form>{% endif %}
-        </div></td>
-      </tr>
-      {% endfor %}
-    </table>
-    <div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line)">
-      <form method="post" action="/account-add" class="row" style="align-items:center;gap:12px">
-        <input type="hidden" name="channel" value="{{ch.id}}">
-        <button class="green" type="submit">➕ Connect another YouTube channel</button>
-        <span class="hint">One click — Google opens, you pick the channel, and it appears in the list above. No names or ids to fill in.</span>
-      </form>
-      <details style="margin-top:10px">
-        <summary class="hint" style="cursor:pointer">Advanced: give this new channel its own upload quota</summary>
-        <form method="post" action="/account-add" class="row" style="margin-top:10px;align-items:flex-end;gap:10px">
-          <input type="hidden" name="channel" value="{{ch.id}}">
-          <label style="flex:0 0 150px">Account id <span class="hint">(optional)</span><input name="account" placeholder="auto" pattern="[a-z0-9][a-z0-9_-]*"></label>
-          <label style="flex:1 1 260px">Own OAuth JSON file <span class="hint">(from a separate Cloud project)</span><input name="client_secret" placeholder="client_secret_{{ch.id}}_ch2.json"></label>
-          <button type="submit">Add &amp; connect</button>
-        </form>
-        <div class="hint" style="margin-top:8px">Accounts sharing one OAuth JSON also share its daily upload quota. Put the JSON file in the app folder first, then type its filename here.</div>
-      </details>
-    </div>
-  </div>
 
   <div class="card" style="margin-bottom:18px">
     <form method="post" action="/youtube-project" enctype="multipart/form-data" class="row" id="own-project">
@@ -3460,6 +3306,59 @@ PAGE = r"""
 
     <div class="platform-panel active" id="platform-youtube">
       <div><strong>YouTube</strong> {% if setup.youtube %}<span class="chip" style="background:rgba(61,220,151,.18);color:var(--ok)">✅ Connected</span>{% else %}<span class="chip" style="color:#ff8a8a">❌ Setup required</span>{% endif %}</div>
+      <div style="margin-top:12px">
+  <div class="card" style="margin-bottom:18px">
+    <div>
+      <strong>YouTube channels for {{ch.name}}</strong>
+      <div class="hint">{{ch.name}} can publish to as many YouTube channels as you like. Each one gets its <b>own topics</b> — the same video is never sent to two of them, so YouTube never sees reused content.</div>
+      {% if api.youtube_project.independent %}
+        <div class="hint" style="color:var(--ok)"><strong>Independent YouTube API project active</strong> for {{ch.name}}.</div>
+      {% else %}
+        <div class="hint" style="color:#ffd27a"><strong>Google quota is shared with:</strong> {{api.youtube_project.shared_with|join(', ')}}. Give an account its own OAuth JSON below for a truly separate quota.</div>
+      {% endif %}
+    </div>
+    <table style="width:100%;margin-top:12px;border-collapse:collapse">
+      <tr style="text-align:left;color:var(--muted);font-size:13px">
+        <th style="padding:6px 8px">Account</th><th style="padding:6px 8px">YouTube channel</th>
+        <th style="padding:6px 8px">Channel Gmail <span class="hint">(YouTube channel)</span></th>
+        <th style="padding:6px 8px">Quota Gmail <span class="hint">(Google Cloud project)</span></th>
+        <th style="padding:6px 8px">Today</th><th style="padding:6px 8px">Status</th><th></th>
+      </tr>
+      {% for a in accounts %}
+      <tr style="border-top:1px solid var(--line)">
+        <td style="padding:8px"><span class="chip">{{a.id}}</span></td>
+        <td style="padding:8px">{{a.name}}</td>
+        <td style="padding:8px">{% if a.email %}<span class="email">{{a.email}}</span>{% elif a.connected %}<span class="hint">not saved — press Reconnect once to show it</span>{% else %}<span class="hint">—</span>{% endif %}</td>
+        <td style="padding:8px">{% if a.project %}<form method="post" action="/project-email" class="row" style="gap:6px;align-items:center;flex-wrap:nowrap"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="project" value="{{a.project}}"><input name="email" type="email" value="{{a.project_email}}" placeholder="project owner's Gmail" style="width:210px;padding:4px 8px;font-size:13px"><button class="ghost sm" type="submit">Save</button></form><div class="hint" style="margin-top:3px">project: {{a.project}}</div>{% else %}<span class="hint">no OAuth JSON found</span>{% endif %}</td>
+        <td style="padding:8px">{{a.used_today}} / {{a.limit}}</td>
+        <td style="padding:8px">{% if a.connected %}<span style="color:var(--ok)">● Connected</span>{% else %}<span style="color:var(--warn)">● Not connected</span>{% endif %}</td>
+        <td style="padding:8px"><div class="row" style="justify-content:flex-end">
+          <form method="post" action="/connect"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="account" value="{{a.id}}"><button class="{{'ghost' if a.connected else 'green'}} sm" type="submit">🔗 {{'Reconnect' if a.connected else 'Connect & verify'}}</button></form>
+          {% if a.connected %}<form method="post" action="/disconnect" onsubmit="return confirm('Disconnect {{a.name}}?')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="account" value="{{a.id}}"><button class="ghost sm" type="submit">Disconnect</button></form>{% endif %}
+          {% if a.id != 'main' %}<form method="post" action="/account-remove" onsubmit="return confirm('Remove {{a.id}} from {{ch.name}}?')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="account" value="{{a.id}}"><button class="red sm" type="submit">Remove</button></form>{% endif %}
+        </div></td>
+      </tr>
+      {% endfor %}
+    </table>
+    <div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line)">
+      <form method="post" action="/account-add" class="row" style="align-items:center;gap:12px">
+        <input type="hidden" name="channel" value="{{ch.id}}">
+        <button class="green" type="submit">➕ Connect another YouTube channel</button>
+        <span class="hint">One click — Google opens, you pick the channel, and it appears in the list above. No names or ids to fill in.</span>
+      </form>
+      <details style="margin-top:10px">
+        <summary class="hint" style="cursor:pointer">Advanced: give this new channel its own upload quota</summary>
+        <form method="post" action="/account-add" class="row" style="margin-top:10px;align-items:flex-end;gap:10px">
+          <input type="hidden" name="channel" value="{{ch.id}}">
+          <label style="flex:0 0 150px">Account id <span class="hint">(optional)</span><input name="account" placeholder="auto" pattern="[a-z0-9][a-z0-9_-]*"></label>
+          <label style="flex:1 1 260px">Own OAuth JSON file <span class="hint">(from a separate Cloud project)</span><input name="client_secret" placeholder="client_secret_{{ch.id}}_ch2.json"></label>
+          <button type="submit">Add &amp; connect</button>
+        </form>
+        <div class="hint" style="margin-top:8px">Accounts sharing one OAuth JSON also share its daily upload quota. Put the JSON file in the app folder first, then type its filename here.</div>
+      </details>
+    </div>
+  </div>
+      </div>
       <div class="tt-group">
         <h4>Google OAuth (Cloud project)</h4>
         {% if setup.project %}<div style="color:var(--ok)">✅ {{ch.name}} ka apna Google project hai: apna upload quota.</div>
@@ -4284,6 +4183,109 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
   {# ============================================================ COMPETITORS #}
   <section class="dash-section" id="section-rivals">
   <div class="section-head"><h2>Competitors</h2><div class="muted">Jo topic un ke liye chal raha hai, us par hamari behtar aur apni video</div></div>
+  <div class="card comp" style="margin-bottom:18px">
+    <div class="comp-head">
+      <div><strong>Competitors</strong>
+        <div class="hint">Their topics that are working right now become our next videos, written as our own: own script, pictures, thumbnail and a clearly different title. Nothing of theirs is copied.</div></div>
+      <div class="row" style="gap:8px">
+        {% if ch.competitors %}<form method="post" action="/competitors/refresh"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">↻ Read them now</button></form>{% endif %}
+        <button class="ghost sm" type="button" onclick="document.getElementById('comp-edit').toggleAttribute('open')">✎ Edit list</button>
+      </div>
+    </div>
+
+    <details id="comp-edit" {{'' if ch.competitors else 'open'}}>
+      <summary class="hint" style="cursor:pointer;margin-top:8px">Competitor channels ({{ (ch.competitors or [])|length }})</summary>
+      <form method="post" action="/competitors/save" style="margin-top:8px">
+        <input type="hidden" name="channel" value="{{ch.id}}">
+        <textarea name="urls" rows="4" class="comp-ta" placeholder="One per line: https://www.youtube.com/@channelname  or  @channelname">{{ (ch.competitors or [])|join('\n') }}</textarea>
+        <button class="green sm" type="submit" style="margin-top:8px">Save competitors</button>
+      </form>
+    </details>
+
+    {% if comp.channels %}
+    <div class="comp-chans">
+      <button type="button" class="comp-chan active" data-comp-tab="all">
+        <span class="comp-av all">★</span>
+        <span class="comp-meta"><b>All channels</b><small>{{comp.videos|length}} top videos</small></span>
+      </button>
+      {% for c in comp.channels %}
+      <button type="button" class="comp-chan{{' bad' if c.error else ''}}" data-comp-tab="{{c.competitor_id or c.url}}" title="{{c.error or c.name}}">
+        {% if c.avatar %}<img class="comp-av" src="{{c.avatar}}" alt="" loading="lazy" referrerpolicy="no-referrer">{% else %}<span class="comp-av">{{ (c.name or c.url)[:1]|upper }}</span>{% endif %}
+        <span class="comp-meta"><b>{{c.name or c.url}}</b>
+          {% if c.error %}<small style="color:var(--err)">could not read</small>
+          {% else %}<small>{{c.subs_text}} subscribers</small><small>{{c.n}} videos in 30 days{% if c.best %} · best <i class="x {{'hot' if c.best >= 2 else ''}}">{{'%.1f'|format(c.best)}}×</i>{% endif %}</small>{% endif %}
+        </span>
+        {% if not c.error %}<a class="comp-open" href="{{c.link}}" target="_blank" title="Open on YouTube" onclick="event.stopPropagation()">↗</a>{% endif %}
+      </button>
+      {% endfor %}
+    </div>
+
+    <div class="comp-bar">
+      <div class="seg" role="tablist">
+        <button type="button" class="active" data-comp-kind="all">All</button>
+        <button type="button" data-comp-kind="short">Shorts</button>
+        <button type="button" data-comp-kind="long">Long</button>
+      </div>
+      <div class="seg">
+        <button type="button" class="active" data-comp-state="all">Every video</button>
+        <button type="button" data-comp-state="next">Next in line</button>
+        <button type="button" data-comp-state="made">Ours made</button>
+      </div>
+      <span class="hint">Read {{ comp.channels[0].fetched_at|localdt if comp.channels[0].fetched_at else '—' }}</span>
+    </div>
+
+    <div class="comp-grid">
+      {% for v in comp.videos %}
+      <div class="comp-vid" data-comp="{{v.competitor_id}}" data-kind="{{'short' if v.short else 'long'}}" data-state="{{v.state}}">
+        <a class="comp-thumb" href="https://www.youtube.com/watch?v={{v.video_id}}" target="_blank">
+          <img src="{{v.thumb}}" alt="" loading="lazy" referrerpolicy="no-referrer">
+          <span class="x-badge {{'hot' if v.ratio >= 2 else ('warm' if v.ratio >= 1 else 'cold')}}">{{'%.1f'|format(v.ratio)}}× usual</span>
+          {% if v.short %}<span class="kind-badge">SHORT</span>{% endif %}
+        </a>
+        <div class="comp-body">
+          <a class="comp-title" href="https://www.youtube.com/watch?v={{v.video_id}}" target="_blank">{{v.title}}</a>
+          <div class="comp-by">{% if v.avatar %}<img src="{{v.avatar}}" alt="" referrerpolicy="no-referrer">{% endif %}{{v.competitor_name}}</div>
+          <div class="hint">{{v.views_text}} views · {{v.age}}</div>
+          <div class="ours {{v.state}}">
+            {% if v.state == 'made' %}✓ Ours: {{v.our_title}}
+            {% elif v.state == 'making' %}⏳ Our video on this is being made
+            {% elif v.state == 'next' %}➜ Next in line for our video
+            {% else %}— Below their usual, skipped{% endif %}
+          </div>
+        </div>
+      </div>
+      {% endfor %}
+      <div class="comp-empty hint" style="display:none">No videos match this filter.</div>
+    </div>
+    {% elif ch.competitors %}
+    <div class="hint" style="margin-top:10px">Not read yet. Press <b>Read them now</b>.</div>
+    {% endif %}
+  </div>
+  <script>
+  (function () {
+    var root = document.querySelector('.card.comp'); if (!root) return;
+    var f = {comp: 'all', kind: 'all', state: 'all'};
+    function apply() {
+      var shown = 0;
+      root.querySelectorAll('.comp-vid').forEach(function (el) {
+        var ok = (f.comp === 'all' || el.dataset.comp === f.comp) &&
+                 (f.kind === 'all' || el.dataset.kind === f.kind) &&
+                 (f.state === 'all' || el.dataset.state === f.state || (f.state === 'next' && el.dataset.state === 'making'));
+        el.style.display = ok ? '' : 'none'; if (ok) shown++;
+      });
+      var empty = root.querySelector('.comp-empty'); if (empty) empty.style.display = shown ? 'none' : '';
+    }
+    function bind(attr, key) {
+      root.querySelectorAll('[' + attr + ']').forEach(function (b) {
+        b.addEventListener('click', function () {
+          root.querySelectorAll('[' + attr + ']').forEach(function (x) { x.classList.remove('active'); });
+          b.classList.add('active'); f[key] = b.getAttribute(attr); apply();
+        });
+      });
+    }
+    bind('data-comp-tab', 'comp'); bind('data-comp-kind', 'kind'); bind('data-comp-state', 'state');
+  })();
+  </script>
   <div class="card" style="margin-bottom:14px">
     <div class="row" style="justify-content:space-between;gap:12px;align-items:flex-start">
       <div><b>Kaise kaam karta hai</b>
