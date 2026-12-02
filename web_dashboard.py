@@ -2027,8 +2027,10 @@ def social_upload_route():
 def analytics_connect():
     ch = current_channel()
 
+    force = request.form.get("force") == "1"
+
     def job():
-        name = youtube_analytics.connect_analytics(ch)
+        name = youtube_analytics.connect_analytics(ch, force=force)
         youtube_analytics.refresh(ch, days=28)
         return f"Analytics permission connected for {name}. Now click Refresh Analytics."
 
@@ -3735,7 +3737,7 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
     {% if analytics.connected %}
     <div class="row" style="gap:8px">
       <form method="post" action="/analytics-refresh"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Refresh Analytics</button></form>
-      <form method="post" action="/analytics-connect" title="Login band ho gaya ho (purani report hi dikhe) to dobara sign in"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">🔗 Reconnect Analytics</button></form>
+      <form method="post" action="/analytics-connect" title="Hamesha Google ka sign-in kholta hai ({{ch.name}} ke Gmail se sign in karein)"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="force" value="1"><button class="ghost sm" type="submit">🔗 Reconnect Analytics</button></form>
     </div>
     {% endif %}
   </div>

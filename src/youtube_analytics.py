@@ -27,10 +27,10 @@ def analytics_token_path(channel) -> Path:
 def is_connected(channel) -> bool:
     return analytics_token_path(channel).exists()
 
-def _credentials(channel, interactive: bool = False) -> Credentials:
+def _credentials(channel, interactive: bool = False, force: bool = False) -> Credentials:
     token = analytics_token_path(channel)
     creds = None
-    if token.exists():
+    if token.exists() and not force:
         try:
             creds = Credentials.from_authorized_user_file(str(token), SCOPES)
         except Exception:
@@ -43,7 +43,7 @@ def _credentials(channel, interactive: bool = False) -> Credentials:
             creds = None
     if creds and creds.valid and creds.has_scopes(SCOPES):
         return creds
-    if not interactive:
+    if not interactive and not force:
         raise AnalyticsPermissionRequired("Connect Analytics once for this channel.")
     if not channel.client_secret_path.exists():
         raise FileNotFoundError(f"Missing client secret: {channel.client_secret_path}")
@@ -53,8 +53,10 @@ def _credentials(channel, interactive: bool = False) -> Credentials:
     token.write_text(creds.to_json(), encoding="utf-8")
     return creds
 
-def connect_analytics(channel) -> str:
-    creds = _credentials(channel, interactive=True)
+def connect_analytics(channel, force: bool = False) -> str:
+    """force: always open Google's sign-in (the Reconnect button), even when the
+    saved login still works."""
+    creds = _credentials(channel, interactive=True, force=force)
     youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
     result = youtube.channels().list(part="snippet", mine=True).execute()
     items = result.get("items", [])
