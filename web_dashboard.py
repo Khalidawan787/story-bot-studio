@@ -360,7 +360,7 @@ def home():
         acct=_account_overview(),
         tg=_telegram_view(),
         guard=_guardian_view(), qa=_qa_view(ch.id), studio=_studio_view_safe(ch),
-        queue=_queue_view(ch), seo_log=_seo_activity(ch),
+        queue=_queue_view(ch), seo_log=_seo_activity(ch), topics_audit=_topics_audit(ch),
         thumb_checks=thumb_checks, thumb_required=thumbnail_required(),
         timelines=timelines, thumb_audit=_thumb_audit_summary(ch.id), comp=_competitor_view(ch.id),
         topics=[(k, v.get("title", k)) for k, v in topics.items()],
@@ -1196,7 +1196,7 @@ def queue_remove():
         flash(topic_queue.remove(request.form.get("id", "")), "ok")
     except Exception as exc:
         flash(f"Nahi hataya ja saka: {exc}", "error")
-    return redirect(url_for("home", channel=ch.id, _anchor="rivals"))
+    return redirect(url_for("home", channel=ch.id, _anchor="topics"))
 
 
 @app.post("/queue/up")
@@ -1208,7 +1208,37 @@ def queue_up():
         flash(topic_queue.move_up(request.form.get("id", "")), "ok")
     except Exception as exc:
         flash(f"Nahi hila saka: {exc}", "error")
-    return redirect(url_for("home", channel=ch.id, _anchor="rivals"))
+    return redirect(url_for("home", channel=ch.id, _anchor="topics"))
+
+
+def _topics_audit(ch) -> dict | None:
+    """The newest SEO audit of this channel: this PC's, or the GitHub runs' (the
+    autopilot audits every week there), whichever is newer."""
+    import json as _json
+    import sqlite3 as _sq
+
+    found = []
+    try:
+        from src import ai_studio
+
+        found += ai_studio.latest(ch.id, "seo_audit")
+    except Exception:
+        pass
+    db = _github_state_db()
+    if db:
+        try:
+            conn = _sq.connect(f"file:{db}?mode=ro", uri=True)
+            conn.row_factory = _sq.Row
+            try:
+                row = conn.execute("SELECT * FROM ai_studio WHERE channel = ? AND kind = 'seo_audit' "
+                                   "ORDER BY id DESC LIMIT 1", (ch.id,)).fetchone()
+            finally:
+                conn.close()
+            if row:
+                found.append({**dict(row), "result": _json.loads(row["result"]), "from_github": True})
+        except _sq.Error:
+            pass
+    return max(found, key=lambda a: a.get("created_at") or "") if found else None
 
 
 def _studio_view_safe(ch) -> dict:
@@ -3055,6 +3085,7 @@ PAGE = r"""
     <button type="button" data-section="seo">🔎 SEO Expert</button>
     <button type="button" data-section="thumbs">🖼 Thumbnail Studio</button>
     <button type="button" data-section="rivals">🥊 Competitors</button>
+    <button type="button" data-section="topics">💡 New Topics{% if queue.waiting %}<span class="nav-badge">{{queue.waiting}}</span>{% endif %}</button>
     <div class="nav-sep"></div>
     <button type="button" data-section="guardian">🛡 Guardian{% if guard.waiting or guard.urgent %}<span class="nav-badge">{{guard.waiting + guard.urgent}}</span>{% endif %}</button>
     <button type="button" data-section="videoqa">✅ Video QA{% if qa.blocked %}<span class="nav-badge">{{qa.blocked}}</span>{% endif %}</button>
@@ -4038,13 +4069,7 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
       <div class="st-step"><b>{{loop.index}}. {{p.issue}}</b><div>{{p.fix}}</div></div>{% endfor %}</div>
     {% endif %}
     {% if a.topics %}
-    <div style="margin-top:14px"><b>Agle topics</b> <span class="hint">🤖 SEO Expert roz in mein se ek khud "Agli videos ki line" mein daalta hai (Competitors tab); audit har hafte khud. Aap bhi button se daal sakte hain.</span></div>
-    <div class="st-steps">{% for t in a.topics[:6] %}
-      <form method="post" action="/queue/add" class="st-step">
-        <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="seo"><input type="hidden" name="topic" value="{{t.title}}"><input type="hidden" name="hook" value="{{t.hook}}"><input type="hidden" name="anchor" value="seo">
-        <b>{{t.title}}</b><div class="hint">{{t.hook}}</div>
-        <button class="ghost sm" type="submit" style="margin-top:6px">➕ Agli video ki line</button>
-      </form>{% endfor %}</div>
+    <div style="margin-top:14px"><b>Agle topics</b> <span class="hint">SEO Expert ke {{a.topics|length}} naye topics <a href="#topics" onclick="showSection('topics');return false;"><b>💡 New Topics</b></a> tab mein hain; wahan se line mein daalein.</span></div>
     {% endif %}
     {% if a %}
     <details class="st-more"><summary>Poori report (sab masle, keywords, formulas, istemaal hua data)</summary>
@@ -4301,30 +4326,7 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
     </div>
   </div>
 
-  <div class="card" style="margin-bottom:14px;border-color:#3f7a5a" id="next-line">
-    <div class="row" style="justify-content:space-between;gap:12px;align-items:flex-start">
-      <div><b>📋 Agli videos ki line</b> <span class="chip">{{queue.waiting}} intezar mein</span>
-        <div class="hint">Jo topic yahan hai, wo seedha GitHub par jata hai. Is channel ki agli daily run pehle isi line se topic leti hai, phir competitors aur apni list se. Script, title aur tasveerein hamari apni hoti hain. SEO Expert, Analyse aur garam topics ke <b>➕ Line</b> button bhi yahin daalte hain.</div></div>
-    </div>
-    <form method="post" action="/queue/add" class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
-      <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="owner"><input type="hidden" name="anchor" value="rivals">
-      <input name="title" placeholder="Topic, jaise: Could thorium reactors power cities by 2050?" style="flex:2;min-width:260px" required>
-      <input name="hook" placeholder="Hook (marzi): pehli line kya ho" style="flex:2;min-width:200px">
-      <select name="kind"><option value="any">Short ya Long</option><option value="short">Sirf Short</option><option value="long">Sirf Long</option></select>
-      <button class="green sm" type="submit">➕ Line mein daalo</button>
-    </form>
-    {% for q in queue.rows %}
-    <div class="st-row">
-      <span class="st-badge {{ 'better' if q.state == 'used' else 'measuring' }}">{{ '✅ bani' if q.state == 'used' else '⏳ ' ~ loop.index ~ ' number' }}</span>
-      <div style="flex:1;min-width:0"><b>{{q.title}}</b>
-        <div class="muted" style="font-size:12px">{{ '🤖 SEO Expert ne khud chuna' if q.auto else {'owner':'👤 aap ne','seo':'🔎 SEO Expert (aap ne daala)','competitor':'🔥 competitor ka garam topic'}.get(q.source, q.source) }}{% if q.ratio %} · {{q.ratio}}x{% endif %} · {{ {'any':'Short/Long','short':'Short','long':'Long'}.get(q.kind, q.kind) }} · {{q.added_at[:10]}}{% if q.hook %} · hook: "{{q.hook[:80]}}"{% endif %}</div>
-        {% if q.state == 'used' %}<div style="font-size:12px;color:var(--ok)">{{q.used_at[:16].replace('T',' ')}} · {{q.our_title or 'video bani'}}</div>{% endif %}</div>
-      {% if q.state != 'used' %}<div class="row" style="gap:6px">
-        {% if not q.auto %}<form method="post" action="/queue/up"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{q.id}}"><button class="ghost sm" type="submit" title="Upar karo">↑</button></form>{% endif %}
-        <form method="post" action="/queue/remove"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{q.id}}"><button class="ghost sm" type="submit" title="Hatao">✕</button></form></div>{% endif %}
-    </div>{% else %}<div class="muted" style="margin-top:8px">Line khaali hai. Khaali ho to bot khud competitors ke garam topic ya apni list se banata hai.</div>{% endfor %}
-    {% if not queue.from_github %}<div class="hint" style="margin-top:6px">GitHub ka haal load ho raha hai; "bani" wali halat thodi der mein dikhegi.</div>{% endif %}
-  </div>
+  <div class="hint" style="margin:0 0 14px">📋 Agli videos ki line, SEO Expert ke topics aur trending topics ab <a href="#topics" onclick="showSection('topics');return false;"><b>💡 New Topics</b></a> tab mein hain.</div>
 
   {% if studio.cv_analysis %}{% set z = studio.cv_analysis.result %}
   <div class="card" style="margin-bottom:14px;border-color:#5268a5" id="cv">
@@ -4378,6 +4380,69 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
   </details>{% endif %}
   </section>
 
+  <section class="dash-section" id="section-topics">
+  <div class="section-head"><h2>💡 New Topics</h2><div class="muted">SEO Expert ke naye topics, abhi trending topics, aur agli videos ki line: sab ek jagah</div></div>
+  {% set a = topics_audit.result if topics_audit else {} %}
+  {% set lined = queue.rows|map(attribute='title')|map('lower')|list %}
+  <div class="card" style="margin-bottom:14px">
+    <div class="row" style="justify-content:space-between;gap:12px;align-items:flex-start">
+      <div><b>🔎 SEO Expert ke naye topics</b> {% if a.topics %}<span class="chip">{{a.topics|length}}</span>{% endif %}
+        <div class="hint">{% if topics_audit %}Audit {{topics_audit.created_at[:10]}} se{{ ' (GitHub)' if topics_audit.from_github else '' }}. {% endif %}🤖 Har din in mein se ek khud line mein jata hai (news channels ke ilawa); audit har hafte khud hota hai. Jo pasand ho, abhi <b>➕ Line</b> dabayein.</div></div>
+      <form method="post" action="/studio/seo-audit"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">{{ 'Naye topics (audit dobara)' if topics_audit else 'Audit chalao' }}</button></form>
+    </div>
+    {% if a.topics %}
+    <div class="st-steps">{% for tp in a.topics %}
+      <form method="post" action="/queue/add" class="st-step">
+        <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="seo"><input type="hidden" name="topic" value="{{tp.title}}"><input type="hidden" name="hook" value="{{tp.hook}}"><input type="hidden" name="anchor" value="topics">
+        <b>{{tp.title}}</b><div class="hint">{{tp.hook}}</div>
+        {% if tp.title|lower in lined %}<span class="st-badge measuring" style="margin-top:6px;display:inline-block">📋 line mein hai</span>
+        {% else %}<button class="ghost sm" type="submit" style="margin-top:6px">➕ Line</button>{% endif %}
+      </form>{% endfor %}</div>
+    {% else %}<div class="muted" style="margin-top:8px">Abhi koi topic nahi. <b>Audit chalao</b> dabayein (YouTube se is channel ki videos padh kar naye topics deta hai).</div>{% endif %}
+  </div>
+
+  <div class="card" style="margin-bottom:14px">
+    <b>🔥 Trending abhi</b> <span class="hint">competitors ki woh videos jo is waqt un ke aam se 2 guna ya zyada chal rahi hain; sirf subject liya jata hai, title aur script hamari apni.</span>
+    {% set hot = comp.videos|selectattr('ratio')|selectattr('ratio', 'ge', 2)|list %}
+    {% for v in hot[:12] %}
+    <form method="post" action="/queue/add" class="st-row">
+      <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="competitor"><input type="hidden" name="title" value="{{v.title}}"><input type="hidden" name="from_title" value="{{v.title}}"><input type="hidden" name="ratio" value="{{v.ratio}}"><input type="hidden" name="kind" value="{{ 'short' if v.short else 'long' }}"><input type="hidden" name="anchor" value="topics">
+      <img src="{{v.thumb}}" width="96" loading="lazy">
+      <div style="flex:1;min-width:0"><b>{{v.title}}</b><div class="muted" style="font-size:12px">{{v.competitor_name}} · {{v.views_text}} views · {{v.age}} · {{ 'Short' if v.short else 'Long' }}</div></div>
+      <span class="st-badge good">{{v.ratio}}x</span>
+      {% if v.state == 'made' %}<span class="st-badge better">✅ hamari bani</span>
+      {% elif v.title|lower in lined %}<span class="st-badge measuring">📋 line mein</span>
+      {% else %}<button class="green sm" type="submit">➕ Line</button>{% endif %}
+    </form>
+    {% else %}<div class="muted" style="margin-top:8px">{% if ch.competitors %}Abhi koi competitor video aam se 2 guna nahi chal rahi.{% else %}Is channel ke competitors nahi hain; <a href="#rivals" onclick="showSection('rivals');return false;">Competitors</a> tab mein daalein.{% endif %}</div>{% endfor %}
+  </div>
+
+  <div class="card" style="margin-bottom:14px;border-color:#3f7a5a" id="next-line">
+    <div class="row" style="justify-content:space-between;gap:12px;align-items:flex-start">
+      <div><b>📋 Agli videos ki line</b> <span class="chip">{{queue.waiting}} intezar mein</span>
+        <div class="hint">Jo topic yahan hai, wo seedha GitHub par jata hai. Is channel ki agli daily run pehle isi line se topic leti hai, phir competitors aur apni list se. Script, title aur tasveerein hamari apni hoti hain. SEO Expert, Analyse aur garam topics ke <b>➕ Line</b> button bhi yahin daalte hain.</div></div>
+    </div>
+    <form method="post" action="/queue/add" class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
+      <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="owner"><input type="hidden" name="anchor" value="topics">
+      <input name="title" placeholder="Topic, jaise: Could thorium reactors power cities by 2050?" style="flex:2;min-width:260px" required>
+      <input name="hook" placeholder="Hook (marzi): pehli line kya ho" style="flex:2;min-width:200px">
+      <select name="kind"><option value="any">Short ya Long</option><option value="short">Sirf Short</option><option value="long">Sirf Long</option></select>
+      <button class="green sm" type="submit">➕ Line mein daalo</button>
+    </form>
+    {% for q in queue.rows %}
+    <div class="st-row">
+      <span class="st-badge {{ 'better' if q.state == 'used' else 'measuring' }}">{{ '✅ bani' if q.state == 'used' else '⏳ ' ~ loop.index ~ ' number' }}</span>
+      <div style="flex:1;min-width:0"><b>{{q.title}}</b>
+        <div class="muted" style="font-size:12px">{{ '🤖 SEO Expert ne khud chuna' if q.auto else {'owner':'👤 aap ne','seo':'🔎 SEO Expert (aap ne daala)','competitor':'🔥 competitor ka garam topic'}.get(q.source, q.source) }}{% if q.ratio %} · {{q.ratio}}x{% endif %} · {{ {'any':'Short/Long','short':'Short','long':'Long'}.get(q.kind, q.kind) }} · {{q.added_at[:10]}}{% if q.hook %} · hook: "{{q.hook[:80]}}"{% endif %}</div>
+        {% if q.state == 'used' %}<div style="font-size:12px;color:var(--ok)">{{q.used_at[:16].replace('T',' ')}} · {{q.our_title or 'video bani'}}</div>{% endif %}</div>
+      {% if q.state != 'used' %}<div class="row" style="gap:6px">
+        {% if not q.auto %}<form method="post" action="/queue/up"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{q.id}}"><button class="ghost sm" type="submit" title="Upar karo">↑</button></form>{% endif %}
+        <form method="post" action="/queue/remove"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{q.id}}"><button class="ghost sm" type="submit" title="Hatao">✕</button></form></div>{% endif %}
+    </div>{% else %}<div class="muted" style="margin-top:8px">Line khaali hai. Khaali ho to bot khud competitors ke garam topic ya apni list se banata hai.</div>{% endfor %}
+    {% if not queue.from_github %}<div class="hint" style="margin-top:6px">GitHub ka haal load ho raha hai; "bani" wali halat thodi der mein dikhegi.</div>{% endif %}
+  </div>
+  </section>
+
   <section class="dash-section" id="section-guardian">
   <div class="section-head"><h2>🛡 Channel Guardian</h2><div class="muted">Har run ke aakhir mein har channel ko dekhta hai. Public kaam aap ki ijazat se.</div></div>
   <div class="row" style="gap:8px;margin-bottom:12px">
@@ -4423,7 +4488,7 @@ document.querySelectorAll('.platform-tabs button').forEach(x=>x.addEventListener
 function openPlatform(name){showSection('connections');showPlatform(name);}
 function openSetup(){showSection('overview');const el=document.getElementById('yt-setup');if(el)el.scrollIntoView({behavior:'smooth',block:'start'});}
 showPlatform(localStorage.getItem('storybot-platform')||'youtube');function showSection(name){
-  const valid=['overview','connections','create','analytics','library','system','seo','thumbs','rivals','guardian','videoqa'];
+  const valid=['overview','connections','create','analytics','library','system','seo','thumbs','rivals','topics','guardian','videoqa'];
   if(!valid.includes(name)) name='overview';
   document.querySelectorAll('.dash-section').forEach(x=>x.classList.toggle('active',x.id==='section-'+name));
   document.querySelectorAll('.section-nav button').forEach(x=>x.classList.toggle('active',x.dataset.section===name));
