@@ -451,7 +451,10 @@ def _news_metadata(lesson: Lesson, channel, content_type: str) -> dict[str, obje
     keywords = _keyword_phrases(lesson)
     core = _GENRE_KEYWORDS["trending"]
     subject = clean_title.lower()
-    title = _seo_title(clean_title, channel.seo_suffix, core[:2])
+    # No suffix (World Trending, the owner's choice 2026-12-02: "| Trending World
+    # News Explained" wasted the title): nothing else is tacked on either; the
+    # news keyword belongs at the front, where the writer puts it.
+    title = _seo_title(clean_title, channel.seo_suffix, core[:2] if channel.seo_suffix else [])
 
     description = _assemble_description([
         lesson.intro or f"What is happening with {subject}, and why it matters.",

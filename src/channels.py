@@ -85,6 +85,10 @@ class Channel:
     # Stock clips with no people in them (a fact channel always: no stranger
     # next to a real name).
     clips_without_people: bool = False
+    # A short subscribe line at the end of scene 2 (about 10-15 seconds in), as
+    # well as the closing call (World Valor, the owner's choice 2026-12-02,
+    # from the SEO audit: few views became subscribers).
+    early_subscribe_call: bool = False
     # Long videos only on these weekdays ("Mon", "Wed", "Fri"); empty = every
     # day. long_scenes sets their length (55 scenes ~ 14-16 minutes); 0 keeps
     # the daily run's default (~5 minutes).

@@ -289,6 +289,26 @@ def _with_end_call(lesson: Lesson, channel) -> Lesson:
     return dataclasses.replace(lesson, scenes=scenes)
 
 
+EARLY_CALL = "If stories like this move you, subscribe so you never miss one."
+
+
+def _with_early_call(lesson: Lesson, channel) -> Lesson:
+    """A short subscribe line at the end of scene 2, about 10-15 seconds in, for a
+    channel with `early_subscribe_call` (World Valor, 2026-12-02). Scene 1, the
+    hook, is left alone; never on made-for-kids channels."""
+    import dataclasses
+
+    if not getattr(channel, "early_subscribe_call", False) or getattr(channel, "made_for_kids", False)             or len(lesson.scenes) < 3:
+        return lesson
+    second = lesson.scenes[1]
+    if EARLY_CALL in second.line:
+        return lesson
+    speech = f"{second.speech} {EARLY_CALL}" if second.speech else ""
+    scenes = [lesson.scenes[0], dataclasses.replace(second, line=f"{second.line} {EARLY_CALL}", speech=speech),
+              *lesson.scenes[2:]]
+    return dataclasses.replace(lesson, scenes=scenes)
+
+
 def run_pipeline(
     lesson: Lesson, upload: bool = False, channel=None, content_type: str = "short",
     queue: bool | None = None, resume_run_dir: Path | None = None,
@@ -313,6 +333,7 @@ def run_pipeline(
     if content_type == "short" and _needs_interactive_rewrite(lesson, channel):
         lesson = _interactive_kids_lesson(lesson)
     lesson = _with_end_call(lesson, channel)
+    lesson = _with_early_call(lesson, channel)
     run_dir = Path(resume_run_dir).resolve() if resume_run_dir else settings.runs_dir / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     job_id = run_dir.name
     run_dir.mkdir(parents=True, exist_ok=True)
