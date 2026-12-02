@@ -478,6 +478,9 @@ def _run_short_batch(
                 except Exception as exc:
                     results.append((label, f"FAILED {exc}"))
                     _phone_alert(target.id, "Short", str(exc))
+                    from . import run_log
+
+                    run_log.record(target.id, "short", False, str(exc), topic_key)
         return results
     finally:
         if locked:

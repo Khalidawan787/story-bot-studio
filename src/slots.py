@@ -124,8 +124,11 @@ def due_slots(now: datetime | None = None) -> set[int]:
 # video that day: Crime and World Valor (4 Shorts a day each) made 0-1 a day
 # from 27 Nov. So a scheduled run also builds the channels of the next AHEAD
 # slots (8 hours); their videos are uploaded with their own release times, so
-# being built early changes nothing on YouTube (2026-12-02).
-AHEAD = 4
+# being built early changes nothing on YouTube (2026-12-02). From 1 Dec GitHub
+# started only ONE run a day (07:10, 08:10 UTC), so World Trending's 22:30 slot
+# was never reached: a run now builds all of today's remaining slots, and the
+# time budget (out_of_time) leaves the rest to the next run, overdue first.
+AHEAD = 9
 # A run stops starting new channels after this many minutes, so the job's
 # 330-minute limit is never reached; what is left goes to the next run.
 RUN_BUDGET_MINUTES = 240

@@ -264,7 +264,10 @@ def _suggested_subjects(channel: Channel, used: set[str]) -> list[str]:
         brief += f" All 15 must be from {country} (born there or best known as its citizens)."
     raw = _script_json(
         brief + "\n"
-        f"Do not repeat any of these: {'; '.join(sorted(used))[:3000] or 'none'}.\n"
+        # The whole list: cut at 3,000 characters (alphabetically) it hid most of
+        # Crime's 200+ used names, the model offered them again and Crime made no
+        # video on 2 Dec 2026.
+        f"Do not repeat any of these: {'; '.join(sorted(used))[:12000] or 'none'}.\n"
         'Return ONLY JSON: {"names": [str]}'
     )
     return [str(name).strip() for name in raw.get("names") or [] if str(name).strip()]
@@ -296,10 +299,21 @@ def next_article(channel: Channel, long_form: bool = False) -> Article:
     random.Random(f"{channel.id}:{long_form}").shuffle(names)
     for pool in (names, None):
         if pool is None:
-            try:
-                pool = [name for name in _suggested_subjects(channel, used) if name.lower() not in used]
-            except Exception as exc:
-                raise RuntimeError(f"No unused real subject left and none could be suggested ({exc})") from exc
+            # Asked up to three times: a list of names that were all used
+            # already is asked again with those names excluded too.
+            pool, offered_before = [], set()
+            for _attempt in range(3):
+                try:
+                    offered = _suggested_subjects(channel, used | offered_before)
+                except Exception as exc:
+                    raise RuntimeError(f"No unused real subject left and none could be suggested ({exc})") from exc
+                pool = [name for name in offered
+                        if name.lower() not in used and name.lower() not in offered_before]
+                if pool:
+                    break
+                offered_before |= {name.lower() for name in offered}
+                print(f"[verified_facts] {channel.id}: all {len(offered)} suggested subjects were used already; "
+                      "asking again")
         for name in pool[:12]:
             try:
                 article = fetch_article(name, long_form)

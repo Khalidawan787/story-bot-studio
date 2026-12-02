@@ -213,19 +213,22 @@ def watch_runs(source: str) -> list[dict] | None:
 
     if not github_artifacts.available():
         return None
-    data = json.loads(github_artifacts.github("actions/workflows/daily-videos.yml/runs?per_page=8"))
+    data = json.loads(github_artifacts.github("actions/runs?per_page=30"))
     runs = [r for r in data.get("workflow_runs") or [] if r.get("status") == "completed"]
-    failed = 0
+    # Only the latest finished run of each workflow counts: a failure that a
+    # later run fixed is history (copied from the Chronovanta bot, prompt 21).
+    # Workflows run by hand (Studio export, setup) are not watched.
+    latest: dict[str, dict] = {}
     for run in runs:
-        if run.get("conclusion") in {"failure", "timed_out"}:
-            failed += 1
-        else:
-            break
-    if not failed:
-        return []
-    last = runs[0]
-    return [finding("runs:failed", "", "runs", "critical" if failed >= 2 else "warn",
-                    f"The last {failed} scheduled run(s) failed", last.get("html_url") or "")]
+        name = str(run.get("name") or "")
+        if run.get("event") == "workflow_dispatch" and name != "Daily videos":
+            continue
+        if any(word in name.lower() for word in ("setup", "connect", "studio export")):
+            continue
+        latest.setdefault(name, run)
+    return [finding(f"runs:{name}", "", "runs", "critical" if name == "Daily videos" else "warn",
+                    f"GitHub run failed: {name}", run.get("html_url") or "")
+            for name, run in latest.items() if run.get("conclusion") in {"failure", "timed_out"}]
 
 
 def watch_videos(source: str) -> list[dict]:
@@ -271,6 +274,40 @@ def watch_videos(source: str) -> list[dict]:
                 done = "reminded on Telegram"
             found.append(finding(f"videos:approval:{vid}", channel, "videos", "warn",
                                  f"#{vid} waits for approval for {age.days} day(s): {title}", "", done))
+    return found
+
+
+def watch_production(channels, now: datetime | None = None) -> list[dict]:
+    """Is every channel still making videos? (prompt 21, from the Chronovanta bot)
+
+    Per channel per UTC day: nothing made and 2+ builds failed -> "No video made
+    today: N builds failed" with the last error; nothing made by 14:00 UTC ->
+    "No video made today". The key holds the date, so the phone hears it once."""
+    from .run_log import read
+
+    now = now or _now()
+    today = now.date().isoformat()
+    entries = [e for e in read() if isinstance(e, dict) and str(e.get("at", ""))[:10] == today]
+    conn = _connect_db()
+    try:
+        made = dict(conn.execute("SELECT channel, COUNT(*) FROM videos WHERE substr(created_at, 1, 10) = ? "
+                                 "GROUP BY channel", (today,)).fetchall())
+    finally:
+        conn.close()
+    found = []
+    for ch in channels:
+        mine = [e for e in entries if e.get("channel") == ch.id]
+        if made.get(ch.id) or any(e.get("ok") for e in mine):
+            continue
+        failed = [e for e in mine if not e.get("ok")]
+        if len(failed) >= 2:
+            found.append(finding(f"production:{ch.id}:{today}", ch.id, "videos", "warn",
+                                 f"{ch.name}: no video made today: {len(failed)} builds failed",
+                                 str(failed[-1].get("detail") or "")[:300]))
+        elif now.hour >= 14:
+            found.append(finding(f"production:{ch.id}:{today}", ch.id, "videos", "warn",
+                                 f"{ch.name}: no video made today",
+                                 "No build ran or finished for this channel since midnight UTC."))
     return found
 
 
@@ -521,7 +558,8 @@ def run(source: str = "ci") -> list[str]:
     if source == "ci":
         # These change state or spend quota once per day/comment: only the
         # scheduled run does them, so the PC never doubles them.
-        steps += [("analytics", lambda: watch_analytics(channels)),
+        steps += [("production", lambda: watch_production(channels)),
+                  ("analytics", lambda: watch_analytics(channels)),
                   ("comments", lambda: watch_comments(channels)),
                   ("competitors", lambda: watch_competitors(channels)),
                   ("topics", lambda: watch_topics(channels))]
