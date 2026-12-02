@@ -2042,7 +2042,16 @@ def analytics_refresh():
     ch = current_channel()
 
     def job():
-        data = youtube_analytics.refresh(ch, days=28)
+        try:
+            data = youtube_analytics.refresh(ch, days=28)
+        except youtube_analytics.AnalyticsPermissionRequired:
+            # The saved login no longer works (Kids and World Trending were made
+            # with a Google app that was deleted, 2026-12-02): sign in again now
+            # instead of showing the old cached report for ever.
+            youtube_analytics.connect_analytics(ch)
+            data = youtube_analytics.refresh(ch, days=28)
+            return (f"Analytics reconnected and refreshed: {data['start_date']} to {data['end_date']}. "
+                    "Now press Send to GitHub.")
         return f"Analytics refreshed: {data['start_date']} to {data['end_date']}"
 
     start_job(f"[{ch.id}] Refresh Analytics", job)
@@ -3724,7 +3733,10 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
   <div class="row" style="justify-content:space-between;margin-top:22px">
     <h2 style="margin:0">YouTube Analytics: Last 28 Days</h2>
     {% if analytics.connected %}
-    <form method="post" action="/analytics-refresh"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Refresh Analytics</button></form>
+    <div class="row" style="gap:8px">
+      <form method="post" action="/analytics-refresh"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Refresh Analytics</button></form>
+      <form method="post" action="/analytics-connect" title="Login band ho gaya ho (purani report hi dikhe) to dobara sign in"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">🔗 Reconnect Analytics</button></form>
+    </div>
     {% endif %}
   </div>
   <div class="card" style="margin-top:12px">
