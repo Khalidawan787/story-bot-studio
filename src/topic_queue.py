@@ -220,7 +220,13 @@ def _save_everywhere(items: list[dict], message: str, skip: list[str] | None = N
         body["sha"] = sha
     _gh(["api", "-X", "PUT", f"repos/{repo}/contents/{REPO_PATH}", "--input", "-"], json.dumps(body))
     # Keep the local checkout in step so a later git pull/commit does not clash.
+    # The file written above is the one GitHub now has, so it is put back to
+    # the committed copy first: a changed file made every pull fail (Story Bot
+    # Studio, 2026-12-02), and the pull then brings GitHub's new commit.
+    subprocess.run(["git", "checkout", "--", REPO_PATH], cwd=settings.root, capture_output=True)
     subprocess.run(["git", "pull", "-q", "--ff-only"], cwd=settings.root, capture_output=True)
+    if QUEUE_FILE.read_text(encoding="utf-8") != text:
+        QUEUE_FILE.write_text(text, encoding="utf-8")  # the pull failed: keep the new line here anyway
     return repo
 
 

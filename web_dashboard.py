@@ -360,6 +360,7 @@ def home():
         acct=_account_overview(),
         tg=_telegram_view(),
         guard=_guardian_view(), qa=_qa_view(ch.id), studio=_studio_view_safe(ch),
+        queue=_queue_view(ch), seo_log=_seo_activity(ch),
         thumb_checks=thumb_checks, thumb_required=thumbnail_required(),
         timelines=timelines, thumb_audit=_thumb_audit_summary(ch.id), comp=_competitor_view(ch.id),
         topics=[(k, v.get("title", k)) for k, v in topics.items()],
@@ -1107,6 +1108,109 @@ def studio_competitor_hooks():
 
 
 
+def _queue_view(ch) -> dict:
+    from src import topic_queue
+
+    db = _github_state_db()
+    try:
+        rows = topic_queue.view(ch.id, db_path=db)
+    except Exception:
+        rows = []
+    return {"rows": rows, "waiting": sum(1 for r in rows if r["state"] == "waiting"),
+            "from_github": bool(db)}
+
+
+_SEO_KIND = {"seo": ("✏️", "Title/tags/description badle"), "thumbnail": ("🖼", "Naya thumbnail lagaya"),
+             "cleanup": ("🧹", "Description se filler hataya"), "topic": ("💡", "Naya topic diya"),
+             "audit": ("📋", "Channel audit"), "measure": ("📈", "Nateeja naapa"),
+             "thumb_fix": ("🛠", "Galat thumbnail theek kiya"), "thumb_check": ("🔍", "Thumbnails check kiye")}
+
+
+def _seo_activity(ch) -> dict:
+    """What the SEO Expert did on this channel, day by day, and how each change did.
+    GitHub's runs do the daily work, so their database is read first."""
+    import sqlite3 as _sq
+
+    db = _github_state_db() or settings.db_path
+    out = {"days": [], "results": [], "source": "GitHub" if db != settings.db_path else "is PC",
+           "fetched": datetime.fromtimestamp(Path(db).stat().st_mtime).strftime("%d %b %H:%M") if Path(db).exists() else ""}
+    try:
+        conn = _sq.connect(db)
+        conn.row_factory = _sq.Row
+    except _sq.Error:
+        return out
+    try:
+        try:
+            logs = [dict(r) for r in conn.execute(
+                "SELECT * FROM autopilot_log WHERE channel = ? ORDER BY id DESC LIMIT 120", (ch.id,))]
+        except _sq.Error:
+            logs = []
+        try:
+            changes = {r["video_id"] + r["applied_at"][:10]: dict(r) for r in conn.execute(
+                "SELECT * FROM seo_changes WHERE channel = ? ORDER BY id DESC LIMIT 200", (ch.id,))}
+            results = [dict(r) for r in conn.execute(
+                "SELECT * FROM seo_changes WHERE channel = ? ORDER BY id DESC LIMIT 60", (ch.id,))]
+        except _sq.Error:
+            changes, results = {}, []
+    finally:
+        conn.close()
+    days: dict[str, list] = {}
+    for row in logs:
+        icon, label = _SEO_KIND.get(row["kind"], ("•", row["kind"]))
+        change = changes.get((row.get("video_id") or "") + (row.get("at") or "")[:10])
+        days.setdefault(row["day"], []).append({**row, "icon": icon, "label": label, "change": change})
+    out["days"] = [{"day": d, "items": items} for d, items in sorted(days.items(), reverse=True)[:10]]
+    done = [r for r in results if r.get("result")]
+    out["results"] = results
+    out["better"] = sum(1 for r in done if r["result"] == "better")
+    out["worse"] = sum(1 for r in done if r["result"] == "worse")
+    out["same"] = sum(1 for r in done if r["result"] == "same")
+    out["waiting"] = sum(1 for r in results if not r.get("result"))
+    return out
+
+
+@app.post("/queue/add")
+def queue_add():
+    from src import topic_queue
+
+    ch = current_channel()
+    anchor = request.form.get("anchor", "rivals")
+    try:
+        msg = topic_queue.add(ch.id, request.form.get("title") or request.form.get("topic") or "",
+                              hook=request.form.get("hook", ""), kind=request.form.get("kind", "any"),
+                              source=request.form.get("source", "owner"),
+                              from_title=request.form.get("from_title", ""),
+                              ratio=float(request.form.get("ratio") or 0))
+        flash(msg, "ok")
+    except Exception as exc:
+        flash(f"Line mein nahi daal saka: {exc}", "error")
+    return redirect(url_for("home", channel=ch.id, _anchor=anchor))
+
+
+@app.post("/queue/remove")
+def queue_remove():
+    from src import topic_queue
+
+    ch = current_channel()
+    try:
+        flash(topic_queue.remove(request.form.get("id", "")), "ok")
+    except Exception as exc:
+        flash(f"Nahi hataya ja saka: {exc}", "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="rivals"))
+
+
+@app.post("/queue/up")
+def queue_up():
+    from src import topic_queue
+
+    ch = current_channel()
+    try:
+        flash(topic_queue.move_up(request.form.get("id", "")), "ok")
+    except Exception as exc:
+        flash(f"Nahi hila saka: {exc}", "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="rivals"))
+
+
 def _studio_view_safe(ch) -> dict:
     """_studio_view, never breaking the whole page (it reads YouTube)."""
     try:
@@ -1284,20 +1388,45 @@ details summary{cursor:pointer;color:#98a0b5}.cols{display:grid;grid-template-co
 </div></body></html>"""
 
 
-def _ci_state_db() -> Path | None:
+def _github_state_db():
+    """The GitHub runs' database (a copy from the bot-state branch), fetched again in
+    the background once it is an hour old, so the SEO record and the line show
+    GitHub's work (prompt 20). Never makes a page wait."""
+    import threading
+    import time
+
+    target = settings.root / "data" / "ci_bot_state.sqlite3"
+    stale = (not target.exists()) or (time.time() - target.stat().st_mtime > 3600)
+    if stale and not getattr(_github_state_db, "busy", False):
+        _github_state_db.busy = True
+
+        def fetch():
+            try:
+                _ci_state_db(max_age=0)
+            finally:
+                _github_state_db.busy = False
+
+        threading.Thread(target=fetch, daemon=True).start()
+    return target if target.exists() else None
+
+
+def _ci_state_db(max_age: int = 600) -> Path | None:
     """A copy of the scheduled runs' database from the bot-state branch (refreshed every 10 min)."""
     import subprocess
     import time
 
     target = settings.root / "data" / "ci_bot_state.sqlite3"
-    if target.exists() and time.time() - target.stat().st_mtime < 600:
+    if max_age and target.exists() and time.time() - target.stat().st_mtime < max_age:
         return target
     try:
         subprocess.run(["git", "fetch", "-q", "origin", "bot-state"], cwd=settings.root, check=True, timeout=60,
                        capture_output=True)
         data = subprocess.run(["git", "show", "origin/bot-state:bot.sqlite3"], cwd=settings.root, check=True,
                               timeout=60, capture_output=True).stdout
-        target.write_bytes(data)
+        # Written whole first, then renamed: a page never reads half a database.
+        part = target.with_suffix(".part")
+        part.write_bytes(data)
+        part.replace(target)
         return target
     except Exception:
         return target if target.exists() else None
@@ -3982,6 +4111,8 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
     .st-step b{display:block;margin-bottom:4px}
     details.st-more>summary{cursor:pointer;color:var(--muted);margin-top:10px}
   </style>
+
+  {# ============================================================ SEO EXPERT #}
   <section class="dash-section" id="section-seo">
   <div class="section-head"><h2>SEO Expert</h2><div class="muted">Kaun si video kamzor hai, kya badalna hai, ek click mein</div></div>
 
@@ -4005,12 +4136,12 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
       <div class="st-step"><b>{{loop.index}}. {{p.issue}}</b><div>{{p.fix}}</div></div>{% endfor %}</div>
     {% endif %}
     {% if a.topics %}
-    <div style="margin-top:14px"><b>Agle topics</b> <span class="hint">🤖 autopilot roz in mein se ek khud topic list mein daalta hai; audit bhi har hafte khud chalta hai</span></div>
+    <div style="margin-top:14px"><b>Agle topics</b> <span class="hint">🤖 SEO Expert roz in mein se ek khud "Agli videos ki line" mein daalta hai (Competitors tab); audit har hafte khud. Aap bhi button se daal sakte hain.</span></div>
     <div class="st-steps">{% for t in a.topics[:6] %}
-      <form method="post" action="/studio/topic-add" class="st-step">
-        <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="topic" value="{{t.title}}"><input type="hidden" name="hook" value="{{t.hook}}"><input type="hidden" name="anchor" value="seo">
+      <form method="post" action="/queue/add" class="st-step">
+        <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="seo"><input type="hidden" name="topic" value="{{t.title}}"><input type="hidden" name="hook" value="{{t.hook}}"><input type="hidden" name="anchor" value="seo">
         <b>{{t.title}}</b><div class="hint">{{t.hook}}</div>
-        <button class="ghost sm" type="submit" style="margin-top:6px">+ Topic mein daalo</button>
+        <button class="ghost sm" type="submit" style="margin-top:6px">➕ Agli video ki line</button>
       </form>{% endfor %}</div>
     {% endif %}
     {% if a %}
@@ -4023,6 +4154,28 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
     </details>{% endif %}
   </div>
 
+
+  <div class="card" style="margin-bottom:14px" id="seo-log">
+    <div class="row" style="justify-content:space-between;gap:12px"><div><b>🤖 SEO Expert ne kya kiya</b>
+      <div class="hint">{{seo_log.source}} ka record{% if seo_log.fetched %} · {{seo_log.fetched}}{% endif %}. Har tabdeeli ke 7 din baad views/din pehle aur baad mein naape jate hain.</div></div>
+      <div class="row" style="gap:6px;flex-wrap:wrap">
+        <span class="st-badge better">⬆ behtar {{seo_log.better or 0}}</span><span class="st-badge">= barabar {{seo_log.same or 0}}</span>
+        <span class="st-badge weak">⬇ kam {{seo_log.worse or 0}}</span><span class="st-badge measuring">⏳ naap rahe {{seo_log.waiting or 0}}</span></div></div>
+    {% for d in seo_log.days %}
+    <div style="margin-top:12px"><b>{{d.day}}</b></div>
+    {% for it in d['items'] %}
+    <div class="st-row" style="align-items:flex-start">
+      {% if it.video_id and it.kind in ('seo','thumbnail','cleanup') %}<a href="https://www.youtube.com/watch?v={{it.video_id}}" target="_blank"><img src="https://i.ytimg.com/vi/{{it.video_id}}/mqdefault.jpg" width="96" height="54" loading="lazy" style="border-radius:6px"></a>{% else %}<span style="font-size:22px;width:96px;text-align:center">{{it.icon}}</span>{% endif %}
+      <div style="flex:1;min-width:0"><b>{{it.icon}} {{it.label}}</b>
+        {% if it.kind == 'seo' and it.change %}<div style="font-size:13px"><span class="muted"><s>{{it.change.old_title}}</s></span><br>➜ <b>{{it.change.new_title}}</b></div>
+          <div class="hint">Badla: {{it.change.fields.replace(',', ', ')}} · us waqt {{it.change.views_at_apply}} views, {{ '%.2f'|format(it.change.before_per_day or 0) }}/din</div>
+          {% if it.change.result %}<div style="font-size:12px;color:{{ 'var(--ok)' if it.change.result == 'better' else ('var(--warn)' if it.change.result == 'worse' else 'inherit') }}">7 din baad: {{ '%.2f'|format(it.change.after_per_day or 0) }}/din · {{ {'better':'⬆ behtar','worse':'⬇ kam','same':'= barabar'}.get(it.change.result, it.change.result) }}</div>{% else %}<div class="hint">⏳ Nateeja {{ it.at[:10] }} se 7 din baad</div>{% endif %}
+        {% else %}<div style="font-size:13px">{{it.title}}</div><div class="hint">{{it.result}}</div>{% endif %}
+      </div>
+      <span class="muted" style="font-size:12px">{{it.at[11:16]}} UTC</span>
+    </div>{% endfor %}
+    {% else %}<div class="muted" style="margin-top:8px">Abhi koi kaam record nahi hua (GitHub ka haal load ho raha ho to thodi der baad dekhein).</div>{% endfor %}
+  </div>
   <div class="card" style="margin-bottom:14px">
     <div class="row" style="justify-content:space-between"><b>Videos ({{studio.rows|length}})</b>
       <form method="post" action="/studio/load-videos"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="anchor" value="seo"><button class="ghost sm" type="submit">↻</button></form></div>
@@ -4143,6 +4296,31 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
     </div>
   </div>
 
+  <div class="card" style="margin-bottom:14px;border-color:#3f7a5a" id="next-line">
+    <div class="row" style="justify-content:space-between;gap:12px;align-items:flex-start">
+      <div><b>📋 Agli videos ki line</b> <span class="chip">{{queue.waiting}} intezar mein</span>
+        <div class="hint">Jo topic yahan hai, wo seedha GitHub par jata hai. Is channel ki agli daily run pehle isi line se topic leti hai, phir competitors aur apni list se. Script, title aur tasveerein hamari apni hoti hain. SEO Expert, Analyse aur garam topics ke <b>➕ Line</b> button bhi yahin daalte hain.</div></div>
+    </div>
+    <form method="post" action="/queue/add" class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
+      <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="owner"><input type="hidden" name="anchor" value="rivals">
+      <input name="title" placeholder="Topic, jaise: Could thorium reactors power cities by 2050?" style="flex:2;min-width:260px" required>
+      <input name="hook" placeholder="Hook (marzi): pehli line kya ho" style="flex:2;min-width:200px">
+      <select name="kind"><option value="any">Short ya Long</option><option value="short">Sirf Short</option><option value="long">Sirf Long</option></select>
+      <button class="green sm" type="submit">➕ Line mein daalo</button>
+    </form>
+    {% for q in queue.rows %}
+    <div class="st-row">
+      <span class="st-badge {{ 'better' if q.state == 'used' else 'measuring' }}">{{ '✅ bani' if q.state == 'used' else '⏳ ' ~ loop.index ~ ' number' }}</span>
+      <div style="flex:1;min-width:0"><b>{{q.title}}</b>
+        <div class="muted" style="font-size:12px">{{ '🤖 SEO Expert ne khud chuna' if q.auto else {'owner':'👤 aap ne','seo':'🔎 SEO Expert (aap ne daala)','competitor':'🔥 competitor ka garam topic'}.get(q.source, q.source) }}{% if q.ratio %} · {{q.ratio}}x{% endif %} · {{ {'any':'Short/Long','short':'Short','long':'Long'}.get(q.kind, q.kind) }} · {{q.added_at[:10]}}{% if q.hook %} · hook: "{{q.hook[:80]}}"{% endif %}</div>
+        {% if q.state == 'used' %}<div style="font-size:12px;color:var(--ok)">{{q.used_at[:16].replace('T',' ')}} · {{q.our_title or 'video bani'}}</div>{% endif %}</div>
+      {% if q.state != 'used' %}<div class="row" style="gap:6px">
+        {% if not q.auto %}<form method="post" action="/queue/up"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{q.id}}"><button class="ghost sm" type="submit" title="Upar karo">↑</button></form>{% endif %}
+        <form method="post" action="/queue/remove"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{q.id}}"><button class="ghost sm" type="submit" title="Hatao">✕</button></form></div>{% endif %}
+    </div>{% else %}<div class="muted" style="margin-top:8px">Line khaali hai. Khaali ho to bot khud competitors ke garam topic ya apni list se banata hai.</div>{% endfor %}
+    {% if not queue.from_github %}<div class="hint" style="margin-top:6px">GitHub ka haal load ho raha hai; "bani" wali halat thodi der mein dikhegi.</div>{% endif %}
+  </div>
+
   {% if studio.cv_analysis %}{% set z = studio.cv_analysis.result %}
   <div class="card" style="margin-bottom:14px;border-color:#5268a5" id="cv">
     <div class="row" style="gap:14px;align-items:flex-start">
@@ -4159,7 +4337,7 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
     {% if z.what_we_can_do_better %}<div style="margin-top:12px"><b>Hum behtar kya kar sakte hain</b><ul>{% for x in z.what_we_can_do_better %}<li>{{x}}</li>{% endfor %}</ul></div>{% endif %}
     {% if z.our_video %}<div class="st-step" style="border-color:var(--ok)"><b>✅ Hamari video ka idea</b>{{z.our_video.title}}<div class="hint">Hook: "{{z.our_video.hook}}" · Thumbnail: {{z.our_video.thumbnail_text}} · {{z.our_video.angle}}</div>
       <div class="row" style="gap:8px;margin-top:8px">
-        <form method="post" action="/studio/topic-add"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="topic" value="{{z.our_video.title}}"><input type="hidden" name="hook" value="{{z.our_video.hook}}"><input type="hidden" name="anchor" value="rivals"><button class="ghost sm" type="submit">+ Topic mein daalo</button></form>
+        <form method="post" action="/queue/add"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="topic" value="{{z.our_video.title}}"><input type="hidden" name="hook" value="{{z.our_video.hook}}"><input type="hidden" name="anchor" value="rivals"><button class="ghost sm" type="submit">➕ Agli video ki line</button></form>
         <form method="post" action="/studio/competitor-make"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="video_id" value="{{z.video_id}}"><input type="hidden" name="kind" value="short"><button class="green sm" type="submit">Short banao</button></form>
         <form method="post" action="/studio/competitor-make"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="video_id" value="{{z.video_id}}"><input type="hidden" name="kind" value="long"><button class="ghost sm" type="submit">Long banao</button></form>
       </div></div>{% endif %}
@@ -4178,6 +4356,7 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
       {% if v.our_title %}<div class="hint" style="font-size:12px">Hamari: {{v.our_title[:60]}}</div>{% endif %}
       <div class="row" style="gap:6px;margin-top:8px">
         <form method="post" action="/studio/competitor-analyse"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="video_id" value="{{v.video_id}}"><button class="ghost sm" type="submit">🔍 Analyse</button></form>
+        <form method="post" action="/queue/add" title="Agli video isi subject par (GitHub)"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="competitor"><input type="hidden" name="title" value="{{v.title}}"><input type="hidden" name="from_title" value="{{v.title}}"><input type="hidden" name="ratio" value="{{v.ratio}}"><input type="hidden" name="kind" value="{{ 'short' if v.short else 'long' }}"><input type="hidden" name="anchor" value="rivals"><button class="green sm" type="submit">➕ Line</button></form>
         {% if v.state == 'next' %}<span class="hint" style="font-size:12px">🤖 Roz ka run khud banayega</span>
         <form method="post" action="/studio/competitor-make" title="Intezar nahi karna? Abhi PC par banao"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="video_id" value="{{v.video_id}}"><input type="hidden" name="kind" value="{{ 'short' if v.short else 'long' }}"><button class="ghost sm" type="submit" style="font-size:11px;padding:3px 8px">abhi</button></form>{% endif %}
       </div>
@@ -4189,8 +4368,8 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
     {% for p in h.hook_patterns or [] %}<div class="st-row" style="display:block"><b>{{p.pattern}}</b><div class="hint">{{p.why_it_works}}</div></div>{% endfor %}
     {% if h.gaps %}<b>Khaali jagah (hamara mauqa)</b><ul>{% for g in h.gaps %}<li>{{g.topic}}</li>{% endfor %}</ul>{% endif %}
     {% for o in h.our_hooks or [] %}
-    <form method="post" action="/studio/topic-add" class="st-row"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="topic" value="{{o.title}}"><input type="hidden" name="hook" value="{{o.hook}}"><input type="hidden" name="anchor" value="rivals">
-      <div style="flex:1"><b>{{o.title}}</b><div class="muted">"{{o.hook}}"</div></div><button class="ghost sm" type="submit">+ Topic</button></form>{% endfor %}
+    <form method="post" action="/queue/add" class="st-row"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="topic" value="{{o.title}}"><input type="hidden" name="hook" value="{{o.hook}}"><input type="hidden" name="anchor" value="rivals">
+      <div style="flex:1"><b>{{o.title}}</b><div class="muted">"{{o.hook}}"</div></div><button class="ghost sm" type="submit">➕ Line</button></form>{% endfor %}
   </details>{% endif %}
   </section>
 

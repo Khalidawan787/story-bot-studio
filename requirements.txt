@@ -7,6 +7,8 @@ tzdata
 # Layered animation of cartoon scenes (cut the character out of the picture)
 opencv-python-headless
 numpy
+# Picture checks of the SEO Expert / Thumbnail Studio (ai_studio.py, copied from the Chronovanta bot)
+pillow
 
 # YouTube + Google Drive
 google-api-python-client

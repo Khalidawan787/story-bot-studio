@@ -186,7 +186,7 @@ def _openai_json(prompt: str) -> dict:
     return _extract_json(response.choices[0].message.content or "{}")
 
 
-def _script_json(prompt: str) -> dict:
+def _script_json(prompt: str, prefer_models: list[str] | None = None) -> dict:
     """Try free providers first, then paid OpenAI as a last resort.
 
     Order: Gemini primary model -> Gemini fallback model (separate free quota)
@@ -195,6 +195,14 @@ def _script_json(prompt: str) -> dict:
     flowing instead of failing the whole video.
     """
     errors: list[str] = []
+    # A caller that needs more judgement than speed (the SEO Expert, copied from
+    # the Chronovanta bot) puts a stronger model first; the usual order follows.
+    for model in prefer_models or []:
+        if settings.gemini_api_key:
+            try:
+                return _gemini(prompt, model=model)
+            except Exception as exc:
+                errors.append(f"Gemini({model}): {exc}")
     if settings.gemini_api_key:
         try:
             return _gemini(prompt)

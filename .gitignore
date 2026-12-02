@@ -92,3 +92,4 @@ data/brand/*/samples/
 data/ci_bot_state.sqlite3
 remotion/node_modules/
 remotion/out/
+data/ci_bot_state.part
