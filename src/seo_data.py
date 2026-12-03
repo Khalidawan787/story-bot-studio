@@ -32,6 +32,9 @@ from .config import settings
 def _conn() -> sqlite3.Connection:
     conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
+    from .db import migrate_other_bot_tables
+
+    migrate_other_bot_tables(conn)  # older bots' layouts first (once per process)
     conn.execute("""CREATE TABLE IF NOT EXISTS keyword_cache (
         query TEXT PRIMARY KEY, suggestions TEXT, fetched_at TEXT)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS seo_changes (

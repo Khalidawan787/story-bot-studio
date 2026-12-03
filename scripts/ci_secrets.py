@@ -33,7 +33,8 @@ SECRET_FILES = [
     "credentials/drive_token.json",
     # Facebook Page / TikTok settings, so the daily run can cross-post too.
     "credentials/social_accounts.json",
-    # Telegram bot token and the owner's chat id (src/telegram_bot.py).
+    # Telegram bot token and the owner's chat id when they are not in .env
+    # (config._telegram_file; the kids bot keeps them here).
     "credentials/telegram.json",
     "data/pexels_api_key.txt",
     "data/pollinations_api_key.txt",
@@ -43,7 +44,7 @@ SECRET_FILES = [
 ]
 SECRET_GLOBS = ["client_secret_*.json", "token*.json",
                 # Brand kit saved on the dashboard: style notes (colours) and the
-                # logo drawn on every thumbnail (kept small by brand.save_logo).
+                # logo drawn on every thumbnail (the kids bot keeps them only here).
                 "data/brand/*/style.md", "data/brand/*/logo.png"]
 
 

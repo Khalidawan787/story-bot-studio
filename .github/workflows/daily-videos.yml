@@ -5,6 +5,38 @@ name: Daily videos
 # State (the database and the generated topic banks) lives on a separate
 # "bot-state" branch. Without it every run would start blank, pick the same
 # topics again and re-upload videos that are already on YouTube.
+#
+# One file for every copy of the bot; each repository picks its behaviour with
+# repository variables (Settings > Secrets and variables > Actions > Variables).
+# Unset = this bot's original behaviour:
+#   STATUS_PAGE_MODE  deploykey (default: push to <owner>/story-bot-studio, or
+#                     STATUS_PAGE_REPO, with STATUS_PAGE_DEPLOY_KEY) | pages
+#                     (this repository's GitHub Pages)
+#   GROWTH            on (default) | off: the growth jobs (src/growth.py)
+#   AUTOPILOT         on (default) | off | seo | thumbnails (src/autopilot.py)
+#   AUTOPILOT_SKIP    channels the autopilot leaves alone
+#   GUARDIAN          on (default) | off (src/guardian.py)
+#   REDISPATCH        off (default) | on: start the next run while channels
+#                     still miss today's videos (cli more-needed)
+#   STEP_LIMITS       off (default) | on: per-step time limits (long videos
+#                     100 min, Shorts 180, retries 30) so one stuck step
+#                     cannot use the whole job
+#   KAGGLE            off (default) | on: install the Kaggle CLI (news anchor)
+#   CATCH_UP_LATE_SLOTS  off (default) | on: an early-UTC run also builds a
+#                     channel whose late slot's run was lost (src/slots.py)
+#   REFRESH_VIEWS     off (default) | on: read view counts before building
+#   SCORECARD         off (default) | on: the weekly scorecard numbers
+#   BUILD_AHEAD_SLOTS 0 (default) | 1-9: an automatic run also builds today's
+#                     next slots, overdue channels first (src/slots.py)
+#   RUN_BUDGET_MINUTES  unset (default) | minutes after which no new channel
+#                     is started (the rest goes to the next run)
+#   NIGHT_RUNS_BUILD_LAST_SLOT  off (default) | on: runs before 06:30 UTC also
+#                     build (and put first) the last slot of the day
+#   FULL_DO_NOT_REPEAT  off (default) | on: fact channels show the model every
+#                     used name and ask up to 3 times (src/verified_facts.py)
+#   CHANNEL_TIMEOUT_MINUTES, NETWORK_TIMEOUT_SECONDS, STACK_DUMP_SECONDS
+#                     hang limits (src/cli.py); unset = none, or 16 / 300 /
+#                     2400 with STEP_LIMITS=on
 
 on:
   schedule:
@@ -16,7 +48,7 @@ on:
   workflow_dispatch:
     inputs:
       shorts_per_channel:
-        description: "Shorts per channel (blank = each channel's own number, 0 = skip shorts)"
+        description: "Shorts per channel (blank = each channel's own topics_per_day, 0 = skip shorts)"
         default: ""
       long_videos:
         description: "Also make one ~5-minute video per channel"
@@ -32,9 +64,9 @@ on:
 
 permissions:
   contents: write
-  actions: read       # fetch a kept video back for a later upload
-  pages: write        # publish the status page
-  id-token: write     # required by actions/deploy-pages
+  actions: write      # fetch a kept video back; start the next run (REDISPATCH)
+  pages: write        # STATUS_PAGE_MODE=pages only
+  id-token: write     # required by actions/deploy-pages (STATUS_PAGE_MODE=pages)
 
 env:
   # Nobody can click a Google sign-in here, so fail loudly instead of hanging
@@ -45,7 +77,6 @@ env:
   # comparing null with '0' in an `if:` turned into 0 != 0 and silently
   # skipped the Shorts on every scheduled run. Resolve the defaults once here
   # and compare strings.
-  # Blank: each channel's own topics_per_day (crime and kids make 3).
   SHORTS_PER_CHANNEL: ${{ github.event.inputs.shorts_per_channel || '' }}
   LONG_VIDEOS: ${{ github.event.inputs.long_videos || 'true' }}
   UPLOAD: ${{ github.event.inputs.upload || 'true' }}
@@ -66,29 +97,64 @@ jobs:
       PYTHONUNBUFFERED: "1"
 
     steps:
-      # When this job started: a run stops starting new channels after
-      # RUN_BUDGET_MINUTES (slots.out_of_time), well inside timeout-minutes.
-      - name: Note the start time
-        run: echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
-
       - name: Check out the code
         uses: actions/checkout@v4
 
+      # RUN_STARTED: what this run made (cli more-needed --since); JOB_STARTED:
+      # seconds since 1970, for a run budget.
+      - name: Note the run's start
+        run: |
+          echo "RUN_STARTED=$(date -u '+%Y-%m-%dT%H:%M:%S')" >> "$GITHUB_ENV"
+          echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
+      # Repository variables reach the bot only when set: an empty value would
+      # hide the same setting in .env.
+      - name: Read the repository switches
+        env:
+          V_GROWTH: ${{ vars.GROWTH }}
+          V_AUTOPILOT: ${{ vars.AUTOPILOT }}
+          V_AUTOPILOT_SKIP: ${{ vars.AUTOPILOT_SKIP }}
+          V_GUARDIAN: ${{ vars.GUARDIAN }}
+          V_CATCH_UP_LATE_SLOTS: ${{ vars.CATCH_UP_LATE_SLOTS }}
+          V_CHANNEL_TIMEOUT_MINUTES: ${{ vars.CHANNEL_TIMEOUT_MINUTES }}
+          V_NETWORK_TIMEOUT_SECONDS: ${{ vars.NETWORK_TIMEOUT_SECONDS }}
+          V_STACK_DUMP_SECONDS: ${{ vars.STACK_DUMP_SECONDS }}
+          V_BUILD_AHEAD_SLOTS: ${{ vars.BUILD_AHEAD_SLOTS }}
+          V_RUN_BUDGET_MINUTES: ${{ vars.RUN_BUDGET_MINUTES }}
+          V_FULL_DO_NOT_REPEAT: ${{ vars.FULL_DO_NOT_REPEAT }}
+          V_NIGHT_RUNS_BUILD_LAST_SLOT: ${{ vars.NIGHT_RUNS_BUILD_LAST_SLOT }}
+          STEP_LIMITS: ${{ vars.STEP_LIMITS }}
+        run: |
+          # STEP_LIMITS=on also brings the hang limits (each one can be set
+          # on its own): a channel's Shorts in their own process, 16 minutes
+          # a video; network reads give up after 300 s; a stack dump after 40 min.
+          if [ "$STEP_LIMITS" = "on" ]; then
+            : "${V_CHANNEL_TIMEOUT_MINUTES:=16}" "${V_NETWORK_TIMEOUT_SECONDS:=300}" "${V_STACK_DUMP_SECONDS:=2400}"
+            export V_CHANNEL_TIMEOUT_MINUTES V_NETWORK_TIMEOUT_SECONDS V_STACK_DUMP_SECONDS
+          fi
+          for name in GROWTH AUTOPILOT AUTOPILOT_SKIP GUARDIAN CATCH_UP_LATE_SLOTS CHANNEL_TIMEOUT_MINUTES NETWORK_TIMEOUT_SECONDS STACK_DUMP_SECONDS BUILD_AHEAD_SLOTS RUN_BUDGET_MINUTES FULL_DO_NOT_REPEAT NIGHT_RUNS_BUILD_LAST_SLOT; do
+            value=$(printenv "V_$name" || true)
+            if [ -n "$value" ]; then
+              echo "$name=$value" >> "$GITHUB_ENV"
+              echo "$name=$value"
+            fi
+          done
+
       # On 13 Nov 2026 one `git ls-remote` failed for 7 s (GitHub's side), its
-      # error was hidden, the run took it for "no branch", started from an
-      # empty database and force-pushed that over 700+ videos of history.
-      # Now: up to 5 tries; "no branch" only when GitHub answers that it has
-      # none; otherwise the run STOPS. .state_ok marks a proper restore, and
-      # the save step pushes only with it.
+      # error was hidden, a run took it for "no branch", started from an empty
+      # database and force-pushed that over 700+ videos of history. Now: up to
+      # 5 tries; "no branch" only when GitHub answers that it has none;
+      # otherwise the run STOPS. .state_ok marks a proper restore, and the save
+      # step pushes only with it.
       - name: Restore the bot's state
         run: |
           set -e
           answer=""
+          ok=no
           for try in 1 2 3 4 5; do
             if answer=$(git ls-remote --heads origin bot-state 2>&1); then
               ok=yes; break
             fi
-            ok=no
             echo "Asking GitHub for the bot-state branch failed (try $try): $answer"
             sleep $((try * 10))
           done
@@ -105,10 +171,10 @@ jobs:
             git archive origin/bot-state | tar -x -C .
             # Settings kept in the repository, not run state: the copy saved
             # in bot-state is older and must not replace the committed one.
-            git checkout HEAD -- data/verified_subjects.json
-            # The line of next videos and the Studio-upload list are set on
-            # the dashboard and live on main (topic_queue.py, studio export).
-            git checkout HEAD -- data/topic_queue.json data/studio_manual.json 2>/dev/null || true
+            # A file this repository does not keep is simply left as restored.
+            for f in data/verified_subjects.json data/studio_manual.json data/topic_queue.json; do
+              git checkout HEAD -- "$f" 2>/dev/null || true
+            done
             echo "State restored from the bot-state branch:"
             ls -la bot.sqlite3
             test -s bot.sqlite3
@@ -133,15 +199,19 @@ jobs:
         run: |
           python -m pip install --upgrade pip -q
           pip install -q -r requirements.txt
-          # Only for the Ain News anchor (src/anchor_lipsync.py); not needed on the PC.
-          # The kaggle release of Nov 2026 imports 'six' without installing it, so the
-          # anchor job failed at start (11 Nov) and the video went out without her.
+
+      # Only for the lip-synced news anchor (src/anchor_lipsync.py). The kaggle
+      # release of Nov 2026 imports 'six' without installing it.
+      - name: Install the Kaggle CLI
+        if: ${{ vars.KAGGLE == 'on' }}
+        continue-on-error: true
+        run: |
           pip install -q kaggle six
           kaggle --version
 
-      # Remotion draws the motion graphics (src/motion_graphics.py, copied from
-      # the Chronovanta bot): Node, its packages, and the headless Chrome it
-      # renders with. A failure here only means videos without the overlays.
+      # Remotion draws the motion graphics (src/motion_graphics.py): Node, its
+      # packages, and the headless Chrome it renders with. A failure here only
+      # means videos without the overlays.
       - name: Set up Node for motion graphics
         uses: actions/setup-node@v4
         with:
@@ -156,16 +226,17 @@ jobs:
           npm ci --no-audit --no-fund
           npx remotion browser ensure
 
+      # rembg's cut-out model (~180 MB) for the true-story thumbnails, kept between runs.
+      - name: Cache the cut-out model
+        uses: actions/cache@v4
+        with:
+          path: ~/.u2net
+          key: rembg-isnet-general-use
+
       - name: Restore private files
         env:
           BOT_SECRETS_B64: ${{ secrets.BOT_SECRETS_B64 }}
         run: python scripts/ci_secrets.py unpack
-
-      # Approve / Reject pressed on the phone since the last run: an approved
-      # video is uploaded by "Upload anything still waiting" in this same run.
-      - name: Read Telegram presses
-        continue-on-error: true
-        run: python -m src.cli telegram-poll
 
       - name: Use Linux ffmpeg, not the Windows paths from .env
         run: |
@@ -173,20 +244,36 @@ jobs:
           echo "FFMPEG_BIN=$(which ffmpeg)"   >> .env
           echo "FFPROBE_BIN=$(which ffprobe)" >> .env
 
-      # Real view counts, so the next topics follow what was watched most
-      # (youtube_insights.best_titles). Costs about one quota unit per 50 videos.
+      # Approve / Reject pressed on the phone since the last run (Telegram):
+      # read first, so an approved video uploads in this same run.
+      - name: Read Telegram approvals
+        continue-on-error: true
+        run: python -m src.cli telegram
+
+      # REFRESH_VIEWS=on: real view counts first, so the next topics follow
+      # what was watched most. About one quota unit per 50 videos.
       - name: Read view counts from YouTube
+        if: ${{ vars.REFRESH_VIEWS == 'on' }}
         continue-on-error: true
         run: python -m src.cli refresh-views
 
-      # The weekly scorecard (src/scorecard.py): views at 24/72 h, % viewed,
-      # shares and subscribers per video, and the hook test results.
+      # SCORECARD=on: views at 24/72 h, % viewed, shares and subscribers per
+      # video (src/scorecard.py).
       - name: Scorecard numbers
+        if: ${{ vars.SCORECARD == 'on' }}
         continue-on-error: true
         run: python -m src.cli scorecard
 
       - name: Show what each channel is allowed to upload today
         run: python -m src.cli quota-status
+
+      # Fresh niche news jumps the line; Shorts that beat the channel's usual
+      # views earn a long video and a Part 2 (src/breaking.py, src/winners.py).
+      - name: Breaking news and winning Shorts
+        if: ${{ env.UPLOAD != 'false' && vars.GROWTH != 'off' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        run: python -m src.cli growth --phase before
 
       # The long video first: it matters most, and it is then never squeezed
       # out by the Shorts if a run gets long or the upload budget runs low.
@@ -195,10 +282,17 @@ jobs:
         if: ${{ env.LONG_VIDEOS != 'false' }}
         # A long video that dies must not cost the day's Shorts or the saved state.
         continue-on-error: true
+        # STEP_LIMITS=on: two hours, then the Shorts go on (a 12-minute
+        # documentary once took 5.5 hours and the Shorts never started).
+        timeout-minutes: ${{ vars.STEP_LIMITS == 'on' && 100 || 330 }}
         run: python -m src.cli daily-long-all --upload "$UPLOAD" --slot "$SLOT"
 
       - name: Build and upload today's Shorts
         if: ${{ env.SHORTS_PER_CHANNEL != '0' }}
+        # STEP_LIMITS=on: one hung upload cannot hold the run (and the saved
+        # state) for hours; the rest of the run carries on.
+        continue-on-error: ${{ vars.STEP_LIMITS == 'on' }}
+        timeout-minutes: ${{ vars.STEP_LIMITS == 'on' && 180 || 330 }}
         run: python -m src.cli daily-all --upload "$UPLOAD" --count "$SHORTS_PER_CHANNEL" --slot "$SLOT"
 
       # One picture post a day for each Page that has it switched on.
@@ -210,12 +304,24 @@ jobs:
       # artifact first; the runner itself starts empty every time.
       - name: Upload anything still waiting
         if: always()
+        continue-on-error: ${{ vars.STEP_LIMITS == 'on' }}
+        timeout-minutes: ${{ vars.STEP_LIMITS == 'on' && 30 || 330 }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python -m src.cli retry-uploads --limit 20
 
-      # Every connected channel's videos of the last week, as YouTube shows them:
-      # one still without a custom thumbnail gets one now (src/thumbnail_audit.py).
+      # A thumbnail set in the minute of the upload did not always stay (two
+      # Shorts went out showing a frame); set every one of today's again.
+      - name: Set today's thumbnails again
+        if: ${{ always() && env.UPLOAD != 'false' }}
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python -m src.cli reapply-thumbnails
+
+      # Every connected channel, every video of the last week (Shorts and long,
+      # also ones uploaded by hand): a video that YouTube still shows without a
+      # custom thumbnail gets one now. Costs almost no quota.
       - name: Check every new video has its thumbnail
         if: ${{ always() && env.UPLOAD != 'false' }}
         continue-on-error: true
@@ -223,43 +329,51 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: python -m src.cli audit-thumbnails --days 7
 
-      # A few older videos a day get the current thumbnail style, only after
-      # today's own thumbnails are set (src/thumbnail_backfill.py).
-      - name: New thumbnails on older videos
-        if: always()
-        continue-on-error: true
-        run: python -m src.cli thumbnail-backfill
-
-      # SEO Expert and Thumbnail Studio on autopilot (copied from the Chronovanta
-      # bot): once a day per channel the weakest older videos get new titles,
-      # tags and descriptions and one a new card; every change is measured a
-      # week later (src/autopilot.py). Topics are only suggested (Guardian).
-      - name: SEO and thumbnail autopilot
+      # Every bot video keeps a copy of its own card in the database. Once a
+      # video is public, the picture YouTube shows must be that exact card
+      # (not a frame, not another video's card); if not, the copy is set again,
+      # after checking the video and the card belong to the same channel.
+      - name: Check each video shows its own thumbnail
         if: ${{ always() && env.UPLOAD != 'false' }}
         continue-on-error: true
+        run: python -m src.cli verify-thumbnails --days 7
+
+      # SEO Expert and Thumbnail Studio on autopilot: once a day per channel,
+      # the weakest older videos get new titles/tags/descriptions and one a new
+      # card; every change is measured a week later (src/autopilot.py).
+      # AUTOPILOT=off (repository variable) skips it; seo / thumbnails = one part.
+      - name: SEO and thumbnail autopilot
+        if: ${{ always() && env.UPLOAD != 'false' && vars.AUTOPILOT != 'off' }}
+        continue-on-error: true
         env:
-          # Cloudflare's free image allowance is left for the videos.
           CLOUDFLARE_OFF: "1"
         run: python -m src.cli autopilot
 
-      # The Channel Guardian looks at every channel like a person on duty
-      # (src/guardian.py): findings, one retry, comment drafts, topic ideas.
+      # Series playlists, Short<->long links, thumbnail A/B tests, comment
+      # replies, Community post drafts, retention lessons, monetization progress.
+      # GROWTH=off (repository variable) skips them.
+      - name: Growth jobs
+        if: ${{ always() && env.UPLOAD != 'false' && vars.GROWTH != 'off' }}
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          CLOUDFLARE_OFF: "1"
+        run: python -m src.cli growth --phase after
+
+      # Channel Guardian: looks at runs, videos, thumbnails, analytics, comments
+      # and competitors; fixes small things, asks on the phone about big ones.
+      # GUARDIAN=off (repository variable) skips it.
       - name: Channel Guardian
-        if: always()
+        if: ${{ always() && vars.GUARDIAN != 'off' }}
         continue-on-error: true
         env:
-          GITHUB_TOKEN: ${{ github.token }}
           CLOUDFLARE_OFF: "1"
-        run: python -m src.cli guardian --source ci
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python -m src.cli guardian
 
       - name: Report
         if: always()
         run: python -m src.cli quota-status
-
-      - name: Daily Telegram summary
-        if: always()
-        continue-on-error: true
-        run: python -m src.cli telegram-summary
 
       # A readable table on the run's own page, instead of digging through logs.
       - name: Write the run summary
@@ -270,8 +384,36 @@ jobs:
         if: always()
         run: python scripts/build_status_page.py site
 
-      - name: Package the status page
-        if: always()
+      # This repo is private, so the page lives in a small public repo of its own.
+      # The key can write to that repo only. A failure here must not cost the videos.
+      - name: Publish the status page
+        if: ${{ always() && vars.STATUS_PAGE_MODE != 'pages' }}
+        continue-on-error: true
+        env:
+          DEPLOY_KEY: ${{ secrets.STATUS_PAGE_DEPLOY_KEY }}
+          PAGE_REPO: ${{ vars.STATUS_PAGE_REPO || format('{0}/story-bot-studio', github.repository_owner) }}
+        run: |
+          set -e
+          key="$RUNNER_TEMP/status_page_key"
+          # A key set from Windows PowerShell arrives with CRLF line ends, which ssh cannot read.
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$key"
+          chmod 600 "$key"
+          touch site/.nojekyll
+          cd site
+          git init -q -b main
+          git config user.name  "storybot"
+          git config user.email "storybot@users.noreply.github.com"
+          git add -A
+          git commit -q -m "status $(date -u '+%Y-%m-%d %H:%M UTC')"
+          GIT_SSH_COMMAND="ssh -i $key -o StrictHostKeyChecking=accept-new" \
+            git push -f "git@github.com:$PAGE_REPO.git" main
+          rm -rf .git "$key"
+
+      # STATUS_PAGE_MODE=pages: the page goes to this repository's GitHub Pages
+      # (the publish-status-page job below).
+      - name: Package the status page for GitHub Pages
+        if: ${{ always() && vars.STATUS_PAGE_MODE == 'pages' }}
+        continue-on-error: true
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
@@ -300,24 +442,48 @@ jobs:
             echo "State saved to the bot-state branch."
           fi
 
-      - name: Keep the finished videos for a week
+      # GitHub drops many scheduled runs; with REDISPATCH=on, while channels
+      # still lack today's videos and this run made some, the next run is
+      # started from here (cli more-needed). Does nothing without the command.
+      - name: Start the next run if videos are still missing
+        if: ${{ always() && env.UPLOAD != 'false' && vars.REDISPATCH == 'on' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! python -m src.cli more-needed --help >/dev/null 2>&1; then
+            echo "This bot has no more-needed command; nothing to do."
+            exit 0
+          fi
+          answer=$(python -m src.cli more-needed --since "$RUN_STARTED" | tail -1)
+          echo "more needed: $answer"
+          if [ "$answer" = "yes" ]; then
+            gh workflow run daily-videos.yml -R "$GITHUB_REPOSITORY" --ref "${GITHUB_REF_NAME:-main}" -f slot=all
+            echo "Next run started."
+          fi
+
+      # Only the videos still waiting for YouTube are kept (a later run uploads
+      # them from here). Keeping every video of every run filled GitHub's
+      # artifact storage in two days, and then even the waiting ones were lost.
+      - name: Pick the videos still waiting for YouTube
         if: always()
+        continue-on-error: true
+        run: python -m src.cli keep-pending --to keep
+
+      - name: Keep the waiting videos for a week
+        if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: videos-${{ github.run_number }}
-          path: |
-            runs/**/video.mp4
-            runs/**/thumbnail.jpg
-            runs/**/synthetic_media.txt
-            runs/**/metadata.json
-            runs/**/qa_report.json
-            runs/**/scene_timings.json
-          retention-days: 7
+          path: keep/**
+          retention-days: 2
           if-no-files-found: ignore
 
+  # STATUS_PAGE_MODE=pages only: GitHub Pages of this repository.
   publish-status-page:
     needs: build
-    if: always()
+    if: ${{ always() && vars.STATUS_PAGE_MODE == 'pages' }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages

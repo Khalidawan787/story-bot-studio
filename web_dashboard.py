@@ -24,7 +24,7 @@ from flask import Flask, request, redirect, url_for, send_file, render_template_
 
 from src.config import dashboard_automation_on, set_dashboard_automation, settings
 from src.channels import load_channels, get_channel
-from src import channel_factory, setup_guide, slots
+from src import channel_factory, github_identity, setup_guide, slots
 from src.language import LANGUAGES
 from src.daily_runner import (
     run_daily_batch, run_long_batch, run_long_video, run_offline_buffer,
@@ -42,40 +42,6 @@ from src.notifier import is_configured as notifications_configured, notify
 
 app = Flask(__name__)
 app.secret_key = "story-bot-studio"
-
-
-@app.errorhandler(Exception)
-def _dashboard_error(exc):
-    """A crash shows its reason and is logged in full (growth guard 12, 2026-12-02).
-
-    A bare "Internal Server Error" left nothing to go on. The whole traceback
-    goes to logs/dashboard_errors.log; the page shows its last line.
-    """
-    from werkzeug.exceptions import HTTPException
-
-    if isinstance(exc, HTTPException):
-        return exc  # 404, 400 and the like stay as they are
-    import html as _html
-    import traceback
-
-    text = traceback.format_exc()
-    log = Path(__file__).resolve().parent / "logs" / "dashboard_errors.log"
-    try:
-        log.parent.mkdir(parents=True, exist_ok=True)
-        with log.open("a", encoding="utf-8") as handle:
-            handle.write(f"\n=== {datetime.now().isoformat(timespec='seconds')} {request.method} {request.path}\n{text}")
-    except OSError:
-        pass
-    last = (text.strip().splitlines() or [str(exc)])[-1]
-    return (
-        "<!doctype html><meta charset='utf-8'><title>Dashboard error</title>"
-        "<body style='font-family:system-ui;background:#0f1424;color:#e9edff;padding:32px'>"
-        "<h2>This page hit an error</h2>"
-        f"<p style='font-family:monospace;background:#1a2036;padding:12px;border-radius:8px'>{_html.escape(last)}</p>"
-        f"<p>The full details are in <code>{_html.escape(str(log))}</code>.</p>"
-        "<p><a style='color:#8fb3ff' href='/'>Back to the dashboard</a></p></body>",
-        500,
-    )
 
 
 @app.template_filter("localdt")
@@ -103,7 +69,7 @@ def channel_rows(channel_id: str, content_type: str | None = None, view: str = "
                  account_id: str | None = None) -> list[sqlite3.Row]:
     if not settings.db_path.exists():
         return []
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         where = "channel = ? AND hidden_at IS NULL"
@@ -149,7 +115,7 @@ def _dir_mb(path: Path) -> int:
 def upcoming_schedule(channel_id: str, limit: int = 30) -> list[sqlite3.Row]:
     if not settings.db_path.exists():
         return []
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         return conn.execute(
@@ -229,6 +195,9 @@ def current_channel():
         for c in channels:
             if c.id == cid:
                 return c
+    if not channels:
+        # Fresh install: nothing to show yet, so start on the New channel page.
+        abort(redirect(url_for("channel_new")))
     return channels[0]
 
 
@@ -263,6 +232,7 @@ def start_job(label, fn):
         "created_at": datetime.now().astimezone().strftime("%A, %d %b %Y, %I:%M %p"),
     }
     threading.Thread(target=_run_job, args=(jid, fn), daemon=True).start()
+    return jid
 
 
 def _long_job_summary(results: list[tuple[str, str]]) -> str:
@@ -314,6 +284,18 @@ def _safe_media(raw_path: str) -> Path:
 
 # ---------- routes ----------
 
+_NEW_API_KEYS: dict[str, dict] = {}
+
+
+def _bot_api_view() -> dict:
+    from src import bot_api
+
+    base = request.host_url.rstrip("/")
+    return {"key_list": bot_api.list_keys(), "bot_list": bot_api.list_bots(), "base_url": base + "/api/v1",
+            # Shown once: popped, so a refresh or the back button cannot show it again.
+            "new_key": _NEW_API_KEYS.pop(request.args.get("newkey", ""), None)}
+
+
 @app.route("/")
 def home():
     # Google returns here with ?code=…&state=… after a channel is picked.
@@ -356,13 +338,10 @@ def home():
     from src.platform_times import platform_timeline
     timelines = {v['id']: platform_timeline(v, _socials.get(v['id'], {}), _social_cfg, _pause) for v in vids}
     return render_template_string(
-        PAGE, channels=channels, ch=ch, idents=_channel_idents(channels), kit=_brand_kit(ch),
-        acct=_account_overview(),
-        tg=_telegram_view(),
-        guard=_guardian_view(), qa=_qa_view(ch.id), studio=_studio_view_safe(ch),
-        queue=_queue_view(ch), seo_log=_seo_activity(ch), topics_audit=_topics_audit(ch), trending=_trending_view(ch),
+        PAGE, channels=channels, ch=ch,
         thumb_checks=thumb_checks, thumb_required=thumbnail_required(),
         timelines=timelines, thumb_audit=_thumb_audit_summary(ch.id), comp=_competitor_view(ch.id),
+        idents=_identities(channels), kit=_brand_kit(ch),
         topics=[(k, v.get("title", k)) for k, v in topics.items()],
         videos=vids, jobs=JOBS, assets=assets, storage=storage_info(),
         connected=ch.token_path.exists(), upload_pause=active_upload_backoff(ch.id),
@@ -392,344 +371,402 @@ def home():
         quick_steps=setup_guide.QUICK_STEPS,
         branding=setup_guide.BRANDING, languages=LANGUAGES, automation_on=dashboard_automation_on(),
         social=social_accounts.public_status(ch.id), social_uploads=social_uploads_for_channel(ch.id),
+        github=github_identity.identity(),
+        bot_api=_bot_api_view(),
+        qa=_qa_view(),
+        guardian=_guardian_view(),
+        queue=_queue_view(ch),
+        upcoming_all=_upcoming_all(),
+        growth=_growth_view(),
+        seo_log=_seo_activity(ch),
+        phone=_phone_view(),
+        studio=_studio_view(ch),
         stats={"topics": len(topics), "videos": len(vids), "uploaded": uploaded,
                "today": videos_generated_today_count(ch.id)},
     )
 
 
-@app.route("/approval-mode", methods=["POST"])
-def approval_mode_route():
-    ch = current_channel()
-    enabled = request.form.get("enabled") == "on"
-    set_approval_mode(ch.id, enabled)
-    flash(f"Approval Mode {'enabled' if enabled else 'disabled'} for {ch.name}.", "ok")
-    return redirect(url_for("home", channel=ch.id))
+# ------------------------------------------------------------------ Bot API
+# Other bots manage this one through /api/v1 (src/bot_api.py); the tab
+# "Bot API" creates keys for them and connects to other bots' APIs.
+
+# ------------------------------------------------------------------ Video QA
+_QA_GITHUB_DB = settings.root / "runs" / "qa_github_state.sqlite3"
 
 
-# The timed upload queue was removed: rendered videos upload straight away and
-# YouTube holds each one private until its scheduled publish time. /queue-mode
-# and /queue-one are gone with it.
+def _github_repo() -> str:
+    import subprocess as _sp
+
+    url = _sp.run(["git", "remote", "get-url", "origin"], cwd=settings.root,
+                  capture_output=True, text=True).stdout.strip()
+    match = re.search(r"github\.com[:/]([^/]+/[^/.]+)", url)
+    return match.group(1) if match else ""
 
 
-@app.route("/regenerate-one", methods=["POST"])
-def regenerate_one_route():
-    ch = current_channel()
-    video_id = int(request.form.get("id"))
-    conn = sqlite3.connect(settings.db_path)
-    conn.row_factory = sqlite3.Row
+def _qa_view() -> dict:
+    from src import video_qa
+
+    github = []
+    fetched = ""
+    if _QA_GITHUB_DB.exists():
+        github = video_qa.recent(40, db_path=_QA_GITHUB_DB)
+        fetched = datetime.fromtimestamp(_QA_GITHUB_DB.stat().st_mtime).strftime("%d %b %H:%M")
+    return {"local": video_qa.recent(40), "github": github, "github_fetched": fetched, "repo": _github_repo()}
+
+
+def _github_state_db():
+    """The GitHub runs' database (downloaded copy), fetched again in the background
+    when it is older than an hour, so the SEO log and the line show GitHub's work."""
+    import threading
+    import time
+
+    stale = (not _QA_GITHUB_DB.exists()) or (time.time() - _QA_GITHUB_DB.stat().st_mtime > 3600)
+    if stale and not getattr(_github_state_db, "busy", False):
+        _github_state_db.busy = True
+
+        def fetch():
+            import urllib.request as _ur
+
+            try:
+                url = f"https://raw.githubusercontent.com/{_github_repo()}/bot-state/bot.sqlite3"
+                with _ur.urlopen(_ur.Request(url, headers={"User-Agent": "story-bot"}), timeout=120) as r:
+                    data = r.read()
+                _QA_GITHUB_DB.parent.mkdir(parents=True, exist_ok=True)
+                tmp = _QA_GITHUB_DB.with_suffix(".part")
+                tmp.write_bytes(data)
+                tmp.replace(_QA_GITHUB_DB)
+            except Exception as exc:
+                print(f"[dashboard] GitHub state not refreshed: {exc}")
+            finally:
+                _github_state_db.busy = False
+
+        threading.Thread(target=fetch, daemon=True).start()
+    return _QA_GITHUB_DB if _QA_GITHUB_DB.exists() else None
+
+
+def _queue_view(ch) -> dict:
+    from src import topic_queue
+
+    db = _github_state_db()
     try:
-        row = conn.execute(
-            "SELECT topic, COALESCE(content_type, 'short') AS content_type FROM videos WHERE id = ? AND channel = ?",
-            (video_id, ch.id),
-        ).fetchone()
+        rows = topic_queue.view(ch.id, db_path=db)
+    except Exception:
+        rows = []
+    return {"rows": rows, "waiting": sum(1 for r in rows if r["state"] == "waiting"),
+            "from_github": bool(db)}
+
+
+def _upcoming_all() -> list[dict]:
+    """Every channel's waiting topics (and its last three made) for the Upcoming Topics tab."""
+    from src import topic_queue
+
+    db = _github_state_db()
+    out = []
+    for c in load_channels():
+        try:
+            rows = topic_queue.view(c.id, db_path=db)
+        except Exception:
+            rows = []
+        made = sorted((r for r in rows if r["state"] == "used"), key=lambda r: r.get("used_at", ""), reverse=True)
+        out.append({"id": c.id, "name": c.name, "waiting": [r for r in rows if r["state"] == "waiting"],
+                    "made": made[:3]})
+    return out
+
+
+def _growth_rows(db, sql: str, args=()) -> list[dict]:
+    try:
+        conn = sqlite3.connect(db)
+        conn.row_factory = sqlite3.Row
+        try:
+            return [dict(r) for r in conn.execute(sql, args)]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+
+
+def _growth_view() -> dict:
+    """The Growth tab: what the GitHub runs' growth jobs did (database tables)."""
+    import json as _json
+
+    from src import monetization
+
+    db = _github_state_db() or settings.db_path
+    names = {c.id: c.name for c in load_channels()}
+    money = []
+    for r in _growth_rows(db, "SELECT * FROM monetization"):
+        try:
+            data = _json.loads(r["data"])
+        except ValueError:
+            continue
+        money.append({**data, "channel": r["channel"], "name": names.get(r["channel"], r["channel"]),
+                      "checked_at": r["checked_at"], "progress": monetization._progress(data)})
+    community = []
+    for r in _growth_rows(db, "SELECT * FROM community_drafts ORDER BY day DESC, channel LIMIT 8"):
+        try:
+            r["data"] = _json.loads(r["data"])
+        except ValueError:
+            continue
+        r["name"] = names.get(r["channel"], r["channel"])
+        community.append(r)
+    lessons = []
+    for r in _growth_rows(db, "SELECT channel, kind, created_at, rules_json FROM retention_lessons "
+                              "WHERE id IN (SELECT MAX(id) FROM retention_lessons GROUP BY channel, kind)"):
+        try:
+            rules = [x.get("rule", "") for x in _json.loads(r["rules_json"] or "[]")]
+        except ValueError:
+            rules = []
+        lessons.append({"name": names.get(r["channel"], r["channel"]), "kind": r["kind"],
+                        "created_at": r["created_at"], "rules": rules})
+    view = {
+        "money": money, "community": community, "lessons": lessons,
+        "winners": [r | {"name": names.get(r["channel"], r["channel"])} for r in _growth_rows(
+            db, "SELECT * FROM winners ORDER BY found_at DESC LIMIT 12")],
+        "series": [r | {"name": names.get(r["channel"], r["channel"])} for r in _growth_rows(
+            db, "SELECT s.channel, s.name AS series, s.playlist_id, COUNT(i.video_id) AS videos FROM series s "
+                "LEFT JOIN series_items i ON i.channel = s.channel AND i.series = s.name "
+                "GROUP BY s.channel, s.name ORDER BY s.channel, videos DESC")],
+        "breaking": [r | {"name": names.get(r["channel"], r["channel"])} for r in _growth_rows(
+            db, "SELECT channel, title, from_title, added_at FROM topic_queue_auto WHERE source = 'breaking' "
+                "ORDER BY added_at DESC LIMIT 8")],
+    }
+    policy = []
+    for r in _growth_rows(db, "SELECT channel, created_at, score, result FROM policy_audits WHERE id IN "
+                              "(SELECT MAX(id) FROM policy_audits GROUP BY channel) ORDER BY score"):
+        try:
+            res = _json.loads(r["result"] or "{}")
+        except ValueError:
+            res = {}
+        policy.append({"name": names.get(r["channel"], r["channel"]), "score": r["score"],
+                       "at": r["created_at"], "fixes": [str(f) for f in (res.get("fixes") or [])][:4]})
+    view["policy"] = policy
+    checks = []
+    for r in _growth_rows(db, "SELECT created_at, channel_id, title, fact_verdict, fact_changes_json, "
+                              "repetition_changes_json FROM script_checks ORDER BY id DESC LIMIT 8"):
+        try:
+            fixes = len(_json.loads(r["fact_changes_json"] or "[]")) + len(_json.loads(r["repetition_changes_json"] or "[]"))
+        except ValueError:
+            fixes = 0
+        checks.append({"name": names.get(r["channel_id"], r["channel_id"]), "title": r["title"],
+                       "verdict": r["fact_verdict"], "fixes": fixes, "at": r["created_at"]})
+    view["script_checks"] = checks
+    try:
+        from src import learning
+
+        view["learning"] = learning.summary(db_path=db)
+    except Exception:
+        view["learning"] = []
+    view["weekly"] = [r | {"name": names.get(r["channel"], r["channel"])} for r in _growth_rows(
+        db, "SELECT week, channel, text FROM weekly_reports WHERE week = (SELECT MAX(week) FROM weekly_reports)")]
+    phase = {"waiting": "⏳ waiting for release", "running": "🔄 testing", "finishing": "🔄 deciding",
+             "done": "✅ done", "aborted": "⛔ stopped"}
+    view["ab"] = [{"channel": names.get(r["channel"], r["channel"]), "title": r["title"] or r["video_id"],
+                   "state": phase.get(r["phase"], r["phase"]) + (f" ({r['result']})" if r["result"] else ""),
+                   "winner": r["winner"]}
+                  for r in _growth_rows(db, "SELECT t.video_id, t.channel, t.phase, t.winner, t.result, "
+                                            "(SELECT v.title FROM videos v WHERE v.video_url LIKE '%' || t.video_id "
+                                            "|| '%' LIMIT 1) AS title FROM ab_tests t "
+                                            "ORDER BY COALESCE(t.started_at, t.created_at) DESC LIMIT 10")]
+    try:
+        from src import comment_replies
+
+        view["comments"] = comment_replies.summary(db_path=db)
+    except Exception:
+        view["comments"] = []
+    return view
+
+
+_SEO_KIND = {"seo": ("✏️", "Changed title/tags/description"), "thumbnail": ("🖼", "Set a new thumbnail"),
+             "cleanup": ("🧹", "Removed filler from description"), "topic": ("💡", "Added a new topic"),
+             "audit": ("📋", "Channel audit"), "measure": ("📈", "Measured the result"),
+             "thumb_fix": ("🛠", "Fixed a wrong thumbnail"), "thumb_check": ("🔍", "Checked thumbnails")}
+
+
+def _seo_activity(ch) -> dict:
+    """What the SEO Expert did on this channel, day by day, and how each change did.
+    GitHub's runs do the daily work, so their database is read first."""
+    import sqlite3 as _sq
+
+    db = _github_state_db() or settings.db_path
+    out = {"days": [], "results": [], "source": "GitHub" if db != settings.db_path else "this PC",
+           "fetched": datetime.fromtimestamp(Path(db).stat().st_mtime).strftime("%d %b %H:%M") if Path(db).exists() else ""}
+    try:
+        conn = _sq.connect(db)
+        conn.row_factory = _sq.Row
+    except _sq.Error:
+        return out
+    try:
+        try:
+            logs = [dict(r) for r in conn.execute(
+                "SELECT * FROM autopilot_log WHERE channel = ? ORDER BY id DESC LIMIT 120", (ch.id,))]
+        except _sq.Error:
+            logs = []
+        try:
+            changes = {r["video_id"] + r["applied_at"][:10]: dict(r) for r in conn.execute(
+                "SELECT * FROM seo_changes WHERE channel = ? ORDER BY id DESC LIMIT 200", (ch.id,))}
+            results = [dict(r) for r in conn.execute(
+                "SELECT * FROM seo_changes WHERE channel = ? ORDER BY id DESC LIMIT 60", (ch.id,))]
+        except _sq.Error:
+            changes, results = {}, []
     finally:
         conn.close()
-    if not row:
-        flash("Video record not found.", "error")
-        return redirect(url_for("home", channel=ch.id))
-
-    def job():
-        topic = row["topic"]
-        lesson = load_lesson_for(ch, topic)
-        if row["content_type"] == "long" and not ch.builtin:
-            from src.genre_topics import _looks_like_instruction_title, generate_from_prompt
-            if _looks_like_instruction_title(lesson.title):
-                topic = generate_from_prompt(ch, lesson.title, scenes=20, long_form=True)
-                lesson = load_lesson_for(ch, topic)
-        assets = run_pipeline(
-            lesson, upload=False, channel=ch,
-            content_type=row["content_type"],
-        )
-        return f"Regenerated as {assets.job_id}; review the new copy below"
-
-    start_job(f"[{ch.id}] Regenerate video #{video_id}", job)
-    flash("Regenerating a fresh copy for review...", "ok")
-    return redirect(url_for("home", channel=ch.id))
+    days: dict[str, list] = {}
+    for row in logs:
+        icon, label = _SEO_KIND.get(row["kind"], ("•", row["kind"]))
+        change = changes.get((row.get("video_id") or "") + (row.get("at") or "")[:10])
+        days.setdefault(row["day"], []).append({**row, "icon": icon, "label": label, "change": change})
+    out["days"] = [{"day": d, "items": items} for d, items in sorted(days.items(), reverse=True)[:10]]
+    done = [r for r in results if r.get("result")]
+    out["results"] = results
+    out["better"] = sum(1 for r in done if r["result"] == "better")
+    out["worse"] = sum(1 for r in done if r["result"] == "worse")
+    out["same"] = sum(1 for r in done if r["result"] == "same")
+    out["waiting"] = sum(1 for r in results if not r.get("result"))
+    return out
 
 
-@app.route("/generate", methods=["POST"])
-def generate():
+@app.post("/queue/add")
+def queue_add():
+    from src import topic_queue
+
     ch = current_channel()
-    topic = request.form.get("topic")
-    upload = request.form.get("upload") == "on"
-    if not topic:
-        flash("Pick a topic first.", "error")
-        return redirect(url_for("home", channel=ch.id))
-
-    def job():
-        assets = run_pipeline(load_lesson_for(ch, topic), upload=upload, channel=ch)
-        return f"Done: {assets.job_id}"
-
-    start_job(f"[{ch.id}] Video: {topic}", job)
-    flash(f"Rendering video for \"{topic}\"...", "ok")
-    return redirect(url_for("home", channel=ch.id))
-
-
-@app.route("/custom", methods=["POST"])
-def custom():
-    ch = current_channel()
-    prompt = (request.form.get("prompt") or "").strip()
-    scenes = int(request.form.get("scenes", "6"))
-    upload = request.form.get("upload") == "on"
-    if not prompt:
-        flash("Type your topic/prompt first.", "error")
-        return redirect(url_for("home", channel=ch.id))
-
-    def job():
-        from src.genre_topics import generate_from_prompt
-        key = generate_from_prompt(ch, prompt, scenes=scenes)
-        assets = run_pipeline(load_lesson_for(ch, key), upload=upload, channel=ch)
-        return f"Made video: {key} ({assets.job_id})"
-
-    start_job(f"[{ch.id}] Custom prompt: {prompt[:30]}", job)
-    flash(f"Writing a script + video for your prompt: \"{prompt[:40]}\"...", "ok")
-    return redirect(url_for("home", channel=ch.id))
-
-
-@app.route("/batch", methods=["POST"])
-def batch():
-    ch = current_channel()
-    count = int(request.form.get("count", "3"))
-    upload = request.form.get("upload") == "on"
-
-    def job():
-        results = run_daily_batch(count=count, upload=upload, channel=ch)
-        return "; ".join(f"{t}:{s}" for t, s in results)
-
-    start_job(f"[{ch.id}] Batch of {count}", job)
-    flash(f"Building {count} videos for {ch.name}...", "ok")
-    return redirect(url_for("home", channel=ch.id))
-
-
-@app.route("/daily", methods=["POST"])
-def daily():
-    ch = current_channel()
-    upload = request.form.get("upload") == "on"
-
-    def job():
-        results = run_daily_batch(count=3, upload=upload, channel=ch, queue=False)
-        return "; ".join(f"{t}:{s}" for t, s in results)
-
-    start_job(f"[{ch.id}] Daily (3 Shorts direct + scheduled)", job)
-    flash("Building today's 3 Shorts; they will upload directly to YouTube scheduling.", "ok")
-    return redirect(url_for("home", channel=ch.id))
-
-
-@app.route("/long-auto", methods=["POST"])
-def long_auto():
-    ch = current_channel()
-    upload = request.form.get("upload") == "on"
-
-    def job():
-        results = run_long_batch(ch, count=1, upload=upload, scenes=20, queue=False)
-        return _long_job_summary(results)
-
-    start_job(f"[{ch.id}] Auto 5-minute long video", job)
-    flash(f"Auto-creating a ~5-minute long video for {ch.name}...", "ok")
-    return redirect(url_for("home", channel=ch.id))
-
-
-@app.route("/long-custom", methods=["POST"])
-def long_custom():
-    ch = current_channel()
-    prompt = (request.form.get("prompt") or "").strip()
-    upload = request.form.get("upload") == "on"
-    if not prompt:
-        flash("Type a topic for the new long video.", "error")
-        return redirect(url_for("home", channel=ch.id))
-
-    def job():
-        results = run_long_batch(
-            ch, count=1, upload=upload, prompts=[prompt], scenes=20, queue=False,
-        )
-        return _long_job_summary(results)
-
-    start_job(f"[{ch.id}] New long video: {prompt[:30]}", job)
-    flash(f"Creating a new ~5-minute long video for {ch.name}...", "ok")
-    return redirect(url_for("home", channel=ch.id))
-
-
-@app.route("/long-topic", methods=["POST"])
-def long_topic():
-    ch = current_channel()
-    topic_key = (request.form.get("topic") or "").strip()
-    upload = request.form.get("upload") == "on"
-    topics = load_topics_for(ch)
-    if topic_key not in topics:
-        flash("Choose a valid topic for the long video.", "error")
-        return redirect(url_for("home", channel=ch.id))
-    title = topics[topic_key].get("title", topic_key)
-    prompt = f"Create a complete original {ch.genre} long video inspired by: {title}."
-
-    def job():
-        results = run_long_batch(
-            ch, count=1, upload=upload, prompts=[prompt], scenes=20, queue=False,
-        )
-        return _long_job_summary(results)
-
-    start_job(f"[{ch.id}] Long topic: {title[:35]}", job)
-    flash(f"Creating a ~5-minute long video from '{title}'...", "ok")
-    return redirect(url_for("home", channel=ch.id))
-
-
-@app.route("/long-batch", methods=["POST"])
-def long_batch():
-    ch = current_channel()
-    count = max(1, min(20, int(request.form.get("count", "2"))))
-    upload = request.form.get("upload") == "on"
-
-    def job():
-        results = run_long_batch(ch, count=count, upload=upload, scenes=20, queue=False)
-        return _long_job_summary(results)
-
-    start_job(f"[{ch.id}] Long batch of {count}", job)
-    flash(f"Creating {count} long videos for {ch.name}...", "ok")
-    return redirect(url_for("home", channel=ch.id))
-
-
-@app.route("/gen-topics", methods=["POST"])
-def gen_topics():
-    ch = current_channel()
-    count = int(request.form.get("count", "10"))
-    scenes = int(request.form.get("scenes", "8"))
-
-    from src.trending import generate_trending_topics, is_trending_channel
-
-    trending = is_trending_channel(ch)
-
-    def job():
-        if trending:
-            # This channel takes its topics from live world trends, not from an
-            # invented list. Fall back to the generator only if every source is
-            # unreachable, so the button never silently does nothing.
-            keys = generate_trending_topics(ch, count=count, scenes=scenes)
-            if keys:
-                return f"Added {len(keys)} trending topics"
-        keys = generate_genre_topics(ch, count=count, scenes=scenes)
-        return f"Added {len(keys)} topics"
-
-    start_job(f"[{ch.id}] Writing {count} topics", job)
-    if trending:
-        flash(f"Finding today's top {count} world trends and writing them...", "ok")
-    else:
-        flash(f"Writing {count} new {ch.genre} topics with free Gemini...", "ok")
-    return redirect(url_for("home", channel=ch.id))
-
-
-@app.route("/offline-buffer", methods=["POST"])
-def offline_buffer():
-    ch = current_channel()
-    active_label = f"[{ch.id}] Offline buffer:"
-    if any(
-        job.get("status") in {"queued", "running"}
-        and str(job.get("label", "")).startswith(active_label)
-        for job in JOBS.values()
-    ):
-        flash(f"An Offline Buffer job is already running for {ch.name}.", "error")
-        return redirect(url_for("home", channel=ch.id))
-    days = max(1, min(14, int(request.form.get("days", "3"))))
-    guideline = (request.form.get("guideline") or "").strip()
-    content_mode = request.form.get("content_mode", "both")
-    if content_mode not in {"short", "long", "both"}:
-        content_mode = "both"
-
-    def job():
-        results = run_offline_buffer(
-            days=days, guideline=guideline, content_mode=content_mode, channel=ch,
-        )
-        return "; ".join(f"{channel_id}:{status}" for channel_id, status in results)
-
-    start_job(f"[{ch.id}] Offline buffer: {days} day(s), {content_mode}", job)
-    flash(
-        f"Creating and scheduling a {days}-day {content_mode} buffer for {ch.name}. Keep this PC online until the job finishes.",
-        "ok",
-    )
-    return redirect(url_for("home", channel=ch.id))
-
-
-@app.route("/retry", methods=["POST"])
-def retry():
-    ch = current_channel()
-    content_type = request.form.get("content_type")
-    if content_type not in {"short", "long"}:
-        content_type = None
-
-    def job():
-        return " | ".join(
-            retry_pending_uploads(limit=20, channel_id=ch.id, content_type=content_type)
-        ) or f"Nothing pending for {content_type or 'this channel'}"
-
-    label = content_type.title() if content_type else "All"
-    start_job(f"[{ch.id}] Retry {label} uploads", job)
-    flash(f"Retrying pending {label.lower()} uploads...", "ok")
-    return redirect(url_for("home", channel=ch.id))
-
-
-@app.post("/upload-now")
-def upload_now_route():
-    ch = current_channel()
-    vid = int(request.form.get("id"))
-    conn = sqlite3.connect(settings.db_path)
-    row = conn.execute("SELECT id FROM videos WHERE id = ? AND channel = ? AND video_url IS NULL", (vid, ch.id)).fetchone()
-    conn.close()
-    if not row:
-        flash("Video was not found or is already on YouTube.", "error")
-        return redirect(url_for("home", channel=ch.id, type=request.form.get("type", "all")))
-
-    def job():
-        # Explicit action bypasses only the app safety cap; YouTube quota still applies.
-        result = upload_one(vid, bypass_safety_cap=True)
-        if ": failed " in result.lower() or "skipped" in result.lower():
-            raise RuntimeError(result)
-        return result
-
-    start_job(f"[{ch.id}] Upload now video #{vid}", job)
-    flash("Uploading this video to YouTube now. Its public release still follows the safe schedule.", "ok")
-    return redirect(url_for("home", channel=ch.id, type=request.form.get("type", "all")))
-
-
-@app.route("/upload-one", methods=["POST"])
-def upload_one_route():
-    ch = current_channel()
-    vid = int(request.form.get("id"))
-    # Only thumbnail repair reaches this route now; the video is already online.
-    def job():
-        return upload_one(vid)
-
-    start_job(f"[{ch.id}] Upload video #{vid}", job)
-    flash("Retrying the YouTube thumbnail...", "ok")
-    return redirect(url_for("home", channel=ch.id))
-
-
-def _thumb_audit_summary(channel_id: str) -> dict:
+    anchor = request.form.get("anchor", "rivals")
     try:
-        from src.thumbnail_audit import summary
-
-        return summary(channel_id)
-    except Exception:
-        return {"counts": {}, "last": None, "problems": []}
-
-
-def _competitor_view(channel_id: str) -> dict:
-    try:
-        from src.competitors import overview
-
-        return overview(channel_id)
-    except Exception:
-        return {"channels": [], "videos": []}
-
-
-def _account_overview() -> dict:
-    """GitHub, Facebook apps, Google Cloud projects and TikTok names (src/account_info.py)."""
-    try:
-        from src import account_info
-
-        return account_info.overview()
+        msg = topic_queue.add(ch.id, request.form.get("title") or request.form.get("topic") or "",
+                              hook=request.form.get("hook", ""), kind=request.form.get("kind", "any"),
+                              source=request.form.get("source", "owner"),
+                              from_title=request.form.get("from_title", ""),
+                              ratio=float(request.form.get("ratio") or 0))
+        flash(msg, "ok")
     except Exception as exc:
-        return {"error": str(exc)}
+        flash(f"Could not add to the line: {exc}", "error")
+    return redirect(url_for("home", channel=ch.id, _anchor=anchor))
 
 
-# Copied from the Chronovanta bot (2026-12-02): SEO Expert, Thumbnail Studio, Competitors, Autopilot.
+@app.post("/queue/remove")
+def queue_remove():
+    from src import topic_queue
+
+    ch = current_channel()
+    try:
+        flash(topic_queue.remove(request.form.get("id", "")), "ok")
+    except Exception as exc:
+        flash(f"Could not remove: {exc}", "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="upcoming"))
+
+
+@app.post("/queue/up")
+def queue_up():
+    from src import topic_queue
+
+    ch = current_channel()
+    try:
+        flash(topic_queue.move_up(request.form.get("id", "")), "ok")
+    except Exception as exc:
+        flash(f"Could not move: {exc}", "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="upcoming"))
+
+
+def _guardian_view() -> dict:
+    """This PC's Guardian, and the GitHub runs' Guardian (from the loaded GitHub state)."""
+    from src import guardian
+
+    view = {"local_findings": [], "local_actions": [], "gh_findings": [], "gh_actions": []}
+    try:
+        view["local_findings"] = guardian.findings(40)
+        view["local_actions"] = guardian.pending_actions(20)
+    except Exception:
+        pass
+    if _QA_GITHUB_DB.exists():
+        import sqlite3 as _sq
+
+        conn = _sq.connect(_QA_GITHUB_DB)
+        conn.row_factory = _sq.Row
+        try:
+            view["gh_findings"] = [dict(r) for r in conn.execute(
+                """SELECT * FROM guardian_findings ORDER BY (status = 'open') DESC,
+                   CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END, last_seen DESC LIMIT 40""")]
+            view["gh_actions"] = [dict(r) for r in conn.execute(
+                "SELECT * FROM guardian_actions ORDER BY (status = 'pending') DESC, id DESC LIMIT 20")]
+        except _sq.OperationalError:
+            pass
+        finally:
+            conn.close()
+    return view
+
+
+@app.post("/guardian/run")
+def guardian_run_route():
+    from src import guardian
+
+    ch = current_channel()
+    start_job("[all] Channel Guardian", lambda: " | ".join(guardian.run())[:900])
+    flash("Guardian is looking at every channel; refresh this tab when the job is done.", "ok")
+    return redirect(url_for("home", channel=ch.id, _anchor="guardian"))
+
+
+@app.post("/guardian/decide")
+def guardian_decide_route():
+    from src import guardian
+
+    ch = current_channel()
+    action_id = request.form.get("id", "")
+    decision = request.form.get("decision", "")
+    if action_id.isdigit() and decision in ("approve", "reject"):
+        flash(guardian.decide(int(action_id), decision, who="dashboard"), "ok")
+    return redirect(url_for("home", channel=ch.id, _anchor="guardian"))
+
+
+@app.post("/qa/refresh-github")
+def qa_refresh_github():
+    """Read the GitHub runs' QA reports from the public bot-state branch."""
+    import urllib.request as _ur
+
+    ch = current_channel()
+    repo = _github_repo()
+    try:
+        url = f"https://raw.githubusercontent.com/{repo}/bot-state/bot.sqlite3"
+        with _ur.urlopen(_ur.Request(url, headers={"User-Agent": "story-bot"}), timeout=60) as response:
+            data = response.read()
+        _QA_GITHUB_DB.parent.mkdir(parents=True, exist_ok=True)
+        _QA_GITHUB_DB.write_bytes(data)
+        flash("GitHub QA reports loaded.", "ok")
+    except Exception as exc:
+        flash(f"Could not read GitHub's reports: {exc}", "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="videoqa"))
+
+
+@app.post("/qa/decide")
+def qa_decide():
+    from src import video_qa
+
+    ch = current_channel()
+    where = request.form.get("where", "local")
+    qa_id = request.form.get("qa_id", "")
+    decision = request.form.get("decision", "")
+    note = (request.form.get("note") or "").strip()
+    if decision not in ("approve", "reject") or not qa_id.isdigit():
+        flash("Choose approve or reject.", "error")
+        return redirect(url_for("home", channel=ch.id, _anchor="videoqa"))
+    if where == "github":
+        import subprocess as _sp
+
+        result = _sp.run(["gh", "workflow", "run", "video-qa-review.yml", "-R", _github_repo(),
+                          "-f", f"qa_id={qa_id}", "-f", f"decision={decision}", "-f", f"note={note}"],
+                         capture_output=True, text=True)
+        if result.returncode == 0:
+            flash(f"Sent to GitHub: QA #{qa_id} {decision}. The next daily run uploads an approved video.", "ok")
+        else:
+            flash(f"GitHub did not take it: {(result.stderr or result.stdout).strip()[:300]}", "error")
+    else:
+        try:
+            flash(video_qa.decide(int(qa_id), decision, who="dashboard", note=note), "ok")
+        except ValueError as exc:
+            flash(str(exc), "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="videoqa"))
+
+
+# ------------------------------------------------------------------ AI Studio
 # Three tabs: SEO Expert, Thumbnail Studio, Competitors (src/ai_studio.py).
 _STUDIO_VIDEOS: dict[str, tuple[float, list]] = {}
 
@@ -796,16 +833,16 @@ def _video_rows(ch, videos: list) -> list:
     for r in rows:
         c = r["change"]
         if c and c.get("result"):
-            r["state"], r["state_label"] = c["result"], {"better": "⬆ SEO ke baad behtar", "worse": "⬇ SEO ke baad kam",
-                                                         "same": "≈ SEO ke baad waisa hi"}.get(c["result"], c["result"])
+            r["state"], r["state_label"] = c["result"], {"better": "⬆ Better after SEO", "worse": "⬇ Worse after SEO",
+                                                         "same": "≈ Same after SEO"}.get(c["result"], c["result"])
         elif c:
-            r["state"], r["state_label"] = "measuring", f"⏳ SEO badla {c['applied_at'][:10]}, 7 din mein nateeja"
+            r["state"], r["state_label"] = "measuring", f"⏳ SEO changed {c['applied_at'][:10]}, result in 7 days"
         elif r["privacy"] != "public" or r["age"] < 3:
-            r["state"], r["state_label"] = "new", "🆕 Nayi, abhi intezar"
+            r["state"], r["state_label"] = "new", "🆕 New, waiting"
         elif r["pace"] <= usual:
-            r["state"], r["state_label"] = "weak", "🔻 Aam se kam chal rahi"
+            r["state"], r["state_label"] = "weak", "🔻 Below usual"
         else:
-            r["state"], r["state_label"] = "good", "✅ Theek chal rahi"
+            r["state"], r["state_label"] = "good", "✅ Doing fine"
     return rows
 
 
@@ -1106,497 +1143,577 @@ def studio_competitor_hooks():
     return _back(ch, "rivals")
 
 
+# ------------------------------------------------------------------ phone notifications (Telegram)
+def _set_env(values: dict[str, str]) -> None:
+    """Write KEY=value lines into .env (replacing existing ones) and apply them now."""
+    path = settings.root / ".env"
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    done = set()
+    for i, line in enumerate(lines):
+        key = line.split("=", 1)[0].strip()
+        if key in values:
+            lines[i] = f"{key}={values[key]}"
+            done.add(key)
+    lines += [f"{k}={v}" for k, v in values.items() if k not in done]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for key, value in values.items():
+        os.environ[key] = value
+        attr = key.lower()
+        if hasattr(settings, attr):
+            try:
+                setattr(settings, attr, value)
+            except Exception:
+                object.__setattr__(settings, attr, value)
 
 
-def _queue_view(ch) -> dict:
-    from src import topic_queue
+def _phone_view() -> dict:
+    from src.notifier import is_configured
 
-    db = _github_state_db()
+    return {"token": bool(settings.telegram_bot_token), "chat": bool(settings.telegram_chat_id),
+            "ready": is_configured()}
+
+
+@app.post("/phone/token")
+def phone_token():
+    from src.notifier import api
+
+    ch = current_channel()
+    token = (request.form.get("token") or "").strip()
+    _set_env({"TELEGRAM_BOT_TOKEN": token})
     try:
-        rows = topic_queue.view(ch.id, db_path=db)
-    except Exception:
-        rows = []
-    return {"rows": rows, "waiting": sum(1 for r in rows if r["state"] == "waiting"),
-            "from_github": bool(db)}
+        me = api("getMe", {}).get("result", {})
+        flash(f"Bot found: @{me.get('username')}. Now open it in Telegram, press Start, then press Connect & test.", "ok")
+    except Exception as exc:
+        flash(f"That token did not work: {exc}", "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="system"))
 
 
-_SEO_KIND = {"seo": ("✏️", "Title/tags/description badle"), "thumbnail": ("🖼", "Naya thumbnail lagaya"),
-             "cleanup": ("🧹", "Description se filler hataya"), "topic": ("💡", "Naya topic diya"),
-             "audit": ("📋", "Channel audit"), "measure": ("📈", "Nateeja naapa"),
-             "thumb_fix": ("🛠", "Galat thumbnail theek kiya"), "thumb_check": ("🔍", "Thumbnails check kiye")}
+@app.post("/phone/connect")
+def phone_connect():
+    from src.notifier import api, notify
 
-
-def _seo_activity(ch) -> dict:
-    """What the SEO Expert did on this channel, day by day, and how each change did.
-    GitHub's runs do the daily work, so their database is read first."""
-    import sqlite3 as _sq
-
-    db = _github_state_db() or settings.db_path
-    out = {"days": [], "results": [], "source": "GitHub" if db != settings.db_path else "is PC",
-           "fetched": datetime.fromtimestamp(Path(db).stat().st_mtime).strftime("%d %b %H:%M") if Path(db).exists() else ""}
+    ch = current_channel()
     try:
-        conn = _sq.connect(db)
-        conn.row_factory = _sq.Row
-    except _sq.Error:
-        return out
+        updates = api("getUpdates", {"timeout": 0}).get("result", [])
+        chats = [u.get("message", {}).get("chat", {}) for u in updates if u.get("message")]
+        chat = next((c for c in reversed(chats) if c.get("type") == "private"), None)
+        if not chat:
+            raise ValueError("no message from you yet: open your bot in Telegram and press Start (or send hi)")
+        _set_env({"TELEGRAM_CHAT_ID": str(chat["id"])})
+        ok = notify("✅ Story Bot is connected. Uploads, Video QA holds (with Approve / Reject) and "
+                    "autopilot changes will come here. Send /status any time.")
+        flash("Connected: a test message was sent to your phone." if ok else "Saved, but the test message failed.",
+              "ok" if ok else "error")
+    except Exception as exc:
+        flash(f"Not connected: {exc}", "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="system"))
+
+
+@app.post("/phone/to-github")
+def phone_to_github():
+    import subprocess as _sp
+    import sys as _sys
+
+    ch = current_channel()
+    result = _sp.run([_sys.executable, "scripts/setup_github_actions.py"], cwd=settings.root,
+                     capture_output=True, text=True, timeout=300)
+    flash("GitHub runs will now send notifications and read your Approve / Reject presses." if result.returncode == 0
+          else f"Could not update GitHub: {(result.stderr or result.stdout)[-300:]}", "ok" if result.returncode == 0 else "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="system"))
+
+
+@app.post("/bot-api/key-create")
+def bot_api_key_create():
+    from src import bot_api
+
+    ch = current_channel()
+    scopes = request.form.getlist("scopes") or ["read"]
+    picked = request.form.getlist("channels")
     try:
-        try:
-            logs = [dict(r) for r in conn.execute(
-                "SELECT * FROM autopilot_log WHERE channel = ? ORDER BY id DESC LIMIT 120", (ch.id,))]
-        except _sq.Error:
-            logs = []
-        try:
-            changes = {r["video_id"] + r["applied_at"][:10]: dict(r) for r in conn.execute(
-                "SELECT * FROM seo_changes WHERE channel = ? ORDER BY id DESC LIMIT 200", (ch.id,))}
-            results = [dict(r) for r in conn.execute(
-                "SELECT * FROM seo_changes WHERE channel = ? ORDER BY id DESC LIMIT 60", (ch.id,))]
-        except _sq.Error:
-            changes, results = {}, []
+        key = bot_api.create_key(request.form.get("name", ""), scopes, picked)
+    except ValueError as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("home", channel=ch.id, _anchor="botapi"))
+    # The key is kept in memory for one page view only, never in the cookie.
+    import secrets as _secrets
+
+    token = _secrets.token_urlsafe(16)
+    _NEW_API_KEYS[token] = {"name": request.form.get("name") or "unnamed", "key": key,
+                            "where": "all channels" if bot_api.ALL_CHANNELS in picked else ", ".join(picked),
+                            "scopes": ", ".join(scopes)}
+    return redirect(url_for("home", channel=ch.id, newkey=token, _anchor="botapi"))
+
+
+@app.post("/bot-api/key-channels")
+def bot_api_key_channels():
+    from src import bot_api
+
+    ch = current_channel()
+    try:
+        if bot_api.set_key_channels(request.form.get("key_id", ""), request.form.getlist("channels")):
+            flash("Key's channels saved; it works only on the ticked channels now.", "ok")
+    except ValueError as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="botapi"))
+
+
+@app.post("/bot-api/key-delete")
+def bot_api_key_delete():
+    from src import bot_api
+
+    ch = current_channel()
+    if bot_api.delete_key(request.form.get("key_id", "")):
+        flash("API key deleted; any bot using it is cut off now.", "ok")
+    return redirect(url_for("home", channel=ch.id, _anchor="botapi"))
+
+
+@app.post("/bot-api/key-copy")
+def bot_api_key_copy():
+    """The full key for the Copy button, fetched only when it is pressed."""
+    from src import bot_api
+
+    # Only this dashboard's own page may ask (a page on another site cannot read it).
+    if request.headers.get("X-Requested-With") != "storybot":
+        abort(403)
+    key = bot_api.key_text(request.form.get("key_id", ""))
+    if not key:
+        return jsonify(error="This key cannot be copied (made before copying existed, or revoked)."), 404
+    return jsonify(key=key)
+
+
+@app.post("/bot-api/key-revoke")
+def bot_api_key_revoke():
+    from src import bot_api
+
+    ch = current_channel()
+    if bot_api.revoke_key(request.form.get("key_id", "")):
+        flash("API key revoked; any bot using it is cut off now.", "ok")
+    return redirect(url_for("home", channel=ch.id, _anchor="botapi"))
+
+
+@app.post("/bot-api/bot-add")
+def bot_api_bot_add():
+    from src import bot_api
+
+    ch = current_channel()
+    try:
+        row = bot_api.add_bot(request.form.get("name", ""), request.form.get("base_url", ""),
+                              request.form.get("api_key", ""))
+        ok, result = bot_api.test_bot(row["name"])
+        flash(("✅ " if ok else "⚠️ Saved, but the test failed: ") + result, "ok" if ok else "error")
+    except ValueError as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="botapi"))
+
+
+@app.post("/bot-api/bot-test")
+def bot_api_bot_test():
+    from src import bot_api
+
+    ch = current_channel()
+    ok, result = bot_api.test_bot(request.form.get("name", ""))
+    flash(("✅ " if ok else "❌ ") + result, "ok" if ok else "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="botapi"))
+
+
+@app.post("/bot-api/bot-remove")
+def bot_api_bot_remove():
+    from src import bot_api
+
+    ch = current_channel()
+    if bot_api.remove_bot(request.form.get("name", "")):
+        flash("Bot removed.", "ok")
+    return redirect(url_for("home", channel=ch.id, _anchor="botapi"))
+
+
+@app.route("/approval-mode", methods=["POST"])
+def approval_mode_route():
+    ch = current_channel()
+    enabled = request.form.get("enabled") == "on"
+    set_approval_mode(ch.id, enabled)
+    flash(f"Approval Mode {'enabled' if enabled else 'disabled'} for {ch.name}.", "ok")
+    return redirect(url_for("home", channel=ch.id))
+
+
+# The timed upload queue was removed: rendered videos upload straight away and
+# YouTube holds each one private until its scheduled publish time. /queue-mode
+# and /queue-one are gone with it.
+
+
+@app.route("/regenerate-one", methods=["POST"])
+def regenerate_one_route():
+    ch = current_channel()
+    video_id = int(request.form.get("id"))
+    conn = sqlite3.connect(settings.db_path, timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            "SELECT topic, COALESCE(content_type, 'short') AS content_type FROM videos WHERE id = ? AND channel = ?",
+            (video_id, ch.id),
+        ).fetchone()
     finally:
         conn.close()
-    days: dict[str, list] = {}
-    for row in logs:
-        icon, label = _SEO_KIND.get(row["kind"], ("•", row["kind"]))
-        change = changes.get((row.get("video_id") or "") + (row.get("at") or "")[:10])
-        days.setdefault(row["day"], []).append({**row, "icon": icon, "label": label, "change": change})
-    out["days"] = [{"day": d, "items": items} for d, items in sorted(days.items(), reverse=True)[:10]]
-    done = [r for r in results if r.get("result")]
-    out["results"] = results
-    out["better"] = sum(1 for r in done if r["result"] == "better")
-    out["worse"] = sum(1 for r in done if r["result"] == "worse")
-    out["same"] = sum(1 for r in done if r["result"] == "same")
-    out["waiting"] = sum(1 for r in results if not r.get("result"))
+    if not row:
+        flash("Video record not found.", "error")
+        return redirect(url_for("home", channel=ch.id))
+
+    def job():
+        topic = row["topic"]
+        lesson = load_lesson_for(ch, topic)
+        if row["content_type"] == "long" and not ch.builtin:
+            from src.genre_topics import _looks_like_instruction_title, generate_from_prompt
+            if _looks_like_instruction_title(lesson.title):
+                topic = generate_from_prompt(ch, lesson.title, scenes=20, long_form=True)
+                lesson = load_lesson_for(ch, topic)
+        assets = run_pipeline(
+            lesson, upload=False, channel=ch,
+            content_type=row["content_type"],
+        )
+        return f"Regenerated as {assets.job_id}; review the new copy below"
+
+    start_job(f"[{ch.id}] Regenerate video #{video_id}", job)
+    flash("Regenerating a fresh copy for review...", "ok")
+    return redirect(url_for("home", channel=ch.id))
+
+
+@app.route("/generate", methods=["POST"])
+def generate():
+    ch = current_channel()
+    topic = request.form.get("topic")
+    upload = request.form.get("upload") == "on"
+    if not topic:
+        flash("Pick a topic first.", "error")
+        return redirect(url_for("home", channel=ch.id))
+
+    def job():
+        assets = run_pipeline(load_lesson_for(ch, topic), upload=upload, channel=ch)
+        return f"Done: {assets.job_id}"
+
+    start_job(f"[{ch.id}] Video: {topic}", job)
+    flash(f"Rendering video for \"{topic}\"...", "ok")
+    return redirect(url_for("home", channel=ch.id))
+
+
+@app.route("/custom", methods=["POST"])
+def custom():
+    ch = current_channel()
+    prompt = (request.form.get("prompt") or "").strip()
+    scenes = int(request.form.get("scenes", "6"))
+    upload = request.form.get("upload") == "on"
+    if not prompt:
+        flash("Type your topic/prompt first.", "error")
+        return redirect(url_for("home", channel=ch.id))
+
+    def job():
+        from src.genre_topics import generate_from_prompt
+        key = generate_from_prompt(ch, prompt, scenes=scenes)
+        assets = run_pipeline(load_lesson_for(ch, key), upload=upload, channel=ch)
+        return f"Made video: {key} ({assets.job_id})"
+
+    start_job(f"[{ch.id}] Custom prompt: {prompt[:30]}", job)
+    flash(f"Writing a script + video for your prompt: \"{prompt[:40]}\"...", "ok")
+    return redirect(url_for("home", channel=ch.id))
+
+
+@app.route("/batch", methods=["POST"])
+def batch():
+    ch = current_channel()
+    count = int(request.form.get("count", "3"))
+    upload = request.form.get("upload") == "on"
+
+    def job():
+        results = run_daily_batch(count=count, upload=upload, channel=ch)
+        return "; ".join(f"{t}:{s}" for t, s in results)
+
+    start_job(f"[{ch.id}] Batch of {count}", job)
+    flash(f"Building {count} videos for {ch.name}...", "ok")
+    return redirect(url_for("home", channel=ch.id))
+
+
+@app.route("/daily", methods=["POST"])
+def daily():
+    ch = current_channel()
+    upload = request.form.get("upload") == "on"
+
+    def job():
+        results = run_daily_batch(count=3, upload=upload, channel=ch, queue=False)
+        return "; ".join(f"{t}:{s}" for t, s in results)
+
+    start_job(f"[{ch.id}] Daily (3 Shorts direct + scheduled)", job)
+    flash("Building today's 3 Shorts; they will upload directly to YouTube scheduling.", "ok")
+    return redirect(url_for("home", channel=ch.id))
+
+
+@app.route("/long-auto", methods=["POST"])
+def long_auto():
+    ch = current_channel()
+    upload = request.form.get("upload") == "on"
+
+    def job():
+        results = run_long_batch(ch, count=1, upload=upload, scenes=20, queue=False)
+        return _long_job_summary(results)
+
+    start_job(f"[{ch.id}] Auto 5-minute long video", job)
+    flash(f"Auto-creating a ~5-minute long video for {ch.name}...", "ok")
+    return redirect(url_for("home", channel=ch.id))
+
+
+@app.route("/long-custom", methods=["POST"])
+def long_custom():
+    ch = current_channel()
+    prompt = (request.form.get("prompt") or "").strip()
+    upload = request.form.get("upload") == "on"
+    if not prompt:
+        flash("Type a topic for the new long video.", "error")
+        return redirect(url_for("home", channel=ch.id))
+
+    def job():
+        results = run_long_batch(
+            ch, count=1, upload=upload, prompts=[prompt], scenes=20, queue=False,
+        )
+        return _long_job_summary(results)
+
+    start_job(f"[{ch.id}] New long video: {prompt[:30]}", job)
+    flash(f"Creating a new ~5-minute long video for {ch.name}...", "ok")
+    return redirect(url_for("home", channel=ch.id))
+
+
+@app.route("/long-topic", methods=["POST"])
+def long_topic():
+    ch = current_channel()
+    topic_key = (request.form.get("topic") or "").strip()
+    upload = request.form.get("upload") == "on"
+    topics = load_topics_for(ch)
+    if topic_key not in topics:
+        flash("Choose a valid topic for the long video.", "error")
+        return redirect(url_for("home", channel=ch.id))
+    title = topics[topic_key].get("title", topic_key)
+    prompt = f"Create a complete original {ch.genre} long video inspired by: {title}."
+
+    def job():
+        results = run_long_batch(
+            ch, count=1, upload=upload, prompts=[prompt], scenes=20, queue=False,
+        )
+        return _long_job_summary(results)
+
+    start_job(f"[{ch.id}] Long topic: {title[:35]}", job)
+    flash(f"Creating a ~5-minute long video from '{title}'...", "ok")
+    return redirect(url_for("home", channel=ch.id))
+
+
+@app.route("/long-batch", methods=["POST"])
+def long_batch():
+    ch = current_channel()
+    count = max(1, min(20, int(request.form.get("count", "2"))))
+    upload = request.form.get("upload") == "on"
+
+    def job():
+        results = run_long_batch(ch, count=count, upload=upload, scenes=20, queue=False)
+        return _long_job_summary(results)
+
+    start_job(f"[{ch.id}] Long batch of {count}", job)
+    flash(f"Creating {count} long videos for {ch.name}...", "ok")
+    return redirect(url_for("home", channel=ch.id))
+
+
+@app.route("/gen-topics", methods=["POST"])
+def gen_topics():
+    ch = current_channel()
+    count = int(request.form.get("count", "10"))
+    scenes = int(request.form.get("scenes", "8"))
+
+    from src.trending import generate_trending_topics, is_trending_channel
+
+    trending = is_trending_channel(ch)
+
+    def job():
+        if trending:
+            # This channel takes its topics from live world trends, not from an
+            # invented list. Fall back to the generator only if every source is
+            # unreachable, so the button never silently does nothing.
+            keys = generate_trending_topics(ch, count=count, scenes=scenes)
+            if keys:
+                return f"Added {len(keys)} trending topics"
+        keys = generate_genre_topics(ch, count=count, scenes=scenes)
+        return f"Added {len(keys)} topics"
+
+    start_job(f"[{ch.id}] Writing {count} topics", job)
+    if trending:
+        flash(f"Finding today's top {count} world trends and writing them...", "ok")
+    else:
+        flash(f"Writing {count} new {ch.genre} topics with free Gemini...", "ok")
+    return redirect(url_for("home", channel=ch.id))
+
+
+@app.route("/offline-buffer", methods=["POST"])
+def offline_buffer():
+    ch = current_channel()
+    active_label = f"[{ch.id}] Offline buffer:"
+    if any(
+        job.get("status") in {"queued", "running"}
+        and str(job.get("label", "")).startswith(active_label)
+        for job in JOBS.values()
+    ):
+        flash(f"An Offline Buffer job is already running for {ch.name}.", "error")
+        return redirect(url_for("home", channel=ch.id))
+    days = max(1, min(14, int(request.form.get("days", "3"))))
+    guideline = (request.form.get("guideline") or "").strip()
+    content_mode = request.form.get("content_mode", "both")
+    if content_mode not in {"short", "long", "both"}:
+        content_mode = "both"
+
+    def job():
+        results = run_offline_buffer(
+            days=days, guideline=guideline, content_mode=content_mode, channel=ch,
+        )
+        return "; ".join(f"{channel_id}:{status}" for channel_id, status in results)
+
+    start_job(f"[{ch.id}] Offline buffer: {days} day(s), {content_mode}", job)
+    flash(
+        f"Creating and scheduling a {days}-day {content_mode} buffer for {ch.name}. Keep this PC online until the job finishes.",
+        "ok",
+    )
+    return redirect(url_for("home", channel=ch.id))
+
+
+@app.route("/retry", methods=["POST"])
+def retry():
+    ch = current_channel()
+    content_type = request.form.get("content_type")
+    if content_type not in {"short", "long"}:
+        content_type = None
+
+    def job():
+        return " | ".join(
+            retry_pending_uploads(limit=20, channel_id=ch.id, content_type=content_type)
+        ) or f"Nothing pending for {content_type or 'this channel'}"
+
+    label = content_type.title() if content_type else "All"
+    start_job(f"[{ch.id}] Retry {label} uploads", job)
+    flash(f"Retrying pending {label.lower()} uploads...", "ok")
+    return redirect(url_for("home", channel=ch.id))
+
+
+@app.post("/upload-now")
+def upload_now_route():
+    ch = current_channel()
+    vid = int(request.form.get("id"))
+    conn = sqlite3.connect(settings.db_path, timeout=30)
+    row = conn.execute("SELECT id FROM videos WHERE id = ? AND channel = ? AND video_url IS NULL", (vid, ch.id)).fetchone()
+    conn.close()
+    if not row:
+        flash("Video was not found or is already on YouTube.", "error")
+        return redirect(url_for("home", channel=ch.id, type=request.form.get("type", "all")))
+
+    def job():
+        # Explicit action bypasses only the app safety cap; YouTube quota still applies.
+        result = upload_one(vid, bypass_safety_cap=True)
+        if ": failed " in result.lower() or "skipped" in result.lower():
+            raise RuntimeError(result)
+        return result
+
+    start_job(f"[{ch.id}] Upload now video #{vid}", job)
+    flash("Uploading this video to YouTube now. Its public release still follows the safe schedule.", "ok")
+    return redirect(url_for("home", channel=ch.id, type=request.form.get("type", "all")))
+
+
+@app.route("/upload-one", methods=["POST"])
+def upload_one_route():
+    ch = current_channel()
+    vid = int(request.form.get("id"))
+    # Only thumbnail repair reaches this route now; the video is already online.
+    def job():
+        return upload_one(vid)
+
+    start_job(f"[{ch.id}] Upload video #{vid}", job)
+    flash("Retrying the YouTube thumbnail...", "ok")
+    return redirect(url_for("home", channel=ch.id))
+
+
+def _thumb_audit_summary(channel_id: str) -> dict:
+    try:
+        from src.thumbnail_audit import summary
+
+        return summary(channel_id)
+    except Exception:
+        return {"counts": {}, "last": None, "problems": []}
+
+
+def _short_num(n) -> str:
+    n = int(n or 0)
+    for size, mark in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")):
+        if n >= size:
+            return f"{n / size:.1f}".rstrip("0").rstrip(".") + mark
+    return str(n)
+
+
+def _identities(channels) -> dict:
+    """Each channel's own YouTube picture and numbers (brand.youtube_identity, cached 12 h)."""
+    from src import brand
+
+    out = {}
+    for c in channels:
+        try:
+            data = dict(brand.youtube_identity(c))
+        except Exception:
+            data = {}
+        data.update(subs_text=_short_num(data.get("subs")), videos_text=_short_num(data.get("videos")),
+                    views_text=_short_num(data.get("views")))
+        out[c.id] = data
     return out
 
 
-@app.post("/queue/add")
-def queue_add():
-    from src import topic_queue
-
-    ch = current_channel()
-    anchor = request.form.get("anchor", "rivals")
-    try:
-        msg = topic_queue.add(ch.id, request.form.get("title") or request.form.get("topic") or "",
-                              hook=request.form.get("hook", ""), kind=request.form.get("kind", "any"),
-                              source=request.form.get("source", "owner"),
-                              from_title=request.form.get("from_title", ""),
-                              ratio=float(request.form.get("ratio") or 0))
-        flash(msg, "ok")
-    except Exception as exc:
-        flash(f"Line mein nahi daal saka: {exc}", "error")
-    return redirect(url_for("home", channel=ch.id, _anchor=anchor))
-
-
-@app.post("/queue/remove")
-def queue_remove():
-    from src import topic_queue
-
-    ch = current_channel()
-    try:
-        flash(topic_queue.remove(request.form.get("id", "")), "ok")
-    except Exception as exc:
-        flash(f"Nahi hataya ja saka: {exc}", "error")
-    return redirect(url_for("home", channel=ch.id, _anchor="topics"))
-
-
-@app.post("/queue/up")
-def queue_up():
-    from src import topic_queue
-
-    ch = current_channel()
-    try:
-        flash(topic_queue.move_up(request.form.get("id", "")), "ok")
-    except Exception as exc:
-        flash(f"Nahi hila saka: {exc}", "error")
-    return redirect(url_for("home", channel=ch.id, _anchor="topics"))
-
-
-def _trending_view(ch) -> dict:
-    """Competitor videos of the last 2 days from the freshest data: this PC's, or the
-    GitHub runs' copy (they read the competitors every 12 hours)."""
-    import sqlite3 as _sq
-
-    from src import competitors
-
-    def newest(db):
-        try:
-            conn = _sq.connect(f"file:{db}?mode=ro", uri=True)
-            try:
-                return conn.execute("SELECT MAX(fetched_at) FROM competitor_videos WHERE channel = ?",
-                                    (ch.id,)).fetchone()[0] or ""
-            finally:
-                conn.close()
-        except _sq.Error:
-            return ""
-
-    local = newest(settings.db_path)
-    ci = _github_state_db()
-    remote = newest(ci) if ci else ""
-    use_ci = bool(remote) and remote > local
-    try:
-        rows = competitors.trending(ch.id, days=2, limit=12, db_path=ci if use_ci else None)
-    except Exception:
-        rows = []
-    return {"rows": rows, "read": (remote if use_ci else local)[:16].replace("T", " "),
-            "from_github": use_ci}
-
-
-def _topics_audit(ch) -> dict | None:
-    """The newest SEO audit of this channel: this PC's, or the GitHub runs' (the
-    autopilot audits every week there), whichever is newer."""
+def _sample_row(path) -> dict:
+    """A sample card plus its saved style check (<card>.style.json)."""
     import json as _json
-    import sqlite3 as _sq
 
-    found = []
+    row = {"path": str(path), "name": path.stem, "score": None, "ok": True, "issues": [],
+           "mtime": datetime.fromtimestamp(path.stat().st_mtime).isoformat()}
     try:
-        from src import ai_studio
-
-        found += ai_studio.latest(ch.id, "seo_audit")
+        check = _json.loads(path.with_suffix(".style.json").read_text(encoding="utf-8"))
+        row.update(score=check.get("score"), ok=bool(check.get("ok", True)), issues=check.get("issues") or [])
     except Exception:
         pass
-    db = _github_state_db()
-    if db:
-        try:
-            conn = _sq.connect(f"file:{db}?mode=ro", uri=True)
-            conn.row_factory = _sq.Row
-            try:
-                row = conn.execute("SELECT * FROM ai_studio WHERE channel = ? AND kind = 'seo_audit' "
-                                   "ORDER BY id DESC LIMIT 1", (ch.id,)).fetchone()
-            finally:
-                conn.close()
-            if row:
-                found.append({**dict(row), "result": _json.loads(row["result"]), "from_github": True})
-        except _sq.Error:
-            pass
-    return max(found, key=lambda a: a.get("created_at") or "") if found else None
-
-
-def _studio_view_safe(ch) -> dict:
-    """_studio_view, never breaking the whole page (it reads YouTube)."""
-    try:
-        return _studio_view(ch)
-    except Exception as exc:
-        return {"videos": [], "loaded": False, "error": str(exc)[:200], "vid": "", "selected": None, "audit": None,
-                "hooks": None, "seo_video": None, "variants": [], "analytics_on": False, "changes": [], "rows": [],
-                "health": [], "cv_analysis": None, "autopilot": _autopilot_view(ch), "editable": [], "style": ""}
-
-
-def _guardian_view() -> dict:
-    """Waiting decisions and open problems: the scheduled runs' (bot-state copy) and this PC's."""
-    import threading
-    import time
-
-    try:
-        from src import guardian
-
-        target = settings.root / "data" / "ci_bot_state.sqlite3"
-        if not target.exists() or time.time() - target.stat().st_mtime > 600:
-            threading.Thread(target=_ci_state_db, daemon=True).start()
-        ci = guardian.overview(target) if target.exists() else {"actions": [], "open": []}
-        pc = guardian.overview()
-        pending = [{**a, "ci": True} for a in ci["actions"] if a["status"] == "pending"] + \
-                  [{**a, "ci": False} for a in pc["actions"] if a["status"] == "pending"]
-        seen, open_ = set(), []
-        for f in ci["open"] + pc["open"]:
-            if f["key"] not in seen:
-                seen.add(f["key"])
-                open_.append(f)
-        age = (f"copy from {int((time.time() - target.stat().st_mtime) / 60)} min ago"
-               if target.exists() else "not copied yet")
-        return {"pending": pending, "open": open_, "waiting": len(pending),
-                "urgent": sum(1 for f in open_ if f["severity"] == "critical"), "ci_age": age}
-    except Exception as exc:
-        return {"pending": [], "open": [], "waiting": 0, "urgent": 0, "ci_age": f"unavailable ({exc})"}
-
-
-def _qa_view(channel_id: str) -> dict:
-    """This channel's latest QA verdicts (this PC's database)."""
-    try:
-        from src.db import connect
-        from src.video_qa import _table
-
-        conn = connect()
-        try:
-            _table(conn)
-            conn.row_factory = sqlite3.Row
-            rows = [dict(r) for r in conn.execute(
-                "SELECT video_id, verdict, critical, review, major, minor, created_at FROM qa_reports "
-                "WHERE channel = ? ORDER BY video_id DESC LIMIT 40", (channel_id,))]
-        finally:
-            conn.close()
-        counts = {v: sum(1 for r in rows if r["verdict"] == v) for v in ("pass", "held", "blocked")}
-        return {"rows": rows, "counts": counts, "blocked": counts["blocked"]}
-    except Exception:
-        return {"rows": [], "counts": {}, "blocked": 0}
-
-
-def _telegram_view() -> dict:
-    try:
-        from src import telegram_bot
-
-        return {"token": bool(telegram_bot.token()), "chat": bool(telegram_bot.chat_id())}
-    except Exception:
-        return {"token": False, "chat": False}
-
-
-@app.post("/telegram/connect")
-def telegram_connect_route():
-    """Save the bot token (if given), find the owner's chat, send a test message."""
-    import html
-
-    ch = current_channel()
-    from src import telegram_bot
-
-    new_token = (request.form.get("token") or "").strip()
-    try:
-        if new_token:
-            if ":" not in new_token or " " in new_token:
-                raise RuntimeError("this does not look like a BotFather token (digits:letters)")
-            telegram_bot.save(token_value=new_token)
-        try:
-            me = telegram_bot.api("getMe")
-        except RuntimeError as exc:
-            if "could not be reached" not in str(exc) or not telegram_bot.token():
-                raise
-            # This PC's network blocks Telegram: GitHub connects it instead.
-            flash("Token saved. Yeh PC Telegram tak nahi pahunch sakta, is liye GitHub jodega: bot mein Start "
-                  "dabayein, phir Send to GitHub. Agle run par phone par test message aayega.", "ok")
-            return redirect(url_for("home", channel=ch.id) + "#connections")
-        chat, name = telegram_bot.find_owner_chat()
-        telegram_bot.save(chat=chat)
-        if not telegram_bot.send(f"✅ Story Bot Studio is connected, {html.escape(name)}. Alerts and approvals will come here."
-                                 "\nCommands: /status, /approve &lt;id&gt;"):
-            raise RuntimeError("the test message could not be sent")
-        flash(f"Telegram connected to @{me.get('username')}. Test message sent. Ab Send to GitHub dabayein.", "ok")
-    except Exception as exc:
-        flash(f"Telegram: {exc}", "error")
-    return redirect(url_for("home", channel=ch.id) + "#connections")
-
-
-QA_PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Video QA</title><style>
-body{font-family:system-ui,Segoe UI,sans-serif;background:#0f1320;color:#e6e9f2;margin:0;padding:18px}
-a{color:#8fb3ff}h1{font-size:20px;margin:0 0 4px}.muted{color:#98a0b5;font-size:13px}
-.chip{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;font-weight:600;margin-right:4px}
-.pass{background:#12331f;color:#7be0a0}.held{background:#3a2f12;color:#ffd27a}.blocked{background:#331617;color:#ff8f8f}
-.critical{background:#331617;color:#ff8f8f}.review{background:#3a2f12;color:#ffd27a}.major{background:#3a2412;color:#ffb27a}.minor{background:#1f2638;color:#b5bdd3}
-table{border-collapse:collapse;width:100%;margin:10px 0 22px;font-size:13px}td,th{border-bottom:1px solid #262d40;padding:6px 8px;text-align:left;vertical-align:top}
-th{color:#98a0b5;font-weight:600}.card{background:#161b2b;border:1px solid #262d40;border-radius:12px;padding:14px;margin:0 0 14px;overflow-x:auto}
-</style></head><body>
-{% if rows is defined %}
-<h1>Video QA</h1><div class="muted">Last {{rows|length}} checked videos{% if ch %} of {{ch}}{% endif %}. Blocked = never published; review = went up, check it.</div>
-<div class="card"><table><tr><th>#</th><th>Verdict</th><th>Channel</th><th>Issues</th><th>Checked</th></tr>
-{% for r in rows %}<tr><td><a href="/qa/{{r.video_id}}">{{r.video_id}}</a></td><td><span class="chip {{r.verdict}}">{{r.verdict}}</span></td><td>{{r.channel}}</td>
-<td>{% for s in ('critical','review','major','minor') %}{% if r[s] %}<span class="chip {{s}}">{{r[s]}} {{s}}</span>{% endif %}{% endfor %}</td><td class="muted">{{r.created_at}}</td></tr>{% endfor %}
-</table></div>
-{% else %}
-<h1>#{{video_id}} {{rep.title}}</h1>
-<div class="muted"><span class="chip {{rep.verdict}}">{{rep.verdict}}</span> {{rep.content_type}} &middot; checked {{rep.checked_at}} &middot; <a href="/qa">all reports</a></div>
-<div class="card"><b>Issues</b><table><tr><th>Severity</th><th>Check</th><th>Scene</th><th>Time</th><th>Evidence</th><th>Fix</th></tr>
-{% for i in rep.issues %}<tr><td><span class="chip {{i.severity}}">{{i.severity}}</span></td><td>{{i.check}}</td><td>{{i.scene or ''}}</td><td>{{i.time if i.time is not none else ''}}</td><td>{{i.evidence}}</td><td class="muted">{{i.fix}}</td></tr>
-{% else %}<tr><td colspan="6">No issues.</td></tr>{% endfor %}</table></div>
-{% if rep.storyboard %}<div class="card"><b>Storyboard</b><table><tr><th>Scene</th><th>Start</th><th>Narration</th><th>On screen</th></tr>
-{% for s in rep.storyboard %}<tr><td>{{s.scene}}<div class="muted">{{s.label}}</div></td><td>{{s.start if s.start is not none else ''}}</td><td>{{s.narration}}</td>
-<td>{% for f in s.footage %}<div>{% if f.related is sameas false %}<span class="chip critical">unrelated</span>{% elif f.related is none %}<span class="chip minor">?</span>{% endif %}{{f.kind}}: {% if f.url %}<a href="{{f.url}}" target="_blank">{{f.description or 'clip'}}</a>{% else %}{{f.description}}{% endif %}</div>{% endfor %}</td></tr>{% endfor %}
-</table></div>{% endif %}
-{% endif %}</body></html>"""
-
-
-GUARDIAN_PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Channel Guardian</title><style>
-body{font-family:system-ui,Segoe UI,sans-serif;background:#0f1320;color:#e6e9f2;margin:0;padding:18px}
-a{color:#8fb3ff}h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:18px 0 8px}.muted{color:#98a0b5;font-size:13px}
-.chip{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;font-weight:600;margin-right:4px}
-.critical{background:#331617;color:#ff8f8f}.warn{background:#3a2f12;color:#ffd27a}.info{background:#1f2638;color:#b5bdd3}
-.pending{background:#3a2f12;color:#ffd27a}.done{background:#12331f;color:#7be0a0}.failed,.rejected{background:#331617;color:#ff8f8f}
-.card{background:#161b2b;border:1px solid #262d40;border-radius:12px;padding:12px 14px;margin:0 0 10px}
-button{background:#2b5cff;color:#fff;border:0;border-radius:8px;padding:6px 12px;cursor:pointer}button.ghost{background:#262d40}
-.flash{background:#12331f;color:#7be0a0;padding:8px 12px;border-radius:8px;margin:0 0 12px}
-details summary{cursor:pointer;color:#98a0b5}.cols{display:grid;grid-template-columns:minmax(0,1fr);gap:18px}@media(min-width:1100px){.cols{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
-.card,.flash{overflow-wrap:anywhere;word-break:break-word;max-width:100%;box-sizing:border-box}.cols>div{min-width:0}
-</style></head><body>
-<h1>Channel Guardian</h1>
-<div class="muted">Har channel par nazar: masle, ek dafa retry, comment ke jawab ke drafts, topic ideas. Public kaam aap ki ijazat se hi hota hai.
- <a href="/">Dashboard</a></div>
-{% for m in messages %}<div class="flash">{{m}}</div>{% endfor %}
-<form method="post" action="/guardian/check" style="margin:12px 0"><button type="submit">Check now (this PC)</button></form>
-<div class="cols">
-{% for part in parts %}
-<div>
-<h2>{{part.label}}</h2><div class="muted">{{part.note}}</div>
-{% set pend = part.view.actions|selectattr('status','equalto','pending')|list %}
-<h2>Decisions waiting ({{pend|length}})</h2>
-{% for a in pend %}<div class="card"><span class="chip pending">{{a.kind}}</span> <b>{{a.title}}</b>
-{% if a.data.text %}<div class="muted">“{{a.data.text[:300]}}”</div>{% endif %}
-{% if a.data.reply %}<div>Draft reply: {{a.data.reply}}</div>{% endif %}
-{% if a.data.hook %}<div>Hook: {{a.data.hook}}</div><div class="muted">{{a.data.reason}}</div>{% endif %}
-{% if part.local %}<form method="post" action="/guardian/decide" style="margin-top:6px"><input type="hidden" name="id" value="{{a.id}}">
-<button name="approve" value="1">Approve</button> <button class="ghost" name="approve" value="0">Reject</button></form>
-{% else %}<div class="muted">Approve / Reject on Telegram (the scheduled run carries it out).</div>{% endif %}</div>
-{% else %}<div class="muted">Nothing waits for you.</div>{% endfor %}
-<h2>Open findings ({{part.view.open|length}})</h2>
-{% for f in part.view.open %}<div class="card"><span class="chip {{f.severity}}">{{f.severity}}</span> <b>{{f.title}}</b>
-<span class="muted">{{f.watcher}}{% if f.channel %} &middot; {{f.channel}}{% endif %} &middot; since {{f.first_seen}} &middot; last seen {{f.last_seen}}</span>
-{% if f.detail %}<div class="muted">{{f.detail}}</div>{% endif %}{% if f.done %}<div>Done: {{f.done}}</div>{% endif %}</div>
-{% else %}<div class="muted">No open problems.</div>{% endfor %}
-<details><summary>Resolved ({{part.view.closed|length}}) and decided actions</summary>
-{% for f in part.view.closed %}<div class="card"><span class="chip done">fixed</span> {{f.title}} <span class="muted">closed {{f.resolved_at}}</span></div>{% endfor %}
-{% for a in part.view.actions if a.status != 'pending' %}<div class="card"><span class="chip {{a.status}}">{{a.status}}</span> {{a.title}} <span class="muted">{{a.result or ''}}</span></div>{% endfor %}
-</details>
-</div>
-{% endfor %}
-</div></body></html>"""
-
-
-def _github_state_db():
-    """The GitHub runs' database (a copy from the bot-state branch), fetched again in
-    the background once it is an hour old, so the SEO record and the line show
-    GitHub's work (prompt 20). Never makes a page wait."""
-    import threading
-    import time
-
-    target = settings.root / "data" / "ci_bot_state.sqlite3"
-    stale = (not target.exists()) or (time.time() - target.stat().st_mtime > 3600)
-    if stale and not getattr(_github_state_db, "busy", False):
-        _github_state_db.busy = True
-
-        def fetch():
-            try:
-                _ci_state_db(max_age=0)
-            finally:
-                _github_state_db.busy = False
-
-        threading.Thread(target=fetch, daemon=True).start()
-    return target if target.exists() else None
-
-
-def _ci_state_db(max_age: int = 600) -> Path | None:
-    """A copy of the scheduled runs' database from the bot-state branch (refreshed every 10 min)."""
-    import subprocess
-    import time
-
-    target = settings.root / "data" / "ci_bot_state.sqlite3"
-    if max_age and target.exists() and time.time() - target.stat().st_mtime < max_age:
-        return target
-    try:
-        subprocess.run(["git", "fetch", "-q", "origin", "bot-state"], cwd=settings.root, check=True, timeout=60,
-                       capture_output=True)
-        data = subprocess.run(["git", "show", "origin/bot-state:bot.sqlite3"], cwd=settings.root, check=True,
-                              timeout=60, capture_output=True).stdout
-        # Written whole first, then renamed: a page never reads half a database.
-        part = target.with_suffix(".part")
-        part.write_bytes(data)
-        part.replace(target)
-        return target
-    except Exception:
-        return target if target.exists() else None
-
-
-@app.get("/guardian")
-def guardian_route():
-    from src import guardian
-
-    ci = _ci_state_db()
-    parts = [
-        {"label": "What the scheduled runs found (GitHub)", "local": False,
-         "note": "Copied from the bot-state branch; decisions on Telegram.",
-         "view": guardian.overview(ci) if ci else {"actions": [], "open": [], "closed": []}},
-        {"label": "What this PC found", "local": True, "note": "From 'Check now' on this PC.",
-         "view": guardian.overview()},
-    ]
-    messages = [m for m in (request.args.get("msg") or "").split("\n") if m]
-    return render_template_string(GUARDIAN_PAGE, parts=parts, messages=messages)
-
-
-@app.post("/guardian/check")
-def guardian_check_route():
-    from src import guardian
-
-    lines = guardian.run("pc")
-    return redirect(url_for("guardian_route", msg="\n".join(lines)))
-
-
-@app.post("/guardian/decide")
-def guardian_decide_route():
-    from src import guardian
-
-    reply = guardian.decide(int(request.form.get("id") or 0), request.form.get("approve") == "1")
-    return redirect(url_for("guardian_route", msg=reply))
-
-
-@app.get("/qa")
-def qa_list_route():
-    """The last checked videos and their QA verdicts (video_qa.py)."""
-    from src.db import connect
-    from src.video_qa import _table
-
-    ch = (request.args.get("channel") or "").strip()
-    conn = connect()
-    try:
-        _table(conn)
-        conn.row_factory = sqlite3.Row
-        sql = "SELECT video_id, channel, verdict, critical, review, major, minor, created_at FROM qa_reports"
-        rows = conn.execute(sql + (" WHERE channel = ?" if ch else "") + " ORDER BY video_id DESC LIMIT 80",
-                            (ch,) if ch else ()).fetchall()
-    finally:
-        conn.close()
-    return render_template_string(QA_PAGE, rows=[dict(r) for r in rows], ch=ch)
-
-
-@app.get("/qa/<int:video_id>")
-def qa_report_route(video_id: int):
-    """One video's QA report: issues with evidence and fix, and its storyboard."""
-    from src.video_qa import stored_report
-
-    rep = stored_report(video_id)
-    if not rep:
-        return ("No QA report for this video (made before the QA gate, 2026-12-02).", 404)
-    return render_template_string(QA_PAGE, rep=rep, video_id=video_id)
-
-
-@app.post("/accounts-info/refresh")
-def accounts_info_refresh_route():
-    ch = current_channel()
-    try:
-        from src import account_info
-
-        pages = account_info.refresh_facebook()["pages"]
-        flash(f"Checked {len(pages)} Facebook Page(s) with Facebook.", "ok")
-    except Exception as exc:
-        flash(f"Facebook check failed: {exc}", "error")
-    return redirect(url_for("home", channel=ch.id) + "#connections")
+    return row
 
 
 def _brand_kit(ch) -> dict:
-    """The channel's style, notes, examples and the bot's latest samples (brand.py)."""
-    try:
-        from src import brand
+    from src import brand
 
-        def files(paths):
-            from src.style_match import load_check
-
-            return [{"path": str(p), "name": p.stem, "file": p.name, "mtime": int(p.stat().st_mtime),
-                     "check": load_check(p)} for p in paths]
-
-        logo = brand.logo_path(ch.id)
-        return {"style": brand.current_style(ch), "styles": brand.STYLE_FLAGS, "guide": brand.style_text(ch.id),
-                "examples": files(brand.examples(ch.id)), "samples": files(brand.samples(ch.id)),
-                "colours": brand.colour_list(ch.id),
-                "logo": {"path": str(logo), "mtime": int(logo.stat().st_mtime)} if logo else None}
-    except Exception:
-        return {"style": "", "styles": {}, "guide": "", "examples": [], "samples": []}
+    rel = lambda path: str(path) if path else ""  # noqa: E731
+    return {
+        "style": str(getattr(ch, "thumbnail_style", "") or ""),
+        "styles": brand.STYLE_NAMES,
+        "guide": brand.style_text(ch.id),
+        "palette": brand.palette(ch.id),
+        "logo": rel(brand.logo(ch.id)),
+        "logo_ref": rel(brand.logo_reference(ch.id)),
+        "examples": [{"path": str(p), "name": p.name} for p in brand.examples(ch.id)],
+        "samples": [_sample_row(p) for p in brand.samples(ch.id)],
+        "fonts": (["Space Grotesk Bold — headline", "Anton — big year / number", "Sora ExtraBold — supporting line",
+                   "IBM Plex Mono — scientific labels"] if getattr(ch, "thumbnail_style", "") == "future" else
+                  ["Cinzel Black — headline and wordmark", "Crimson brush stroke — key word",
+                   "Parchment scroll — mood label"] if getattr(ch, "thumbnail_style", "") == "mystery" else []),
+    }
 
 
 @app.post("/brand/style-select")
 def brand_style_select_route():
+    import json as _json
+
     ch = current_channel()
     from src import brand
+    from src.channel_factory import CONFIG_FILE
 
     style = request.form.get("style", "")
-    if style not in brand.STYLE_FLAGS:
+    if style not in brand.STYLE_NAMES:
         abort(400)
-    brand.set_style(ch.id, style)
-    flash(f"Thumbnail style for {ch.name}: {brand.STYLE_FLAGS[style]}. Press Send to GitHub so the daily run uses it.", "ok")
+    config = _json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    for row in config.get("channels", []):
+        if row.get("id") == ch.id:
+            row["thumbnail_style"] = style
+    CONFIG_FILE.write_text(_json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    flash(f"Thumbnail style for {ch.name}: {brand.STYLE_NAMES[style]}. Press Send to GitHub so the daily run uses it.", "ok")
     return redirect(url_for("home", channel=ch.id))
 
 
@@ -1606,7 +1723,7 @@ def brand_guide_route():
     from src import brand
 
     brand.save_style(ch.id, request.form.get("guide", ""))
-    flash("Style notes saved.", "ok")
+    flash("Style guide saved. Every new thumbnail headline is written from it.", "ok")
     return redirect(url_for("home", channel=ch.id))
 
 
@@ -1615,35 +1732,17 @@ def brand_upload_route():
     ch = current_channel()
     from src import brand
 
+    kind = request.form.get("kind", "example")
     saved = 0
     try:
         for storage in request.files.getlist("files"):
             if storage and storage.filename:
-                brand.save_example(ch.id, storage)
+                brand.save_upload(ch.id, storage, kind)
                 saved += 1
-        flash(f"Saved {saved} example(s) for {ch.name}." if saved else "Choose a file first.", "ok" if saved else "error")
+        flash(f"Saved {saved} file(s) to {ch.name}'s brand kit." if saved else "Choose a file first.",
+              "ok" if saved else "error")
     except ValueError as exc:
         flash(str(exc), "error")
-    return redirect(url_for("home", channel=ch.id))
-
-
-@app.post("/brand/logo")
-def brand_logo_route():
-    ch = current_channel()
-    from src import brand
-
-    storage = request.files.get("logo")
-    if request.form.get("remove"):
-        brand.delete_logo(ch.id)
-        flash("Logo removed. Press Send to GitHub so the daily run stops drawing it.", "ok")
-    elif storage and storage.filename:
-        try:
-            brand.save_logo(ch.id, storage)
-            flash(f"Logo saved for {ch.name}: it is drawn on every new thumbnail. Press Send to GitHub.", "ok")
-        except Exception as exc:
-            flash(f"Logo not saved: {exc}", "error")
-    else:
-        flash("Choose a logo file first.", "error")
     return redirect(url_for("home", channel=ch.id))
 
 
@@ -1667,18 +1766,17 @@ def brand_samples_route():
         return "\n".join(brand.make_samples(ch))
 
     start_job(f"[{ch.id}] Make sample thumbnails", job)
-    flash("Drawing a long and a Short sample in the current style (about a minute). See Jobs, then refresh.", "ok")
+    flash("Drawing a long and a Short sample with the current style (about a minute). See Jobs, then refresh.", "ok")
     return redirect(url_for("home", channel=ch.id))
 
 
-def _channel_idents(channels) -> dict:
-    """Each channel's YouTube picture and numbers for the tabs (channel_identity, cached 12 h)."""
+def _competitor_view(channel_id: str) -> dict:
     try:
-        from src.channel_identity import identities
+        from src.competitors import overview
 
-        return identities(channels)
+        return overview(channel_id)
     except Exception:
-        return {}
+        return {"channels": [], "videos": []}
 
 
 @app.post("/competitors/save")
@@ -1870,11 +1968,21 @@ def social_settings_route():
     label = "Facebook Page" if platform == "facebook" else "TikTok"
     saved = social_accounts.account(ch.id, platform)
     # Save & Connect: check the connection at once, so one button is enough.
+    pasted = request.form.get("page_access_token", "").strip()
+    if platform == "facebook" and pasted:
+        # A Graph API Explorer token pasted here is a user token, not the Page's
+        # own: find the Page and its token from it, as the one-box form does.
+        try:
+            if social_publish._user_pages(pasted):
+                flash(social_publish.facebook_from_user_token(ch.id, pasted, request.form.get("page_id", "")), "ok")
+                return redirect(url_for("home", channel=ch.id))
+        except Exception:
+            pass  # a real Page token, or a bad one: the checks below say which
     if platform == "facebook" and not (saved.get("page_id") and saved.get("page_access_token")):
-        flash(f"Saved for {ch.name}. Abhi Page ID aur Page Access Token dono chahiye, ya neeche 'Fast way' mein user token paste karein.", "error")
+        flash(f"Saved for {ch.name}. You still need both a Page ID and a Page Access Token, or paste a user token in 'Fast way' below.", "error")
         return redirect(url_for("home", channel=ch.id))
     if platform == "tiktok" and saved.get("mode") != "zernio" and not saved.get("access_token"):
-        flash(f"Saved for {ch.name}. Ab 'Login with TikTok' dabayein.", "ok")
+        flash(f"Saved for {ch.name}. Now click 'Login with TikTok'.", "ok")
         return redirect(url_for("home", channel=ch.id))
     try:
         if platform == "facebook":
@@ -1884,14 +1992,19 @@ def social_settings_route():
         else:
             name = social_publish.verify_tiktok(ch.id)
         social_accounts.mark_verified(ch.id, platform, name)
-        flash(f"✅ {label} connected: {name} ({ch.name}). Ab Overview mein Send to GitHub dabayein.", "ok")
+        welcome = ""
+        if platform == "facebook":
+            from src.page_posts import welcome_after_connect
+
+            welcome = welcome_after_connect(ch.id)
+        flash(f"✅ {label} connected: {name} ({ch.name}).{welcome} Now click Send to GitHub in Overview.", "ok")
     except Exception as exc:
         social_accounts.mark_verified(ch.id, platform, "")
         hint = ""
         if platform == "facebook" and ("does not exist" in str(exc) or "(#100)" in str(exc) or ": 100:" in str(exc)):
-            hint = (" | Yeh Page ID ghalat lagti hai: page ke link wala 615... number profile ID hota hai, Page ID nahi."
-                    " Neeche 'Fast way' mein Graph API Explorer ka user token paste karein; bot sahi Page ID aur token khud dhoond lega.")
-        flash(f"Saved, lekin {label} abhi connect NAHI hua: {str(exc)[:260]}{hint}", "error")
+            hint = (" | This Page ID looks wrong: the 615... number in the page link is a profile ID, not a Page ID."
+                    " Paste a Graph API Explorer user token in 'Fast way' below; the bot will find the right Page ID and token itself.")
+        flash(f"Saved, but {label} is NOT connected yet: {str(exc)[:260]}{hint}", "error")
     return redirect(url_for("home", channel=ch.id))
 
 
@@ -1982,9 +2095,13 @@ def tiktok_recent_route():
 def facebook_user_token_route():
     ch = current_channel()
     try:
-        flash(social_publish.facebook_from_user_token(
-            ch.id, request.form.get("user_token", ""), request.form.get("page_id", ""),
-        ), "ok")
+        if request.form.get("all_channels"):
+            lines = social_publish.facebook_connect_all(request.form.get("user_token", ""))
+            flash("Facebook: " + " | ".join(lines) + " — now click Send to GitHub.", "ok")
+        else:
+            flash(social_publish.facebook_from_user_token(
+                ch.id, request.form.get("user_token", ""), request.form.get("page_id", ""),
+            ) + " — now click Send to GitHub.", "ok")
     except Exception as exc:
         flash(f"Facebook: {exc}", "error")
     return redirect(url_for("home", channel=ch.id))
@@ -2027,10 +2144,8 @@ def social_upload_route():
 def analytics_connect():
     ch = current_channel()
 
-    force = request.form.get("force") == "1"
-
     def job():
-        name = youtube_analytics.connect_analytics(ch, force=force)
+        name = youtube_analytics.connect_analytics(ch)
         youtube_analytics.refresh(ch, days=28)
         return f"Analytics permission connected for {name}. Now click Refresh Analytics."
 
@@ -2044,16 +2159,7 @@ def analytics_refresh():
     ch = current_channel()
 
     def job():
-        try:
-            data = youtube_analytics.refresh(ch, days=28)
-        except youtube_analytics.AnalyticsPermissionRequired:
-            # The saved login no longer works (Kids and World Trending were made
-            # with a Google app that was deleted, 2026-12-02): sign in again now
-            # instead of showing the old cached report for ever.
-            youtube_analytics.connect_analytics(ch)
-            data = youtube_analytics.refresh(ch, days=28)
-            return (f"Analytics reconnected and refreshed: {data['start_date']} to {data['end_date']}. "
-                    "Now press Send to GitHub.")
+        data = youtube_analytics.refresh(ch, days=28)
         return f"Analytics refreshed: {data['start_date']} to {data['end_date']}"
 
     start_job(f"[{ch.id}] Refresh Analytics", job)
@@ -2085,7 +2191,7 @@ def _signin_email(credentials) -> str:
 def _oauth_flow(target, redirect_uri: str):
     from google_auth_oauthlib.flow import InstalledAppFlow
 
-    from src.youtube_upload import SCOPES
+    from src.youtube_upload import CONNECT_SCOPES as SCOPES
 
     # The email scopes are asked for here only, so the dashboard can show which
     # Gmail a channel is signed in with. Uploads keep refreshing with SCOPES,
@@ -2442,12 +2548,12 @@ def site_file_upload():
     uploaded = request.files.get("site_file")
     name = Path(getattr(uploaded, "filename", "") or "").name
     if not uploaded or not _SITE_FILE_NAME.match(name) or name.lower() in _SITE_OWN_FILES:
-        flash("Sirf verification file chalegi: .txt ya .html, naam mein sirf angrezi harf/number "
-              "(jaise tiktokAbC123.txt).", "error")
+        flash("Only a verification file works: .txt or .html, with only English letters/numbers in the name "
+              "(like tiktokAbC123.txt).", "error")
         return redirect(url_for("home", channel=ch.id))
     data = uploaded.read(65_537)
     if not data or len(data) > 65_536:
-        flash("File khaali hai ya bahut bari (64 KB se zyada). Verification file chhoti hoti hai.", "error")
+        flash("The file is empty or too big (over 64 KB). A verification file is small.", "error")
         return redirect(url_for("home", channel=ch.id))
     folder = settings.root / "site_extra"
     folder.mkdir(exist_ok=True)
@@ -2462,8 +2568,8 @@ def site_file_upload():
             return done.stdout
 
         if not (settings.root / ".git").exists():
-            raise RuntimeError("Is PC par bot ka git repo nahi; file site_extra mein save ho gayi, "
-                               "lekin website par bhejne ke liye yeh kaam us PC se karein jahan repo hai.")
+            raise RuntimeError("This PC has no git repo for the bot; the file was saved in site_extra, "
+                               "but to send it to the website, do this from the PC that has the repo.")
         run("git", "add", "--", f"site_extra/{name}")
         staged = subprocess.run(["git", "diff", "--cached", "--quiet", "--", f"site_extra/{name}"],
                                 cwd=settings.root).returncode
@@ -2481,13 +2587,13 @@ def site_file_upload():
             try:
                 with urllib.request.urlopen(url + f"?check={int(time.time())}", timeout=20) as response:
                     if response.status == 200 and response.read().strip() == data.strip():
-                        return f"Live: {url} : ab TikTok/Google mein Verify dabayein."
+                        return f"Live: {url} : now click Verify in TikTok/Google."
             except Exception:
                 continue
-        return f"Bhej diya, lekin abhi tak live nahi dikhi: {url} . 2-3 minute baad link khol kar dekhein, phir Verify."
+        return f"Sent, but not live yet: {url} . Open the link in 2-3 minutes to check, then Verify."
 
-    start_job(f"Website par verification file: {name}", job)
-    flash(f"{name} website par bheji ja rahi hai (2-4 minute). Neeche Jobs mein 'Live' aaye to Verify dabayein.", "ok")
+    start_job(f"Verification file to website: {name}", job)
+    flash(f"Sending {name} to the website (2-4 minutes). When 'Live' shows in Jobs below, click Verify.", "ok")
     return redirect(url_for("home", channel=ch.id))
 
 
@@ -2526,6 +2632,17 @@ def automation_toggle():
     return redirect(url_for("home", channel=ch.id))
 
 
+@app.post("/github-identity/refresh")
+def github_identity_refresh():
+    ch = current_channel()
+    info = github_identity.identity(refresh=True)
+    if info.get("error"):
+        flash(info["error"], "error")
+    else:
+        flash(f"GitHub account: {info.get('login')} ({info.get('email') or 'no public email'})", "ok")
+    return redirect(url_for("home", channel=ch.id))
+
+
 @app.post("/github-sync")
 def github_sync():
     ch = current_channel()
@@ -2553,7 +2670,7 @@ def drive_backup():
     ch = current_channel()
 
     def job():
-        conn = sqlite3.connect(settings.db_path)
+        conn = sqlite3.connect(settings.db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         rows = conn.execute("SELECT id, video_path, drive_url FROM videos").fetchall()
         conn.close()
@@ -2614,7 +2731,7 @@ def status():
 @app.get("/video-progress")
 def video_progress():
     ch = current_channel()
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
@@ -2697,12 +2814,10 @@ GUIDE_PAGE = r"""
 <style>
   .gd{max-width:900px}
   .gd h3{margin:26px 0 4px;font-size:18px}
-  .gd .part-ur{color:var(--muted);margin:0 0 12px;font-size:13px}
   .step{display:grid;grid-template-columns:42px 1fr;gap:12px;padding:16px;border:1px solid var(--line);border-radius:14px;background:var(--panel);margin-bottom:12px}
   .num{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;font-weight:700;background:linear-gradient(135deg,var(--accent),var(--accent2))}
   .step h4{margin:4px 0 6px;font-size:16px}
   .step p{margin:4px 0;line-height:1.55}
-  .step .ur{color:var(--muted);font-size:14px}
   .step .tip{color:var(--muted);font-size:13px}
   .step .go{display:inline-block;margin:8px 0 2px;padding:8px 12px;border-radius:10px;background:rgba(108,140,255,.15);border:1px solid rgba(108,140,255,.4);font-weight:600;font-size:14px}
   .shot{margin-top:10px;border:2px dashed var(--line);border-radius:12px;padding:14px;text-align:center;color:var(--muted);font-size:13px;cursor:pointer;outline:none}
@@ -2742,15 +2857,14 @@ GUIDE_PAGE = r"""
   {% set ns = namespace(part='', n=0) %}
   {% for step in steps %}
     {% if step.who != ns.part %}{% set ns.part = step.who %}
-      <h3>{{ who[step.who][0] }}</h3><div class="part-ur">{{ who[step.who][1] }}</div>
+      <h3>{{ who[step.who] }}</h3>
     {% endif %}
     {% set ns.n = ns.n + 1 %}
     <div class="step">
       <div class="num">{{ns.n}}</div>
       <div>
-        <h4>{{step.title}} <span class="hint">· {{step.urdu}}</span></h4>
+        <h4>{{step.title}}</h4>
         <p>{{step.do|safe}}</p>
-        <p class="ur">{{step.do_urdu|safe}}</p>
         {% if step.link %}<a class="go" href="{{step.link}}" target="_blank" rel="noopener">{{step.link_label}} ↗</a>{% endif %}
         {% if step.tip %}<p class="tip">💡 {{step.tip|safe}}</p>{% endif %}
         <div class="shot {{'has' if step.has_shot else ''}}" tabindex="0" data-step="{{step.id}}">
@@ -2772,14 +2886,14 @@ GUIDE_PAGE = r"""
   function render() {
     var who = email.value.trim() || '[my Gmail]';
     dl.href = '/guide/client?email=' + encodeURIComponent(email.value.trim());
-    box.value = "Assalam o Alaikum! Aap ka YouTube channel bot se jorne ke liye computer par 2 minute ka kaam hai. " +
-      "Saath wali file (connect-your-youtube-channel.html) kholen, us mein screenshots ke saath 4 qadam hain.\n\n" +
+    box.value = "Hello! Connecting your YouTube channel to the bot takes 2 minutes on a computer. " +
+      "Open the attached file (connect-your-youtube-channel.html). It has 4 steps with screenshots.\n\n" +
       "Short version:\n" +
-      "1. https://console.cloud.google.com/projectcreate kholen, naam \"My YouTube Bot\" likhen, Create dabayen.\n" +
-      "2. https://console.cloud.google.com/iam-admin/iam kholen, \"Grant access\" dabayen.\n" +
-      "3. " + who + " likhen, role \"Basic > Editor\", Save.\n" +
-      "4. \"Project ID\" copy karke mujhe bhej dein.\n\n" +
-      "Is se aap ka password ya Gmail mere paas nahi aata. Shukriya!";
+      "1. Open https://console.cloud.google.com/projectcreate, name it \"My YouTube Bot\", click Create.\n" +
+      "2. Open https://console.cloud.google.com/iam-admin/iam, click \"Grant access\".\n" +
+      "3. Enter " + who + ", role \"Basic > Editor\", Save.\n" +
+      "4. Copy the \"Project ID\" and send it to me.\n\n" +
+      "This does not give me your password or Gmail. Thank you!";
   }
   email.addEventListener('input', function () { try { localStorage.setItem('guide-email', email.value.trim()); } catch (e) {} render(); });
   copy.addEventListener('click', function () {
@@ -2791,12 +2905,29 @@ GUIDE_PAGE = r"""
   render();
   }
 
-  document.querySelectorAll('code.cp').forEach(function (c) {
-    c.addEventListener('click', function () {
-      var v = c.textContent, back = function () { c.textContent = v; };
-      if (navigator.clipboard) navigator.clipboard.writeText(v).then(function () { c.textContent = '✅ copied'; setTimeout(back, 1200); });
+  if (!window.__cpBound) {
+    window.__cpBound = true;
+    document.addEventListener('click', function (e) {
+      var c = e.target.closest ? e.target.closest('code.cp') : null;
+      if (!c) return;
+      if (!c.dataset.copy) c.dataset.copy = c.textContent.trim();
+      var v = c.dataset.copy;
+      var shown = function () {
+        c.textContent = '✅ copied';
+        clearTimeout(c.__cpTimer);
+        c.__cpTimer = setTimeout(function () { c.textContent = v; }, 1200);
+      };
+      var fallback = function () {
+        var box = document.createElement('textarea');
+        box.value = v; box.setAttribute('readonly', ''); box.style.position = 'fixed'; box.style.opacity = '0';
+        document.body.appendChild(box); box.select();
+        try { document.execCommand('copy'); shown(); } catch (err) { window.prompt('Copy this:', v); }
+        document.body.removeChild(box);
+      };
+      if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(v).then(shown, fallback);
+      else fallback();
     });
-  });
+  }
 
   // Screenshots: paste into the focused box, or click a focused box to pick a file.
   var picker = document.getElementById('shot-file'), target = null;
@@ -2884,37 +3015,34 @@ PAGE = r"""
   .st{font-size:12px;font-weight:600;padding:2px 8px;border-radius:6px}
   .st.uploaded{background:#123122;color:var(--ok)}.st.rendered{background:#2a2f4d;color:#b9c1e6}
   .st.scheduled,.st.facebook_only{background:#1a2b4d;color:#8fb4ff}
-  .bk-label{font-size:12px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:var(--muted,#9aa3b8);margin-bottom:6px}
-  .bk-compare{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;margin-top:12px}
-  .bk-col{border:1px solid var(--line);border-radius:12px;padding:12px}
-  .bk-col-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap}
+  .chtab{display:inline-flex;align-items:center;gap:8px;padding:6px 14px 6px 6px}
+  .chtab img,.chtab-dot{width:28px;height:28px;border-radius:50%;object-fit:cover;display:inline-grid;place-items:center;background:#2a3152;color:#fff;font-size:13px}
+  .chtab small{font-size:11px;opacity:.8;font-weight:600;padding:1px 7px;border-radius:99px;background:rgba(0,0,0,.25)}
+  .ch-hero{position:relative;border:1px solid var(--line);border-radius:16px;overflow:hidden;margin-bottom:18px;
+    background:linear-gradient(90deg,rgba(15,18,32,.97) 30%,rgba(15,18,32,.75)),var(--banner,linear-gradient(135deg,#1e2544,#141831));background-size:cover;background-position:center}
+  .ch-hero-in{display:flex;gap:16px;align-items:center;padding:16px 18px;flex-wrap:wrap}
+  .ch-av{width:72px;height:72px;border-radius:50%;object-fit:cover;border:3px solid rgba(255,255,255,.12);display:grid;place-items:center;background:#2a3152;font-size:28px;font-weight:800;flex:none}
+  .ch-info{flex:1;min-width:220px}.ch-name{font-size:22px;font-weight:800}.ch-name a{font-size:13px;font-weight:600;margin-left:6px}
+  .ch-stats{display:flex;gap:14px;flex-wrap:wrap;font-size:13px;color:var(--muted);margin-top:2px}.ch-stats b{color:var(--text)}
+  .ch-pal{display:flex;gap:5px}.ch-pal i{width:22px;height:22px;border-radius:6px;border:1px solid rgba(255,255,255,.15)}
+  .bk-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:12px}
+  .bk-box{border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--panel2)}
+  .bk-label{font-size:12px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:var(--muted);margin-bottom:6px}
+  .bk-logo{max-width:100%;max-height:90px;border-radius:8px;background:#0b0d14;padding:6px}
+  .bk-pal{display:grid;gap:5px}.bk-pal div{display:flex;align-items:center;gap:8px;font-size:12.5px}.bk-pal i{width:26px;height:20px;border-radius:5px;border:1px solid rgba(255,255,255,.15)}.bk-pal span{color:var(--muted)}
   .bk-gallery{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}
   .bk-img{position:relative;display:block;height:150px;border-radius:10px;overflow:hidden;border:1px solid var(--line);background:#0b0d14}
   .bk-img img{height:150px;width:auto;display:block}
   .bk-img span{position:absolute;left:0;right:0;bottom:0;font-size:11px;padding:3px 7px;background:rgba(0,0,0,.65);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .bk-img form{position:absolute;top:4px;right:4px}.bk-img form button{width:22px;height:22px;border-radius:50%;border:0;background:rgba(0,0,0,.7);color:#fff;cursor:pointer}
-  .bk-pick{cursor:pointer}
-  .acct-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:14px;margin-top:12px}
-  .acct-box{border:1px solid var(--line);border-radius:12px;padding:12px;min-width:0}
-  .acct-row{display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-bottom:1px dashed rgba(255,255,255,.07);font-size:13px}
-  .acct-row span{color:var(--muted,#9aa3b8)}.acct-row a,.acct-row b{text-align:right;word-break:break-all}
-  .acct-item{padding:7px 8px;border-radius:8px;margin:3px 0;font-size:13px}.acct-item .hint{word-break:break-word}
-  .acct-me{background:rgba(120,140,255,.10);outline:1px solid rgba(120,140,255,.35)}
-  .bk-logo{display:inline-block;background:#0b0d14;border:1px solid var(--line);border-radius:10px;padding:10px}.bk-logo img{max-height:90px;display:block}
-  .bk-logo-confirm{flex-basis:100%;border:1px solid #f4b329;border-radius:10px;padding:10px;background:rgba(244,179,41,.08)}
-  .bk-logo-ask{font-size:13px;margin-bottom:8px}
-  .bk-colour{display:flex;align-items:center;gap:10px;margin:5px 0;font-size:13px}.bk-sw{width:26px;height:20px;border-radius:5px;border:1px solid rgba(255,255,255,.18)}
-  .ch-swatches{display:flex;gap:6px}.ch-swatches span{width:22px;height:22px;border-radius:5px;border:1px solid rgba(255,255,255,.25)}
-  .channel-banner{min-height:118px;gap:18px!important;padding:18px 22px!important;flex-wrap:nowrap!important}
-  .channel-banner .ch-av{width:78px;height:78px;border:3px solid rgba(255,255,255,.22);box-shadow:0 0 0 3px rgba(0,0,0,.35);flex:none}
-  .ch-av-letter{display:flex;align-items:center;justify-content:center;font-size:30px;font-weight:800;background:#2b3354;border-radius:50%}
-  .ch-info{display:flex;flex-direction:column;gap:4px;min-width:0}.ch-kicker{font-size:12px}
-  .ch-title{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}.ch-title .name{font-size:22px!important;font-weight:800}
-  .ch-chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:2px}
-  .ch-side{margin-left:auto;display:flex;align-items:center;gap:14px;flex-wrap:wrap;justify-content:flex-end}
-  .ch-side .only{margin-left:0!important;white-space:nowrap}
-  @media(max-width:900px){.channel-banner{flex-wrap:wrap!important}.ch-side{margin-left:0;justify-content:flex-start}}
-  .bk-score{position:absolute;top:6px;left:6px;font-size:11px;padding:2px 7px;border-radius:99px;background:#1f8a4c;color:#fff}.bk-score.bad{background:#a8322d}
+  .bk-compare{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px;margin-top:14px}
+  .bk-col{border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--panel2);min-width:0}
+  .bk-col-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+  .bk-pick{display:inline-flex;align-items:center;cursor:pointer;border:1px solid var(--line);border-radius:8px;padding:5px 11px;font-size:13px}
+  .bk-pick:hover{border-color:var(--accent)}
+  .bk-score{position:absolute;top:6px;right:6px;font-size:11px;padding:2px 8px;border-radius:99px;background:rgba(0,0,0,.72)}
+  .bk-score.ok{color:#4dffa8}.bk-score.bad{color:#ffd56b}
+  .bk-add{display:flex;flex-direction:column;gap:6px;justify-content:center;height:150px;padding:10px;border:1px dashed var(--line);border-radius:10px}
   .comp-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap}
   .comp-ta{width:100%;background:#12162a;border:1px solid var(--line);color:var(--text);padding:8px 10px;border-radius:10px;font:inherit;resize:vertical}
   .comp-chans{display:grid;grid-template-columns:repeat(auto-fill,minmax(205px,1fr));gap:10px;padding:12px 0 6px}
@@ -2932,6 +3060,11 @@ PAGE = r"""
   .seg{display:inline-flex;background:#141830;border:1px solid var(--line);border-radius:10px;padding:3px}
   .seg button{background:none;border:0;color:var(--muted);font:inherit;font-size:12.5px;padding:5px 11px;border-radius:7px;cursor:pointer}
   .seg button.active{background:var(--panel2);color:var(--text);box-shadow:0 0 0 1px var(--line) inset}
+  .comp-pager{display:flex;gap:6px;align-items:center;justify-content:center;flex-wrap:wrap;margin-top:14px}
+  .comp-pager button{min-width:36px;height:34px;padding:0 10px;border-radius:9px;border:1px solid var(--line);background:var(--panel2);color:var(--text);font:inherit;font-size:13px;cursor:pointer}
+  .comp-pager button.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+  .comp-pager button:disabled{opacity:.4;cursor:default}
+  .comp-pager .hint{margin-left:8px}
   .comp-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
   .comp-vid{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--panel2);display:flex;flex-direction:column}
   .comp-thumb{position:relative;display:block;aspect-ratio:16/9;background:#11152a}
@@ -2960,11 +3093,6 @@ PAGE = r"""
   .hint{font-size:12px;color:var(--muted);margin-top:8px}
   .bar{height:8px;background:#12162a;border-radius:999px;overflow:hidden;margin:8px 0}
   .bar>i{display:block;height:100%;background:linear-gradient(90deg,var(--accent),var(--ok))}
-  .chtab{display:inline-flex;align-items:center;gap:8px;padding-left:6px}
-  .chtab img,.chtab-dot{width:26px;height:26px;border-radius:50%;object-fit:cover;display:inline-grid;place-items:center;background:#2a3152;color:#fff;font-size:12px}
-  .chtab small{font-size:11px;opacity:.85;font-weight:650;padding:1px 7px;border-radius:99px;background:rgba(0,0,0,.25)}
-  .ch-av{width:44px;height:44px;border-radius:50%;object-fit:cover;border:2px solid rgba(255,255,255,.15)}
-  .ch-stats{font-size:13px;color:var(--muted,#9aa3b8)}.ch-stats b{color:var(--text)}
   .channel-banner{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:18px;padding:14px 16px;
     border:1px solid #40538d;border-radius:14px;background:linear-gradient(135deg,#1a2342,#20294a)}
   .channel-banner .name{font-size:18px;font-weight:750}.channel-banner .only{margin-left:auto;color:#a9f0cd;
@@ -3011,24 +3139,6 @@ PAGE = r"""
   .section-nav button{white-space:nowrap;background:transparent;color:var(--muted);border:1px solid transparent;padding:9px 14px}
   .section-nav button.active{color:#fff;border-color:#5268a5;background:linear-gradient(135deg,#283455,#202945)}
   .dash-section{display:none}.dash-section.active{display:block;animation:sectionIn .16s ease-out}
-  /* Wide screens: the menu is a fixed left sidebar, content uses the full width (2026-12-02). */
-  @media(min-width:901px){
-    .wrap{max-width:none;padding:22px 32px 80px 276px}
-    .section-nav{position:fixed;left:0;top:85px;bottom:0;width:244px;flex-direction:column;gap:4px;
-      overflow-y:auto;overflow-x:hidden;margin:0;padding:18px 12px;border-width:0 1px 0 0;border-radius:0;
-      background:rgba(12,15,27,.97)}
-    .section-nav::before{content:"MENU";font-size:11px;letter-spacing:.12em;color:var(--muted);padding:0 14px 8px}
-    .section-nav button{width:100%;text-align:left;padding:11px 14px;border-radius:10px;font-size:14.5px}
-    .section-nav button:hover{background:#1a2036;color:#e8ebff}
-    .section-nav .nav-sep{height:1px;background:var(--line);margin:8px 6px}
-    .section-nav .nav-badge{float:right;font-size:11px;padding:1px 7px;border-radius:99px;background:#3a2f12;color:var(--warn)}
-  }
-  @media(max-width:900px){.section-nav .nav-sep{display:none}.section-nav .nav-badge{margin-left:6px;font-size:11px;color:var(--warn)}}
-  .g-list{display:flex;flex-direction:column;gap:8px}.g-item{border:1px solid var(--line);border-left:4px solid #59607a;border-radius:10px;padding:9px 12px;background:#161b2e}
-  .g-item.critical{border-left-color:#ff6b6b}.g-item.warn{border-left-color:var(--warn)}.g-item.info{border-left-color:#5b7cff}
-  .g-item .muted{font-size:12.5px}.qa-chip{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;font-weight:600}
-  .qa-chip.pass{background:#12331f;color:#7be0a0}.qa-chip.held{background:#3a2f12;color:#ffd27a}.qa-chip.blocked{background:#331617;color:#ff8f8f}
-  .table-scroll{overflow-x:auto;max-width:100%}
   .section-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:4px 0 14px}
   .section-head h2{font-size:19px;color:#f1f3ff;margin:0}.section-head .muted{max-width:620px;text-align:right}
   details.advanced-card{height:auto}details.advanced-card>summary{cursor:pointer;list-style:none;font-size:16px;font-weight:700;color:#edf0ff}
@@ -3041,6 +3151,22 @@ PAGE = r"""
   .guide-box{margin-top:14px;padding:12px 14px;border-radius:12px;background:#14192d;border:1px solid var(--line)}
   .conn-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin:0 0 18px}.conn-card{border:1px solid var(--line);border-left:4px solid #59607a;border-radius:12px;padding:12px 14px;background:#161b2e;display:flex;flex-direction:column;gap:6px}.conn-card.ok{border-left-color:var(--ok)}.conn-card.warn{border-left-color:var(--warn)}.conn-card.bad{border-left-color:#ff6b6b}.conn-top{display:flex;justify-content:space-between;align-items:center;gap:8px}.conn-name{font-weight:700;font-size:15px}.conn-pill{font-size:12px;padding:2px 9px;border-radius:999px;background:#262d45;color:var(--muted)}.conn-card.ok .conn-pill{background:rgba(61,220,151,.16);color:var(--ok)}.conn-card.warn .conn-pill{background:rgba(245,197,107,.16);color:var(--warn)}.conn-card.bad .conn-pill{background:rgba(255,107,107,.16);color:#ff8a8a}.conn-who{font-size:13px;word-break:break-all}.conn-auto{font-size:12px;color:var(--muted);flex:1}.conn-card button{align-self:flex-start}.mode-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin:12px 0}.mode-card{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:12px;padding:10px 12px;cursor:pointer;background:#161b2e}.mode-card:has(input:checked){border-color:#5b7cff;background:#1d2440}.mode-card input{margin-top:3px}.mode-card b{display:block}.mode-card small{color:var(--muted)}.tt-group{border:1px dashed var(--line);border-radius:12px;padding:12px;margin-top:10px}.tt-group h4{margin:0 0 8px}.targets{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 16px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:#161b2e;font-size:13px}.tgt{padding:3px 10px;border-radius:999px;background:#262d45}.tgt.on{background:rgba(61,220,151,.14);color:var(--ok)}.tgt.off{color:var(--muted)}.guide-box summary{cursor:pointer;font-weight:700}.guide-box h4{margin:16px 0 2px;font-size:14px;color:var(--text,#e8ebff)}.guide-box code.copy{display:block;margin:4px 0 6px;padding:6px 8px;border-radius:8px;background:#0b0f1e;border:1px solid var(--line);white-space:pre-wrap;word-break:break-all;user-select:all}.guide-box kbd{padding:0 5px;border:1px solid var(--line);border-radius:4px;font-size:12px}.guide-box ol{margin:10px 0 4px;padding-left:20px;color:var(--muted);font-size:13px;line-height:1.55}
   .social-state{display:flex;gap:6px;flex-wrap:wrap;margin:7px 0}.social-state .chip.failed{color:var(--err)}.social-state .chip.submitted{color:var(--ok)}  @keyframes sectionIn{from{opacity:.45;transform:translateY(3px)}to{opacity:1;transform:none}}  @media(max-width:800px){.action-grid,.stats,.analytics-grid{grid-template-columns:1fr}.action-card.full{grid-column:auto}.channel-banner .only{margin-left:0}}
+  .ch-details{margin-top:10px;display:flex;flex-direction:column;gap:5px;font-size:12.5px}
+  .ch-acc{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;background:rgba(10,12,22,.55);
+    border:1px solid var(--line);border-radius:10px;padding:6px 10px;width:fit-content;max-width:100%}
+  .ch-dot{width:8px;height:8px;border-radius:50%;display:inline-block}.ch-dot.on{background:var(--ok)}.ch-dot.off{background:var(--err,#e55)}
+  /* Wide screens: tabs in a fixed left sidebar, content uses the full width. */
+  @media(min-width:901px){
+    .wrap{max-width:none;padding:22px 32px 80px 276px}
+    .section-nav{position:fixed;left:0;top:85px;bottom:0;width:244px;flex-direction:column;gap:4px;
+      overflow-y:auto;overflow-x:hidden;margin:0;padding:18px 12px;border-width:0 1px 0 0;border-radius:0;
+      background:rgba(12,15,27,.97)}
+    .section-nav::before{content:"MENU";font-size:11px;letter-spacing:.12em;color:var(--muted);padding:0 14px 8px}
+    .section-nav button{width:100%;text-align:left;padding:11px 14px;border-radius:10px;font-size:14.5px}
+    .section-nav button:hover{background:#1a2036;color:#e8ebff}
+    .section-nav .nav-sep{height:1px;background:var(--line);margin:8px 6px}
+  }
+  @media(max-width:900px){.section-nav .nav-sep{display:none}}
 </style></head><body>
 <header><div class="logo">🎬</div><div>
   <h1>Story Bot STUDIO</h1>
@@ -3049,7 +3175,7 @@ PAGE = r"""
 <div class="wrap">
 
   <div class="tabs">
-    {% for c in channels %}{% set idt = idents.get(c.id, {}) %}<a class="tab chtab {{'active' if c.id==ch.id else ''}}" href="/?channel={{c.id}}">{% if idt.avatar %}<img src="{{idt.avatar}}" alt="" referrerpolicy="no-referrer">{% else %}<span class="chtab-dot">{{c.name[:1]}}</span>{% endif %}{{c.name}}{% if idt.subs_text %}<small>{{idt.subs_text}}</small>{% endif %}</a>{% endfor %}
+    {% for c in channels %}{% set idt = idents.get(c.id, {}) %}<a class="tab chtab {{'active' if c.id==ch.id else ''}}" href="/?channel={{c.id}}">{% if idt.avatar %}<img src="{{idt.avatar}}" alt="" referrerpolicy="no-referrer">{% else %}<span class="chtab-dot">{{c.name[:1]}}</span>{% endif %}{{c.name}}{% if idt.subs is defined %}<small>{{idt.subs_text}}</small>{% endif %}</a>{% endfor %}
     <a class="tab" href="/channel-new" style="border-style:dashed">➕ New channel</a>
   </div>
 
@@ -3058,17 +3184,36 @@ PAGE = r"""
   {% endwith %}
 
   {% set me = idents.get(ch.id, {}) %}
-  <div class="channel-banner"{% if me.banner %} style="background-image:linear-gradient(90deg,rgba(14,17,32,.95) 0%,rgba(14,17,32,.80) 45%,rgba(14,17,32,.35) 100%),url('{{me.banner}}=w1600');background-size:cover;background-position:center"{% endif %}>
-    {% if me.avatar %}<img class="ch-av" src="{{me.avatar}}" alt="" referrerpolicy="no-referrer">{% else %}<span class="ch-av ch-av-letter">{{ch.name[:1]}}</span>{% endif %}
-    <div class="ch-info">
-      <div class="muted ch-kicker">Active channel</div>
-      <div class="ch-title"><span class="name">{{me.title or ch.name}}</span>{% if me.handle %}<a href="https://www.youtube.com/{{me.handle}}" target="_blank">{{me.handle}} &#8599;</a>{% endif %}</div>
-      {% if me.subs_text %}<div class="ch-stats"><b>{{me.subs_text}}</b> subscribers &nbsp; <b>{{me.videos_text}}</b> videos &nbsp; <b>{{me.views_text}}</b> views</div>{% endif %}
-      <div class="ch-chips"><span class="chip">{{ch.genre}}</span><span class="chip">{{'made-for-kids' if ch.made_for_kids else 'general'}}</span><span class="chip">{{ch.privacy}}</span>
-        {% if kit is defined and kit %}<span class="chip">&#127912; {{kit.styles.get(kit.style, 'Standard')}}</span>{% endif %}</div>
-    </div>
-    <div class="ch-side">
-      {% if kit is defined and kit and kit.colours %}<span class="ch-swatches">{% for c in kit.colours[:8] %}<span style="background:{{c.hex}}" title="{{c.hex}} {{c.name}}"></span>{% endfor %}</span>{% endif %}
+  <div class="ch-hero"{% if me.banner %} style="--banner:url('{{me.banner}}=w1600')"{% endif %}>
+    <div class="ch-hero-in">
+      {% if me.avatar %}<img class="ch-av" src="{{me.avatar}}" alt="" referrerpolicy="no-referrer">{% elif kit.logo_ref %}<img class="ch-av" src="/media?path={{kit.logo_ref|urlencode}}" alt="">{% else %}<span class="ch-av">{{ch.name[:1]}}</span>{% endif %}
+      <div class="ch-info">
+        <div class="muted" style="font-size:12px">Active channel</div>
+        <div class="ch-name">{{me.title or ch.name}}{% if me.handle %} <a href="https://www.youtube.com/{{me.handle}}" target="_blank">{{me.handle}} ↗</a>{% endif %}</div>
+        <div class="ch-stats">
+          {% if me.subs is defined %}<span><b>{{me.subs_text}}</b> subscribers</span><span><b>{{me.videos_text}}</b> videos</span><span><b>{{me.views_text}}</b> views</span>{% else %}<span class="muted">Connect YouTube to show its picture and numbers</span>{% endif %}
+        </div>
+        <div style="margin-top:6px"><span class="chip" style="margin-left:0">{{ch.genre}}</span><span class="chip">{{'made-for-kids' if ch.made_for_kids else 'general'}}</span><span class="chip">{{ch.privacy}}</span><span class="chip">🎨 {{kit.styles.get(kit.style, kit.style)}}</span></div>
+        {# Who this channel is: its Gmail, the quota project, today's uploads and the other platforms. #}
+        <div class="ch-details">
+          {% for a in accounts %}
+          <div class="ch-acc">
+            <span class="ch-dot {{ 'on' if a.connected else 'off' }}"></span>
+            <b>{{a.name}}</b>{% if accounts|length > 1 %} <span class="muted">({{a.id}})</span>{% endif %}
+            <span title="YouTube channel Gmail">📧 {{a.email or 'Gmail not saved'}}</span>
+            <span title="Google Cloud project that pays the upload quota">☁️ {{a.project or 'no project'}}{% if a.project_email and a.project_email != a.email %} · {{a.project_email}}{% endif %}</span>
+            <span title="Uploads today / daily limit">⬆️ {{a.used_today}} / {{a.limit}} today</span>
+            <span>{{ 'Connected' if a.connected else 'Not connected' }}</span>
+          </div>
+          {% else %}<div class="ch-acc"><span class="ch-dot off"></span> No YouTube account connected</div>{% endfor %}
+          <div class="ch-acc">
+            <span title="Facebook Page">📘 {{ social.facebook.verified_name if social.facebook.configured and social.facebook.verified_name else 'Facebook: not connected' }}{% if social.facebook.configured and social.facebook.auto_upload %} · auto{% endif %}</span>
+            <span title="TikTok">🎵 {{ ('TikTok: ' ~ (social.tiktok.verified_name or social.tiktok.zernio_username or social.tiktok.mode)) if social.tiktok.configured else 'TikTok: not connected' }}</span>
+            <span title="YouTube Analytics for the SEO Expert">📈 Analytics: {{ 'connected' if studio.analytics_on else 'not connected' }}</span>
+          </div>
+        </div>
+      </div>
+      {% if kit.palette %}<div class="ch-pal">{% for hex, name in kit.palette %}<i style="background:{{hex}}" title="{{hex}} {{name}}"></i>{% endfor %}</div>{% endif %}
       <span class="only">All buttons: {{ch.name}} only</span>
     </div>
   </div>
@@ -3081,38 +3226,59 @@ PAGE = r"""
     {# YouTube #}
     <div class="conn-card {{ 'ok' if setup.youtube else 'bad' }}">
       <div class="conn-top"><span class="conn-name">YouTube</span><span class="conn-pill">{{ '✅ Connected' if setup.youtube else '❌ Setup required' }}</span></div>
-      <div class="conn-who">{% if setup.youtube %}{% set live = accounts|selectattr('connected')|list %}{{ live|length }} channel{{ '' if live|length == 1 else 's' }}: {{ live|map(attribute='name')|join(', ') }}{% else %}Koi YouTube channel connect nahi{% endif %}</div>
-      <div class="conn-auto">Google OAuth: {{ '✅ apna project' if setup.project else '⚠️ project shared/missing' }} &middot; {% if setup.youtube %}har nayi video khud upload{% else %}upload band{% endif %}</div>
+      <div class="conn-who">{% if setup.youtube %}{% set live = accounts|selectattr('connected')|list %}{{ live|length }} channel{{ '' if live|length == 1 else 's' }}: {{ live|map(attribute='name')|join(', ') }}{% else %}No YouTube channel connected{% endif %}</div>
+      <div class="conn-auto">Google OAuth: {{ '✅ own project' if setup.project else '⚠️ project shared/missing' }} &middot; {% if setup.youtube %}every new video uploads automatically{% else %}uploads off{% endif %}</div>
       {% if setup.youtube and setup.project %}<button type="button" class="ghost sm" onclick="openPlatform('youtube')">Details</button>{% else %}<button type="button" class="green sm" onclick="openSetup()">Setup required →</button>{% endif %}
     </div>
     {# Facebook #}
     {% set fb_ok = social.facebook.configured and social.facebook.verified_name %}
     <div class="conn-card {{ 'ok' if fb_ok else ('warn' if social.facebook.configured else 'off') }}">
-      <div class="conn-top"><span class="conn-name">Facebook Page</span><span class="conn-pill">{{ '✅ Connected' if fb_ok else ('⚠️ Verify karein' if social.facebook.configured else '❌ Not connected') }}</span></div>
-      <div class="conn-who">{{ social.facebook.verified_name if fb_ok else ('Page ID saved, abhi verify nahi hua' if social.facebook.configured else 'Optional') }}</div>
-      <div class="conn-auto">{% if fb_ok and social.facebook.auto_upload %}Auto post ON &middot; chalta hai: {{ social.facebook_places.get(social.facebook_place, social.facebook_place) }}{% elif fb_ok %}Auto post OFF (sirf button se){% else %}Kuch post nahi hota{% endif %}</div>
+      <div class="conn-top"><span class="conn-name">Facebook Page</span><span class="conn-pill">{{ '✅ Connected' if fb_ok else ('⚠️ Needs verify' if social.facebook.configured else '❌ Not connected') }}</span></div>
+      <div class="conn-who">{{ social.facebook.verified_name if fb_ok else ('Page ID saved, not verified yet' if social.facebook.configured else 'Optional') }}</div>
+      {{ fb_owner_line() }}
+      <div class="conn-auto">{% if fb_ok and social.facebook.auto_upload %}Auto post ON &middot; posts to: {{ social.facebook_places.get(social.facebook_place, social.facebook_place) }}{% elif fb_ok %}Auto post OFF (button only){% else %}Nothing gets posted{% endif %}</div>
       <button type="button" class="{{ 'ghost' if fb_ok else 'green' }} sm" onclick="openPlatform('facebook')">{{ 'Settings' if fb_ok else 'Setup required →' }}</button>
     </div>
     {# TikTok #}
     {% set tt = social.tiktok %}
     {% set tt_ok = tt.configured and tt.verified_name %}
     <div class="conn-card {{ 'ok' if tt_ok else ('warn' if tt.configured else 'off') }}">
-      <div class="conn-top"><span class="conn-name">TikTok</span><span class="conn-pill">{{ '✅ Connected' if tt_ok else ('⚠️ Verify karein' if tt.configured else '❌ Not connected') }}</span></div>
-      <div class="conn-who">{{ tt.verified_name if tt_ok else ('Saved, abhi verify nahi hua' if tt.configured else 'Optional') }}</div>
-      <div class="conn-auto">{% if not tt_ok %}Kuch post nahi hota{% elif not tt.auto_upload %}Auto post OFF (sirf button se){% elif tt.mode == 'zernio' %}Auto PUBLIC post ON (Zernio){% elif tt.mode == 'private' %}Auto: private post (aap public karein){% else %}Auto: TikTok drafts mein{% endif %}</div>
+      <div class="conn-top"><span class="conn-name">TikTok</span><span class="conn-pill">{{ '✅ Connected' if tt_ok else ('⚠️ Needs verify' if tt.configured else '❌ Not connected') }}</span></div>
+      <div class="conn-who">{{ tt.verified_name if tt_ok else ('Saved, not verified yet' if tt.configured else 'Optional') }}</div>
+      <div class="conn-auto">{% if not tt_ok %}Nothing gets posted{% elif not tt.auto_upload %}Auto post OFF (button only){% elif tt.mode == 'zernio' %}Auto PUBLIC post ON (Zernio){% elif tt.mode == 'private' %}Auto: private post (you make it public){% else %}Auto: to TikTok drafts{% endif %}</div>
       <button type="button" class="{{ 'ghost' if tt_ok else 'green' }} sm" onclick="openPlatform('tiktok')">{{ 'Settings' if tt_ok else 'Setup required →' }}</button>
     </div>
+    {# GitHub #}
+    {% set gh_ok = github.login and not github.warning %}
+    <div class="conn-card {{ 'ok' if gh_ok else ('warn' if github.login else 'bad') }}">
+      <div class="conn-top"><span class="conn-name">GitHub</span><span class="conn-pill">{{ '✅ Connected' if gh_ok else ('⚠️ Check it' if github.login else '❌ Not signed in') }}</span></div>
+      {% if github.login %}
+      <div class="conn-who" style="display:flex;gap:8px;align-items:center">{% if github.avatar %}<img src="{{github.avatar}}" alt="" width="28" height="28" style="border-radius:50%">{% endif %}<span><a href="{{github.url}}" target="_blank"><b>{{github.login}}</b></a>{% if github.name %} &middot; {{github.name}}{% endif %}<br><span class="email">{{ github.email or 'email not public (GitHub → Settings → Public email)' }}</span></span></div>
+      {% else %}<div class="conn-who">{{ github.error or 'GitHub CLI not signed in' }}</div>{% endif %}
+      <div class="conn-auto">{% if github.repo %}Repo: <a href="{{github.repo_url}}" target="_blank">{{github.repo}}</a>{% endif %}{% if github.warning %}<br><span style="color:var(--warn)">{{github.warning}}</span>{% endif %}</div>
+      <form method="post" action="/github-identity/refresh"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">↻ Refresh</button></form>
+    </div>
   </div>
+  {% endmacro %}
+
+  {% macro fb_owner_line() %}
+    {% set fb = social.facebook %}
+    {% if fb.owner_id or fb.app_name %}
+    <div class="conn-auto" style="flex:0">
+      {% if fb.owner_id %}👤 Facebook account: <b>{{ fb.owner_name if fb.owner_name and fb.owner_name != '-' else 'name unknown' }}</b> &middot; ID <code>{{fb.owner_id}}</code>{% endif %}
+      {% if fb.app_name %}<br>🧩 Meta app: <b>{{fb.app_name}}</b>{% if fb.app_id %} &middot; ID <code>{{fb.app_id}}</code>{% endif %}{% endif %}
+    </div>
+    {% endif %}
   {% endmacro %}
 
   {% macro post_targets() %}
   {% set fb_on = social.facebook.configured and social.facebook.verified_name and social.facebook.auto_upload %}
   {% set tt_on = social.tiktok.configured and social.tiktok.verified_name and social.tiktok.auto_upload %}
-  <div class="targets"><b>"Upload &amp; post" tick ho to nayi video yahan jayegi:</b>
+  <div class="targets"><b>When "Upload &amp; post" is ticked, a new video goes here:</b>
     <span class="tgt {{ 'on' if setup.youtube else 'off' }}">{{ '✅' if setup.youtube else '❌' }} YouTube{% if setup.youtube %} ({{ (accounts|selectattr('connected')|first).name if accounts|selectattr('connected')|list else '' }}){% endif %}</span>
     <span class="tgt {{ 'on' if fb_on else 'off' }}">{{ '✅' if fb_on else '❌' }} Facebook{% if fb_on %} ({{ social.facebook.verified_name }}){% endif %}</span>
     <span class="tgt {{ 'on' if tt_on else 'off' }}">{{ '✅' if tt_on else '❌' }} TikTok{% if tt_on %} ({{ 'public' if social.tiktok.mode == 'zernio' else ('private' if social.tiktok.mode == 'private' else 'drafts') }}){% endif %}</span>
-    <a href="#" onclick="showSection('connections');return false" class="hint">badlein</a>
+    <a href="#" onclick="showSection('connections');return false" class="hint">change</a>
   </div>
   {% endmacro %}
   <nav class="section-nav" aria-label="Dashboard sections">
@@ -3124,89 +3290,87 @@ PAGE = r"""
     <button type="button" data-section="system">⚙️ System</button>
     <div class="nav-sep"></div>
     <button type="button" data-section="seo">🔎 SEO Expert</button>
+    <button type="button" data-section="upcoming">📋 Upcoming Topics</button>
+    <button type="button" data-section="growth">🚀 Growth</button>
     <button type="button" data-section="thumbs">🖼 Thumbnail Studio</button>
     <button type="button" data-section="rivals">🥊 Competitors</button>
-    <button type="button" data-section="topics">💡 New Topics{% if queue.waiting %}<span class="nav-badge">{{queue.waiting}}</span>{% endif %}</button>
     <div class="nav-sep"></div>
-    <button type="button" data-section="guardian">🛡 Guardian{% if guard.waiting or guard.urgent %}<span class="nav-badge">{{guard.waiting + guard.urgent}}</span>{% endif %}</button>
-    <button type="button" data-section="videoqa">✅ Video QA{% if qa.blocked %}<span class="nav-badge">{{qa.blocked}}</span>{% endif %}</button>
+    <button type="button" data-section="guardian">🛡 Guardian</button>
+    <button type="button" data-section="videoqa">✅ Video QA</button>
+    <button type="button" data-section="botapi">🔑 Bot API</button>
   </nav>
 
   <section class="dash-section active" id="section-overview">
   <div class="section-head"><h2>{{ch.name}} Overview</h2><div class="muted">Connection, automation mode and today&rsquo;s progress</div></div>
-  <div class="card" style="margin-bottom:18px">
+  <div class="card brandkit" style="margin-bottom:18px">
     <div class="comp-head">
       <div><strong>Brand &amp; thumbnail style</strong>
-        <div class="hint">{{ch.name}}'s thumbnail layout; every new Short and long video gets it. Your examples and notes are kept in <code>data/brand/{{ch.id}}/</code>.</div></div>
+        <div class="hint">Saved for {{ch.name}} in <code>data/brand/{{ch.id}}/</code>. The bot draws every thumbnail in this style and writes its headline from the style guide below; your examples are the look it aims for.</div></div>
       <form method="post" action="/brand/style-select" class="row" style="gap:8px">
         <input type="hidden" name="channel" value="{{ch.id}}">
         <select name="style" onchange="this.form.submit()">{% for key, label in kit.styles.items() %}<option value="{{key}}" {{'selected' if key==kit.style else ''}}>{{label}}</option>{% endfor %}</select>
       </form>
     </div>
-    <div class="bk-compare">
-      <div class="bk-col">
+
+    <div class="bk-row">
+      <div class="bk-box">
         <div class="bk-label">Logo</div>
-        {% if kit.logo %}<div class="bk-logo"><img src="/media?path={{kit.logo.path|urlencode}}&v={{kit.logo.mtime}}" alt=""></div>
-        <div class="hint" style="color:#a9f0cd">&#10003; Drawn on every new thumbnail (top left)</div>{% else %}<div class="hint">No logo yet. Upload a PNG (transparent works best): it is drawn top left on every new thumbnail.</div>{% endif %}
-        {# Upload asks first, with the picture and the channel's name (the owner's
-           request, 2026-11-16: TrendNerve's logo had gone onto World Valor). #}
-        <form method="post" action="/brand/logo" enctype="multipart/form-data" class="row bk-logo-form" style="gap:8px;margin-top:10px;flex-wrap:wrap">
-          <input type="hidden" name="channel" value="{{ch.id}}">
-          <input type="file" name="logo" accept="image/png,image/jpeg,image/webp" onchange="bkLogoPreview(this)">
-          {% if kit.logo %}<button class="ghost sm" type="submit" name="remove" value="1" onclick="return confirm('Remove the logo from {{ch.name}}?')">Remove</button>{% endif %}
-          <div class="bk-logo-confirm" hidden>
-            <div class="bk-logo-ask">Is <b>{{ch.name}}</b> ki har nayi thumbnail par yeh logo lagega. Sahi channel hai?</div>
-            <div class="bk-logo"><img alt=""></div>
-            <div class="row" style="gap:8px;margin-top:8px">
-              <button class="green sm" type="submit">Haan, {{ch.name}} par lagao</button>
-              <button class="ghost sm" type="button" onclick="bkLogoCancel(this)">Nahi, cancel</button>
-            </div>
-          </div>
+        {% if kit.logo %}<img class="bk-logo" src="/media?path={{kit.logo|urlencode}}" alt="logo"><div class="hint">✓ Drawn on every thumbnail</div>
+        {% elif kit.logo_ref %}<img class="bk-logo" src="/media?path={{kit.logo_ref|urlencode}}" alt="logo"><div class="hint">Reference only. For the real logo on thumbnails upload a <b>transparent PNG</b>; until then a drawn monogram is used.</div>
+        {% else %}<div class="hint">No logo yet; a drawn monogram is used.</div>{% endif %}
+        <form method="post" action="/brand/upload" enctype="multipart/form-data" class="row" style="gap:6px;margin-top:6px">
+          <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="kind" value="logo">
+          <input type="file" name="files" accept="image/png" style="max-width:190px;font-size:12px">
+          <button class="ghost sm" type="submit">Upload PNG logo</button>
         </form>
       </div>
-      <div class="bk-col">
+      <div class="bk-box">
         <div class="bk-label">Colours</div>
-        {% for c in kit.colours %}<div class="bk-colour"><span class="bk-sw" style="background:{{c.hex}}"></span><b>{{c.hex}}</b><span class="muted">{{c.name}}</span></div>
-        {% else %}<div class="hint">No colours yet. Write them in the Style notes below, one per line, like <code>#0B1729 Navy</code>; the layout uses navy/midnight (background), gold (title), crimson/red (ribbon) and ivory/cream (lettering).</div>{% endfor %}
+        <div class="bk-pal">{% for hex, name in kit.palette %}<div><i style="background:{{hex}}"></i><b>{{hex}}</b><span>{{name}}</span></div>{% else %}<span class="hint">Write hex colours (#FF6A00) in the style guide.</span>{% endfor %}</div>
+        {% if kit.fonts %}<div class="bk-label" style="margin-top:10px">Fonts</div>{% for f in kit.fonts %}<div class="hint">{{f}}</div>{% endfor %}{% endif %}
       </div>
     </div>
+
     <div class="bk-compare">
       <div class="bk-col">
         <div class="bk-col-head">
-          <div class="bk-label" style="margin:0">Bot's latest samples</div>
-          <form method="post" action="/brand/samples"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Make new samples</button></form>
+          <div class="bk-label" style="margin:0">Bot's latest samples {% if kit.samples %}<span class="hint" style="text-transform:none;letter-spacing:0">· {{kit.samples[0].mtime|localdt}}</span>{% endif %}</div>
+          <form method="post" action="/brand/samples"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">↻ Make new samples</button></form>
         </div>
-        <div class="hint" style="margin-bottom:6px">Each new thumbnail is compared with your examples (colours, layout, brightness, headline); one that looks too different is drawn again with a new picture.</div>
         <div class="bk-gallery">
-          {% for s in kit.samples %}<a href="/media?path={{s.path|urlencode}}" target="_blank" class="bk-img"><img src="/media?path={{s.path|urlencode}}&v={{s.mtime}}" alt="">{% if s.check %}<b class="bk-score {{'ok' if s.check.ok else 'bad'}}" title="{{ s.check.issues|join('; ') if s.check.issues else 'Looks like your examples' }}">Style {{s.check.score}}</b>{% endif %}<span>{{'Short 9:16' if s.name=='short' else 'Long 16:9'}}</span></a>{% else %}<div class="hint">No sample yet: press "Make new samples".</div>{% endfor %}
+          {% for s in kit.samples %}<a href="/media?path={{s.path|urlencode}}" target="_blank" class="bk-img"><img src="/media?path={{s.path|urlencode}}&v={{s.mtime}}" alt="">
+            {% if s.score is not none %}<b class="bk-score {{'ok' if s.ok else 'bad'}}" title="{{ s.issues|join('; ') if s.issues else 'Matches your examples' }}">Style {{s.score}} {{'✓' if s.ok else '!'}}</b>{% endif %}
+            <span>{{'Short 9:16' if s.name=='short' else 'Long 16:9'}}</span></a>{% else %}<div class="hint">No sample yet.</div>{% endfor %}
         </div>
-        {% for s in kit.samples %}{% if s.check and s.check.issues %}<div class="hint" style="margin-top:4px">{{'Short' if s.name=='short' else 'Long'}}: {{s.check.issues|join('; ')}}</div>{% endif %}{% endfor %}
+        {% for s in kit.samples %}{% if s.issues %}<div class="hint" style="margin-top:4px;color:var(--warn)">{{'Short' if s.name=='short' else 'Long'}}: {{s.issues|join('; ')}}</div>{% endif %}{% endfor %}
       </div>
       <div class="bk-col">
         <div class="bk-col-head">
           <div class="bk-label" style="margin:0">Your examples ({{kit.examples|length}})</div>
           <form method="post" action="/brand/upload" enctype="multipart/form-data" class="row" style="gap:6px">
-            <input type="hidden" name="channel" value="{{ch.id}}">
-            <label class="ghost sm bk-pick">+ Add examples<input type="file" name="files" accept="image/*" multiple hidden onchange="this.form.submit()"></label>
+            <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="kind" value="example">
+            <label class="ghost sm bk-pick">＋ Add examples<input type="file" name="files" accept="image/*" multiple hidden onchange="this.form.submit()"></label>
           </form>
         </div>
         <div class="bk-gallery">
           {% for e in kit.examples %}<div class="bk-img"><a href="/media?path={{e.path|urlencode}}" target="_blank"><img src="/media?path={{e.path|urlencode}}" alt=""></a>
-            <form method="post" action="/brand/example-delete" onsubmit="return confirm('Remove this example?')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="name" value="{{e.file}}"><button type="submit" title="Remove">x</button></form>
-            <span>{{e.name}}</span></div>{% else %}<div class="hint">Add the reference thumbnails you liked for this channel.</div>{% endfor %}
+            <form method="post" action="/brand/example-delete" onsubmit="return confirm('Remove this example?')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="name" value="{{e.name}}"><button type="submit" title="Remove">×</button></form>
+            <span>{{e.name}}</span></div>{% else %}<div class="hint">Add a few thumbnails you made by hand: the bot measures its own against them.</div>{% endfor %}
         </div>
       </div>
     </div>
-    <details style="margin-top:14px">
-      <summary class="bk-label" style="cursor:pointer">Style notes</summary>
+
+    <details style="margin-top:14px"{{' open' if not kit.guide else ''}}>
+      <summary class="bk-label" style="cursor:pointer">Style guide (the bot reads this for every thumbnail)</summary>
       <form method="post" action="/brand/guide" style="margin-top:8px">
         <input type="hidden" name="channel" value="{{ch.id}}">
-        <textarea name="guide" rows="8" class="comp-ta">{{kit.guide}}</textarea>
-        <button class="green sm" type="submit" style="margin-top:8px">Save notes</button>
+        <textarea name="guide" rows="14" class="comp-ta" style="font-family:Consolas,monospace;font-size:12.5px">{{kit.guide}}</textarea>
+        <button class="green sm" type="submit" style="margin-top:8px">Save style guide</button>
       </form>
     </details>
   </div>
-  <h3 style="margin:0 0 8px">Kahan kahan post hota hai</h3>
+
+  <h3 style="margin:0 0 8px">Where videos get posted</h3>
   {{ connection_cards() }}
 
   <div class="card" style="margin-bottom:18px">
@@ -3220,7 +3384,7 @@ PAGE = r"""
   <div class="card" style="margin-bottom:18px">
     <div class="row" style="justify-content:space-between;align-items:flex-start">
       <div><strong>Thumbnail check</strong>
-        <div class="hint">{% if thumb_required %}ON: no Short or long video uploads without a verified thumbnail (1280×720, 16:9, under 2 MB, not blank). A video whose thumbnail is not ready waits; while YouTube's thumbnail limit is hit, the channel's new videos wait too.{% else %}OFF: set REQUIRE_THUMBNAIL=true in .env to turn it on.{% endif %}</div>
+        <div class="hint">{% if thumb_required %}ON: no Short or long video uploads without a verified thumbnail (long 1280×720 16:9, Short 1080×1920 9:16 or 16:9, under 2 MB, not blank). Each video goes up private, gets its thumbnail, then goes public.{% else %}OFF: set REQUIRE_THUMBNAIL=true in .env to turn it on.{% endif %}</div>
         <div class="hint" style="margin-top:6px">
           {% set held = namespace(n=0, ok=0) %}{% for v in videos %}{% set tc=thumb_checks.get(v['id']) %}{% if tc and tc.ok %}{% set held.ok = held.ok + 1 %}{% elif not v['video_url'] %}{% set held.n = held.n + 1 %}{% endif %}{% endfor %}
           {% if videos %}<b>{{held.ok}}</b> verified · <b style="color:{{'var(--err)' if held.n else 'inherit'}}">{{held.n}}</b> on hold for a thumbnail. See each video's thumbnail in <a href="#" onclick="document.querySelector('[data-section=library]').click();return false">Video Library</a>.{% else %}No videos yet. Each new video will show its thumbnail, its check result and a "Remake thumbnail" button in the <b>Video Library</b> tab.{% endif %}
@@ -3228,1030 +3392,17 @@ PAGE = r"""
       </div>
       <span class="chip">{{'ON' if thumb_required else 'OFF'}}</span>
     </div>
-  </div>
-
-
-  {% if upload_pause %}
-  <div class="flash error"><strong>YouTube uploads are temporarily paused.</strong> Video creation still continues and finished videos appear below; YouTube upload/retry will wait until <strong>{{upload_pause[1]|localdt}}</strong>. Reason: {{upload_pause[0]}}</div>
-  {% endif %}
-
-  <div class="card setup-card" id="yt-setup" style="margin-bottom:18px">
-    <strong>Setup for {{ch.name}}</strong>
-    <div class="hint">Three steps. When all three are green, GitHub makes and uploads this channel's videos every day, even with this PC off.</div>
-    <form method="post" action="/channel-slot" class="row slot-row">
-      <input type="hidden" name="channel" value="{{ch.id}}">
-      <span>🕒 Daily video is made at</span>
-      <select name="slot" onchange="this.form.submit()">
-        {% for i, when, count in slot_options %}<option value="{{i}}" {{'selected' if i == slot_now else ''}}>{{when}} · {{count}} channel{{'' if count == 1 else 's'}}</option>{% endfor %}
-      </select>
-      <span class="hint">Up to about 7 channels fit in one time slot.</span>
-    </form>
-    <form method="post" action="/display-timezone" class="row slot-row">
-      <input type="hidden" name="channel" value="{{ch.id}}">
-      <span>🌍 Time zone</span>
-      <select name="tz" onchange="this.form.submit()">
-        {% for value, name in timezones.items() %}<option value="{{value}}" {{'selected' if value == timezone_now else ''}}>{{name}}</option>{% endfor %}
-      </select>
-      <span class="hint">Sirf dikhane ke liye: saare waqt is zone mein nazar aate hain. Har channel ka waqt upar chunein.</span>
-    </form>
-    <form method="post" action="/channel-language" class="row slot-row">
-      <input type="hidden" name="channel" value="{{ch.id}}">
-      <span>🗣 Video language</span>
-      <select name="language" onchange="this.form.submit()">
-        {% for code, name in languages.items() %}<option value="{{code}}" {{'selected' if code == (ch.language or 'en') else ''}}>{{name}}</option>{% endfor %}
-      </select>
-      <span class="hint">Urdu: captions and title in Roman Urdu, spoken by a Pakistani Urdu voice.</span>
-    </form>
-    <ol class="setup-steps">
-      <li class="{{'done' if setup.project else ''}}">
-        <b>{{'✅' if setup.project else '1️⃣'}} Own Google Cloud project</b>
-        <span class="hint">{% if setup.project %}This channel has its own upload quota.{% elif setup.project_file %}Shares a project (and its ~6 uploads a day) with: {{api.youtube_project.shared_with|join(', ')}}. Upload the channel owner's OAuth JSON in the box below.{% else %}No OAuth JSON yet. Upload the channel owner's file in the box below.{% endif %}</span>
-      </li>
-      <li class="{{'done' if setup.youtube else ''}}">
-        <b>{{'✅' if setup.youtube else '2️⃣'}} YouTube connected</b>
-        <span class="hint">{% if setup.youtube %}Signed in{% if accounts and accounts[0].email %} with <b class="email">{{accounts[0].email}}</b>. Uploads go to the channel listed in <a href="#youtube" onclick="openPlatform('youtube');return false;">Connections → YouTube</a>.{% else %}. <span style="color:var(--warn)">Which Gmail is not known yet: this login is older than the email feature. Press <b>🔗 Reconnect</b> in <a href="#youtube" onclick="openPlatform('youtube');return false;">Connections → YouTube</a> once (same Gmail), then <b>Send to GitHub</b>.</span>{% endif %}{% else %}Press "Connect &amp; verify" below and sign in with the Google account that owns the YouTube channel.{% endif %}</span>
-      </li>
-      <li class="{{'done' if setup.github else ''}}">
-        <b>{{'✅' if setup.github else '3️⃣'}} Sent to GitHub</b>
-        <span class="hint">{% if setup.github %}GitHub has every channel and login from this PC.{% else %}Something changed on this PC (a channel, login or key) that the daily run does not have yet.{% endif %}</span>
-        {% if not setup.github %}<form method="post" action="/github-sync" style="margin-top:6px"><input type="hidden" name="channel" value="{{ch.id}}"><button class="green sm" type="submit">⬆ Send to GitHub</button></form>{% endif %}
-      </li>
-    </ol>
-    {% if factory %}
-    <details style="margin-top:10px"><summary class="hint" style="cursor:pointer">Channel plan{% if ch.topic %}: "{{ch.topic}}"{% endif %}</summary>
-      <div class="hint" style="margin-top:6px"><b>Look:</b> {{ {'stock':'real video clips','cartoon':'animated cartoon pictures','still':'AI pictures'}.get(ch.visuals, ch.visuals) }} &middot; <b>Voice:</b> {{ch.voice}} &middot; <b>Tone:</b> {{ch.tone}}</div>
-      {% if ch.ideas %}<div class="hint"><b>First video ideas (one a day):</b> {{ch.ideas|join(' · ')}}</div>{% endif %}
-      <form method="post" action="/channel-delete" onsubmit="return confirm('Delete {{ch.name}} from this bot? Its YouTube channel and videos are not touched.')" style="margin-top:8px"><input type="hidden" name="channel" value="{{ch.id}}"><button class="red sm" type="submit">Delete this channel</button></form>
-    </details>
-    {% endif %}
-  </div>
-
-
-  <div class="card" style="margin-bottom:18px">
-    <form method="post" action="/youtube-project" enctype="multipart/form-data" class="row" id="own-project">
-      <input type="hidden" name="channel" value="{{ch.id}}">
-      <label class="field">Separate Google OAuth JSON for {{ch.name}}
-        <input type="file" name="client_secret_file" accept=".json,application/json" required>
-      </label>
-      <button class="ghost sm" type="submit">Save Separate Project</button>
-      <a href="https://console.cloud.google.com/apis/credentials" target="_blank" class="hint">Open Google Cloud credentials guide ↗</a>
-    </form>
-  </div>
-
-  <div class="grid stats">
-    <div class="card stat"><div class="n">{{stats.topics}}</div><div class="l">Topics</div></div>
-    <div class="card stat"><div class="n">{{stats.videos}}</div><div class="l">Videos</div></div>
-    <div class="card stat"><div class="n">{{stats.uploaded}}</div><div class="l">Uploaded</div></div>
-    <div class="card stat"><div class="n">{{stats.today}}</div><div class="l">Today</div></div>
-  </div>
-
-  </section>
-  <section class="dash-section" id="section-connections">
-  <div class="section-head"><h2>Connections</h2><div class="muted">{{ch.name}}: kaun sa account juda hai aur kya khud post hota hai</div></div>
-  {{ connection_cards() }}
-  <div class="hint" style="margin:-6px 0 14px">Koi setting ya login badla? Overview &rarr; Setup mein <b>Send to GitHub</b> dabayein, warna roz ka GitHub run purani settings se chalega.</div>
-  <div class="card" style="margin-bottom:18px">
-    <div class="comp-head">
-      <div><strong>Telegram alerts</strong> <span class="chip">{{'connected' if tg.token and tg.chat else 'not set up'}}</span>
-        <div class="hint">Har video ka link, fail/blocked ki wajah, din ka summary, aur approval wali video par Approve / Reject button phone par. 1) Telegram mein <b>@BotFather</b> &rarr; /newbot, token copy karein. 2) Apne naye bot ko kholein aur <b>Start</b> dabayein. 3) Token yahan paste kar ke Connect dabayein. Phir <b>Send to GitHub</b>.</div></div>
-    </div>
-    <form method="post" action="/telegram/connect" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
-      <input type="hidden" name="channel" value="{{ch.id}}">
-      <input type="password" name="token" autocomplete="off" placeholder="{{'Token saved (blank = keep it)' if tg.token else 'Bot token from BotFather'}}" style="flex:1;min-width:240px">
-      <button class="green sm" type="submit">{{'Connect and test' if not (tg.token and tg.chat) else 'Test again'}}</button>
-    </form>
-  </div>
-  {% if acct and not acct.error %}{% set gh = acct.github %}
-  <div class="card" style="margin-bottom:18px">
-    <div class="comp-head">
-      <div><strong>Accounts &amp; apps</strong><div class="hint">Bot kis GitHub account, kis Facebook app, kis Google Cloud project aur kis TikTok se chalta hai (sab channels). Koi token yahan nahi dikhaya jaata.</div></div>
-      <form method="post" action="/accounts-info/refresh"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Refresh Facebook</button></form>
-    </div>
-    <div class="acct-grid">
-      <div class="acct-box">
-        <div class="bk-label">GitHub</div>
-        <div class="acct-row"><span>Repository</span><a href="{{gh.repo_url}}" target="_blank">{{gh.repo}} &#8599;</a></div>
-        <div class="acct-row"><span>Account (owner)</span><a href="{{gh.owner_url}}" target="_blank">{{gh.owner}} &#8599;</a></div>
-        <div class="acct-row"><span>Push from this PC</span><b>{{gh.push_account}}</b></div>
-        <div class="acct-row"><span>Send to GitHub (secrets)</span><a href="{{gh.secrets_url}}" target="_blank">{{gh.secrets_account}} &#8599;</a></div>
-        <div class="acct-row"><span>Daily runs</span><a href="{{gh.actions_url}}" target="_blank">Actions &#8599;</a></div>
-        <div class="acct-row"><span>Status page</span><a href="{{gh.pages_url}}" target="_blank">{{gh.pages_url}}</a></div>
-        <div class="acct-row"><span>Code zip</span><a href="{{gh.zip_url}}" target="_blank">main.zip &#8599;</a></div>
+    <div class="row" style="justify-content:space-between;align-items:flex-start;margin-top:12px;border-top:1px solid var(--line);padding-top:10px">
+      <div><strong>Daily YouTube thumbnail audit</strong>
+        <div class="hint">Every GitHub run looks at each connected channel's videos of the last 7 days on YouTube (Shorts and long, also ones uploaded by hand). A video showing a YouTube frame instead of a custom thumbnail gets one set automatically.</div>
+        {% set ac = thumb_audit.counts %}
+        <div class="hint" style="margin-top:6px">{% if thumb_audit.last %}Last check {{thumb_audit.last|localdt}}: <b>{{ac.get('custom',0)}}</b> with thumbnail · <b>{{ac.get('fixed',0)}}</b> fixed · <b>{{ac.get('fix_waiting',0)}}</b> fixed, waiting for YouTube to show it · <b style="color:{{'var(--err)' if ac.get('missing',0) or ac.get('fix_failed',0) else 'inherit'}}">{{ac.get('missing',0) + ac.get('fix_failed',0)}}</b> still missing · {{ac.get('unknown',0)}} not public yet{% else %}Not checked yet; the next GitHub run checks it, or press the button.{% endif %}</div>
+        {% for pb in thumb_audit.problems %}<div class="hint" style="color:{{'var(--err)' if pb.state in ('missing','fix_failed') else 'inherit'}}">• <a href="https://www.youtube.com/watch?v={{pb.video_id}}" target="_blank">{{pb.title[:60]}}</a>: {{pb.state.replace('_',' ')}}{% if pb.note %} ({{pb.note[:90]}}){% endif %}</div>{% endfor %}
       </div>
-      <div class="acct-box">
-        <div class="bk-label">Facebook Pages &amp; apps {% if acct.facebook.checked_at %}<span class="muted" style="text-transform:none;letter-spacing:0">&middot; checked {{acct.facebook.checked_at}}</span>{% endif %}</div>
-        {% for cid, p in acct.facebook.pages.items() %}
-        <div class="acct-item {{'acct-me' if cid==ch.id else ''}}">
-          <div><a href="{{p.page_url}}" target="_blank"><b>{{p.page_name or p.page_id}}</b> &#8599;</a> <span class="muted">({{cid}})</span></div>
-          {% if p.error %}<div class="hint" style="color:var(--err)">{{p.error}}</div>{% else %}
-          <div class="hint">App: {% if p.app_url %}<a href="{{p.app_url}}" target="_blank">{{p.app_name}} &middot; {{p.app_id}} &#8599;</a>{% endif %}
-            &nbsp;|&nbsp; Connected by: <b>{{p.connected_by or '?'}}</b>
-            &nbsp;|&nbsp; Token: {{'valid' if p.valid else 'NOT valid'}}, expires {{p.expires}}</div>{% endif %}
-        </div>
-        {% else %}<div class="hint">Press <b>Refresh Facebook</b> to ask Facebook which app and account each Page uses.</div>{% endfor %}
-      </div>
-      <div class="acct-box">
-        <div class="bk-label">YouTube: Google Cloud projects</div>
-        {% for cid, y in acct.youtube.items() %}
-        <div class="acct-item {{'acct-me' if cid==ch.id else ''}}">
-          <div><b>{{cid if cid != '_shared' else 'shared (client_secret.json)'}}</b></div>
-          <div class="hint">Project: <a href="{{y.url}}" target="_blank">{{y.project}} &#8599;</a>{% if y.project_email %} &nbsp;|&nbsp; made with <b>{{y.project_email}}</b>{% endif %}{% if y.login_email %} &nbsp;|&nbsp; channel login <b>{{y.login_email}}</b>{% endif %}</div>
-        </div>
-        {% endfor %}
-      </div>
-      {% if acct.tiktok %}<div class="acct-box">
-        <div class="bk-label">TikTok</div>
-        {% for cid, t in acct.tiktok.items() %}
-        <div class="acct-item {{'acct-me' if cid==ch.id else ''}}"><b>{{cid}}</b>: {% if t.url %}<a href="{{t.url}}" target="_blank">@{{t.name}} &#8599;</a>{% else %}{{t.name}}{% endif %} <span class="muted">via {{t.via}}</span></div>
-        {% endfor %}
-      </div>{% endif %}
-    </div>
-  </div>
-  {% endif %}
-  <div class="card">
-    <div class="row" style="justify-content:space-between"><div><strong>Platform settings</strong><div class="hint">Upar platform chunein. Yeh settings sirf {{ch.name}} ki hain. Keys/tokens isi PC par rehte hain aur dobara nazar nahi aate.</div></div><span class="scope">{{ch.name}} only</span></div>
-    <div class="platform-tabs">
-      <button type="button" data-platform="youtube" class="active">YouTube</button>
-      <button type="button" data-platform="facebook">Facebook Page</button>
-      <button type="button" data-platform="tiktok">TikTok</button>
-    </div>
-
-    <div class="platform-panel active" id="platform-youtube">
-      <div><strong>YouTube</strong> {% if setup.youtube %}<span class="chip" style="background:rgba(61,220,151,.18);color:var(--ok)">✅ Connected</span>{% else %}<span class="chip" style="color:#ff8a8a">❌ Setup required</span>{% endif %}</div>
-      <div style="margin-top:12px">
-  <div class="card" style="margin-bottom:18px">
-    <div>
-      <strong>YouTube channels for {{ch.name}}</strong>
-      <div class="hint">{{ch.name}} can publish to as many YouTube channels as you like. Each one gets its <b>own topics</b> — the same video is never sent to two of them, so YouTube never sees reused content.</div>
-      {% if api.youtube_project.independent %}
-        <div class="hint" style="color:var(--ok)"><strong>Independent YouTube API project active</strong> for {{ch.name}}.</div>
-      {% else %}
-        <div class="hint" style="color:#ffd27a"><strong>Google quota is shared with:</strong> {{api.youtube_project.shared_with|join(', ')}}. Give an account its own OAuth JSON below for a truly separate quota.</div>
-      {% endif %}
-    </div>
-    <table style="width:100%;margin-top:12px;border-collapse:collapse">
-      <tr style="text-align:left;color:var(--muted);font-size:13px">
-        <th style="padding:6px 8px">Account</th><th style="padding:6px 8px">YouTube channel</th>
-        <th style="padding:6px 8px">Channel Gmail <span class="hint">(YouTube channel)</span></th>
-        <th style="padding:6px 8px">Quota Gmail <span class="hint">(Google Cloud project)</span></th>
-        <th style="padding:6px 8px">Today</th><th style="padding:6px 8px">Status</th><th></th>
-      </tr>
-      {% for a in accounts %}
-      <tr style="border-top:1px solid var(--line)">
-        <td style="padding:8px"><span class="chip">{{a.id}}</span></td>
-        <td style="padding:8px">{{a.name}}</td>
-        <td style="padding:8px">{% if a.email %}<span class="email">{{a.email}}</span>{% elif a.connected %}<span class="hint">not saved — press Reconnect once to show it</span>{% else %}<span class="hint">—</span>{% endif %}</td>
-        <td style="padding:8px">{% if a.project %}<form method="post" action="/project-email" class="row" style="gap:6px;align-items:center;flex-wrap:nowrap"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="project" value="{{a.project}}"><input name="email" type="email" value="{{a.project_email}}" placeholder="project owner's Gmail" style="width:210px;padding:4px 8px;font-size:13px"><button class="ghost sm" type="submit">Save</button></form><div class="hint" style="margin-top:3px">project: {{a.project}}</div>{% else %}<span class="hint">no OAuth JSON found</span>{% endif %}</td>
-        <td style="padding:8px">{{a.used_today}} / {{a.limit}}</td>
-        <td style="padding:8px">{% if a.connected %}<span style="color:var(--ok)">● Connected</span>{% else %}<span style="color:var(--warn)">● Not connected</span>{% endif %}</td>
-        <td style="padding:8px"><div class="row" style="justify-content:flex-end">
-          <form method="post" action="/connect"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="account" value="{{a.id}}"><button class="{{'ghost' if a.connected else 'green'}} sm" type="submit">🔗 {{'Reconnect' if a.connected else 'Connect & verify'}}</button></form>
-          {% if a.connected %}<form method="post" action="/disconnect" onsubmit="return confirm('Disconnect {{a.name}}?')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="account" value="{{a.id}}"><button class="ghost sm" type="submit">Disconnect</button></form>{% endif %}
-          {% if a.id != 'main' %}<form method="post" action="/account-remove" onsubmit="return confirm('Remove {{a.id}} from {{ch.name}}?')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="account" value="{{a.id}}"><button class="red sm" type="submit">Remove</button></form>{% endif %}
-        </div></td>
-      </tr>
-      {% endfor %}
-    </table>
-    <div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line)">
-      <form method="post" action="/account-add" class="row" style="align-items:center;gap:12px">
-        <input type="hidden" name="channel" value="{{ch.id}}">
-        <button class="green" type="submit">➕ Connect another YouTube channel</button>
-        <span class="hint">One click — Google opens, you pick the channel, and it appears in the list above. No names or ids to fill in.</span>
-      </form>
-      <details style="margin-top:10px">
-        <summary class="hint" style="cursor:pointer">Advanced: give this new channel its own upload quota</summary>
-        <form method="post" action="/account-add" class="row" style="margin-top:10px;align-items:flex-end;gap:10px">
-          <input type="hidden" name="channel" value="{{ch.id}}">
-          <label style="flex:0 0 150px">Account id <span class="hint">(optional)</span><input name="account" placeholder="auto" pattern="[a-z0-9][a-z0-9_-]*"></label>
-          <label style="flex:1 1 260px">Own OAuth JSON file <span class="hint">(from a separate Cloud project)</span><input name="client_secret" placeholder="client_secret_{{ch.id}}_ch2.json"></label>
-          <button type="submit">Add &amp; connect</button>
-        </form>
-        <div class="hint" style="margin-top:8px">Accounts sharing one OAuth JSON also share its daily upload quota. Put the JSON file in the app folder first, then type its filename here.</div>
-      </details>
-    </div>
-  </div>
-      </div>
-      <div class="tt-group">
-        <h4>Google OAuth (Cloud project)</h4>
-        {% if setup.project %}<div style="color:var(--ok)">✅ {{ch.name}} ka apna Google project hai: apna upload quota.</div>
-        {% elif api.youtube_project.shared_with %}<div style="color:var(--warn)">⚠️ Project in ke saath shared hai: {{ api.youtube_project.shared_with|join(', ') }}. Quota bhi shared.</div>
-        {% else %}<div style="color:#ff8a8a">❌ Google OAuth JSON abhi nahi lagi.</div>{% endif %}
-      </div>
-      <div class="tt-group">
-        <h4>YouTube channels jin par video jati hai</h4>
-        {% for a in accounts %}
-        <div class="row" style="justify-content:space-between;padding:6px 0;border-top:1px solid var(--line)">
-          <span>{{ '✅' if a.connected else '❌' }} <b>{{a.name}}</b> <span class="chip">{{a.id}}</span></span>
-          <span class="hint">{{ a.email or '' }} &middot; aaj {{a.used_today}} / {{a.limit}}</span>
-        </div>
-        {% else %}<div class="hint">Koi channel nahi.</div>{% endfor %}
-      </div>
-      <div class="tt-group">
-        <h4>Naya Google Cloud project / login (owner ka setup)</h4>
-    <div class="quick-bar">
-      <span class="hint"><b>Quick links</b> (open them in the Incognito window where the channel owner's Gmail is signed in):</span>
-      <div class="row" style="margin-top:8px;gap:8px;align-items:center">
-        <label class="field" style="flex:0 1 330px">Project ID of this channel's Cloud project
-          <input type="text" id="project-id" placeholder="e.g. protean-atom-511418-d3" value="{{setup.project_id}}" autocomplete="off" spellcheck="false"></label>
-        <span class="hint" id="project-hint">{% if setup.project_id %}Read from the uploaded JSON.{% else %}Paste it after step 1 — every link below then opens straight on that project, no project picking.{% endif %}</span>
-      </div>
-      <ol class="quick-steps">
-        {% for label, url in quick_links %}<li><a href="{{url}}" target="_blank" rel="noopener" data-url="{{url}}" data-base="{{url.split('?')[0]}}" data-first="{{'1' if loop.first else ''}}"><b>{{loop.index}}</b> {{label}} ↗</a> <span class="hint">{{quick_steps[loop.index0][2]}}</span></li>{% endfor %}
-        <li><a href="#own-project" onclick="showSection('overview');setTimeout(function(){var e=document.getElementById('own-project');if(e)e.scrollIntoView({behavior:'smooth',block:'start'});},60);return false;"><b>{{quick_links|length + 1}}</b> Upload JSON ↓</a> <span class="hint">Choose the downloaded file → Save Separate Project → Connect &amp; verify → ⬆ Send to GitHub.</span></li>
-      </ol>
-      <button type="button" class="ghost sm" id="copy-links">📋 Copy all links</button>
-      <div class="hint" style="margin-top:10px"><b>For “Branding links”</b> (click to copy): {% for name, value in branding %}{{name}} <code class="cp" title="Click to copy">{{value}}</code>{{ ' · ' if not loop.last else '' }}{% endfor %}</div>
-    </div>
-    <div class="setup-links">
-      <a class="btn-link green" href="/guide?channel={{ch.id}}">📘 Quick guide with screenshots</a>
-      <a class="btn-link ghost" href="/guide?channel={{ch.id}}&mode=full">Full guide (client does part 1)</a>
-    </div>
-    <script>
-    (function () {
-      // Project ID box: rewrites links 2+ to open on that project, remembered per channel.
-      var box = document.getElementById('project-id'), key = 'project-id:{{ch.id}}';
-      if (box) {
-        try { if (!box.value) box.value = localStorage.getItem(key) || ''; } catch (e) {}
-        var apply = function () {
-          var id = box.value.trim().replace(/[^a-z0-9-]/gi, '');
-          document.querySelectorAll('.quick-steps a[data-base]').forEach(function (a) {
-            var url = a.dataset.first || !id ? a.dataset.base : a.dataset.base + '?project=' + id;
-            a.href = url; a.dataset.url = url;
-          });
-          try { localStorage.setItem(key, id); } catch (e) {}
-        };
-        box.addEventListener('input', apply); apply();
-      }
-    })();
-    (function () {
-      var b = document.getElementById('copy-links'); if (!b) return;
-      b.addEventListener('click', function () {
-        var text = Array.prototype.map.call(document.querySelectorAll('.quick-steps a[data-url]'), function (a, i) {
-          return (i + 1) + '. ' + a.textContent.replace(/^\s*\d+\s*/, '').replace(' ↗', '') + ': ' + a.dataset.url;
-        }).join('\n');
-        var done = function () { b.textContent = '✅ Copied'; setTimeout(function () { b.textContent = '📋 Copy all links'; }, 1500); };
-        if (navigator.clipboard) navigator.clipboard.writeText(text).then(done); else done();
-      });
-    })();
-    document.querySelectorAll('code.cp').forEach(function (c) {
-      c.addEventListener('click', function () {
-        var v = c.textContent, back = function () { c.textContent = v; };
-        if (navigator.clipboard) navigator.clipboard.writeText(v).then(function () { c.textContent = '✅ copied'; setTimeout(back, 1200); });
-      });
-    });
-    </script>
-      </div>
-      <div class="row" style="margin-top:12px">
-        <button type="button" class="{{ 'ghost' if setup.youtube and setup.project else 'green' }} sm" onclick="openSetup()">{{ 'Channels / login manage karein' if setup.youtube else 'Setup required →' }}</button>
-        <a href="{{social.guides.youtube}}" target="_blank"><button class="ghost sm" type="button">YouTube API guide</button></a>
-      </div>
-    </div>
-
-    <div class="platform-panel" id="platform-facebook">
-      <div class="row" style="justify-content:space-between"><div><strong>Facebook Page</strong> {% if social.facebook.configured and social.facebook.verified_name %}<span class="chip" style="background:rgba(61,220,151,.18);color:var(--ok);border-color:rgba(61,220,151,.5)">✅ Connected: {{social.facebook.verified_name}}</span>{% if social.facebook.auto_upload %} <span class="chip" style="color:var(--ok)">auto-publish ON</span>{% else %} <span class="chip">auto-publish off</span>{% endif %}{% elif social.facebook.configured %}<span class="chip" style="color:var(--warn)">⚠ Saved, abhi connect nahi: Save &amp; Connect dabayein</span>{% else %}<span class="chip">setup required</span>{% endif %}<div class="hint">Shorts publish as Page Reels; long videos publish as Page videos.</div></div><a href="{{social.guides.facebook_app}}" target="_blank"><button class="ghost sm" type="button">Create Meta App</button></a></div>
-      <form method="post" action="/social-settings" style="margin-top:14px">
-        <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="platform" value="facebook">
-        <div class="platform-grid">
-          <label class="field">Facebook Page ID<input type="text" name="page_id" value="{{social.facebook.page_id}}" placeholder="numbers only, e.g. 123456789012345" autocomplete="off" inputmode="numeric" pattern="[0-9]+" title="The Page ID is a number"></label>
-          <label class="field">Page Access Token<input type="password" name="page_access_token" autocomplete="new-password" placeholder="{{'Saved - leave blank to keep it' if social.facebook.configured else 'Paste Page Access Token'}}"></label>
-        </div>
-        <div class="row" style="margin-top:12px"><label class="field" style="flex:0 1 300px">Facebook video language<select name="fb_language"><option value="same" {{'selected' if social.facebook.language == 'same' else ''}}>Same as YouTube</option><option value="ur" {{'selected' if social.facebook.language == 'ur' else ''}}>Urdu (Roman Urdu, Urdu voice)</option><option value="en" {{'selected' if social.facebook.language == 'en' else ''}}>English</option></select><span class="hint">Different from YouTube: the bot also renders a copy in this language, over the same pictures, and posts that one.</span></label>
-          <label class="field" style="flex:0 1 300px">Facebook posting runs from<select name="fb_place">{% for value, label in social.facebook_places.items() %}<option value="{{value}}" {{'selected' if social.facebook_place == value else ''}}>{{label}}</option>{% endfor %}</select><span class="hint">One place only, for every Page: posting from both made Facebook lock the account. After changing it, press Send to GitHub so the daily run knows.</span></label><label class="chk"><input type="checkbox" name="auto_upload" {{'checked' if social.facebook.auto_upload else ''}}> Automatically publish new videos</label><label class="chk"><input type="checkbox" name="daily_post" {{'checked' if social.facebook.daily_post else ''}}> Also post one picture a day</label><button class="green sm" type="submit">Save &amp; Connect</button></div>
-      </form>
-      <form method="post" action="/facebook-user-token" class="row" style="margin-top:12px;align-items:flex-end;gap:10px;padding:12px;border:1px dashed var(--line);border-radius:10px">
-        <input type="hidden" name="channel" value="{{ch.id}}">
-        <input type="hidden" name="page_id" value="{{social.facebook.page_id}}">
-        <label class="field" style="flex:1 1 320px">⚡ Fast way: paste the token from Graph API Explorer (step 5 of the guide)
-          <input type="password" name="user_token" autocomplete="new-password" placeholder="EAA… (user token)"></label>
-        <button class="green sm" type="submit">Get Page token &amp; verify</button>
-        <span class="hint" style="flex-basis:100%">The bot finds the Page, saves its ID and its non-expiring Page token, and verifies it. If you manage several Pages, put the Page ID above first.</span>
-      </form>
-      <details class="guide-box" {{'open' if not social.facebook.verified_name else ''}}><summary>📘 Facebook setup guide with direct links (one time per Page, ~10 minutes)</summary>
-        <div class="hint" style="margin:8px 0">Sign in to Facebook as an <b>admin of the Page</b>. Click a grey value to copy it. Meta renames menus now and then; pick the closest one.</div>
-        <ol class="fb-steps">
-          <li><b>Create the app:</b> <a href="https://developers.facebook.com/apps/creation/" target="_blank">Create app ↗</a> → app name (e.g. the Page's name) and your email → <b>Next</b>.
-            <br>Use cases: click <b>Content management</b> on the left → tick only <b>“Manage everything on your Page”</b> → <b>Next</b>. <span class="hint">Do not tick ads, Threads or anything else.</span>
-            <br>Business: <b>“I don't want to connect a business portfolio yet”</b> → <b>Next</b> → <b>Next</b> → <b>Create app</b>.</li>
-          <li><b>Permissions:</b> on the app's Dashboard → <b>“Customize the Manage everything on your Page use case”</b> → <b>Add</b> next to <code class="cp">pages_show_list</code> <code class="cp">pages_read_engagement</code> <code class="cp">pages_manage_posts</code> (and <code class="cp">publish_video</code> if listed).</li>
-          <li><b>App settings → Basic</b> (left menu), then <b>Save changes</b>:
-            <ul>
-              <li>App domains: <code class="cp">{{branding[3][1]}}</code></li>
-              <li>Privacy policy URL: <code class="cp">{{branding[1][1]}}</code></li>
-              <li>Terms of Service URL: <code class="cp">{{branding[2][1]}}</code></li>
-              <li>User data deletion: “Data deletion instructions URL” → <code class="cp">{{branding[1][1]}}</code></li>
-              <li>Category: <b>Business and pages</b></li>
-              <li>App icon: <a href="/guide/app-icon.png">⬇ download a ready 1024×1024 icon</a></li>
-            </ul>
-            <span class="hint">“Something went wrong” on Save: fill the data deletion link, save the links first and the icon separately, or try an Incognito window (extensions can break Meta's form).</span></li>
-          <li><b>Do not press Publish.</b> Meta asks for a Business verification there. The app stays in Development mode, which can post to your own Page; check visibility with the test in step 7.</li>
-          <li><b>Get a token:</b> <a href="https://developers.facebook.com/tools/explorer/" target="_blank">Graph API Explorer ↗</a> → Meta App: your app → <b>Permissions</b> tab → <b>Add a Permission</b>: the three from step 2 → <b>Generate Access Token</b> → tick the <b>Page</b> → Continue → copy the token with 📋.
-            <br><span class="hint">“No configurations available” is fine; use the Permissions tab. For a token that never expires, first paste it in the <a href="https://developers.facebook.com/tools/debug/accesstoken/" target="_blank">Access Token Debugger ↗</a> → Debug → <b>Extend Access Token</b>, and use the long one.</span></li>
-          <li><b>Here:</b> paste it in <b>⚡ Fast way</b> above → <b>Get Page token &amp; verify</b>. The badge turns <b>✅ Connected: Page name</b>.</li>
-          <li><b>Test, then switch on:</b> Video Library → <b>Share Facebook</b> on one video → open the Page in an Incognito window, logged out. Visible? Tick <b>Automatically publish new videos</b> → <b>Save Facebook Settings</b> → <b>⬆ Send to GitHub</b> on the setup card. Each new video then goes to the Page too (Shorts as Reels, long videos as Page videos).</li>
-        </ol>
-        <div class="hint">Token stopped working (Facebook password changed, Page role removed)? Repeat steps 5–6. Never send a token in a chat or a screenshot. Reference: <a href="{{social.guides.facebook}}" target="_blank">Reels publishing API ↗</a></div>
-      </details>
-    </div>
-
-    <div class="platform-panel" id="platform-tiktok">
-      <div><strong>TikTok</strong> {% if social.tiktok.verified_name %}<span class="chip" style="background:rgba(61,220,151,.18);color:var(--ok)">Connected: {{social.tiktok.verified_name}}</span>{% elif social.tiktok.configured %}<span class="chip" style="color:var(--warn)">Saved, abhi connect nahi</span>{% else %}<span class="chip">Not set up</span>{% endif %}
-        <div class="hint">Pehle tareeqa chunein. Neeche sirf usi tareeqe ki settings nazar aayengi.</div></div>
-      <form method="post" action="/social-settings" style="margin-top:6px">
-        <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="platform" value="tiktok">
-        <input type="hidden" name="privacy" value="{{social.tiktok.privacy}}">
-        <div class="mode-cards">
-          <label class="mode-card"><input type="radio" name="mode" value="zernio" {{'checked' if social.tiktok.mode=='zernio' else ''}}><span><b>Auto PUBLIC post (Zernio)</b><small>Recommended. Har video khud public, koi click nahi. Free (2 accounts).</small></span></label>
-          <label class="mode-card"><input type="radio" name="mode" value="draft" {{'checked' if social.tiktok.mode in ('draft','direct') else ''}}><span><b>TikTok drafts</b><small>Apni TikTok developer app se. Video phone ke inbox mein, aap Post karein.</small></span></label>
-          <label class="mode-card"><input type="radio" name="mode" value="private" {{'checked' if social.tiktok.mode=='private' else ''}}><span><b>Private post</b><small>Apni app se, "Only me". Aap TikTok Studio mein public karein. App audit ke baad.</small></span></label>
-        </div>
-
-        <div class="tt-group" data-tt-for="zernio">
-          <h4>Zernio settings</h4>
-          <div class="platform-grid">
-            <label class="field">Zernio API key<input type="password" name="zernio_api_key" autocomplete="new-password" placeholder="{{'Saved - khaali chhorein to wahi rahegi' if social.tiktok.zernio else 'sk_... (zernio.com > API Keys)'}}"></label>
-            <label class="field">Is channel ka TikTok username<input type="text" name="zernio_username" value="{{social.tiktok.zernio_username}}" placeholder="e.g. trendnerve.global"></label>
-          </div>
-          <div class="hint">Ek hi Zernio account sab channels ke liye. Har channel ka TikTok usi Zernio mein Connect karein aur yahan us ka username likhein. <a href="https://zernio.com" target="_blank">zernio.com</a></div>
-        </div>
-
-        <div class="tt-group" data-tt-for="draft private">
-          <h4>Apni TikTok developer app</h4>
-          <div class="platform-grid">
-            <label class="field">Client Key<input type="text" name="client_key" value="{{social.tiktok.client_key}}" placeholder="developers.tiktok.com > app > Credentials"></label>
-            <label class="field">Client Secret<input type="password" name="client_secret" autocomplete="new-password" placeholder="Saved - khaali chhorein to wahi rahegi"></label>
-          </div>
-          <details style="margin-top:8px"><summary class="hint" style="cursor:pointer">Tokens khud paste karne hain? (zaroorat nahi: neeche "Login with TikTok" use karein)</summary>
-            <div class="platform-grid" style="margin-top:8px">
-              <label class="field">Access Token<input type="password" name="access_token" autocomplete="new-password" placeholder="{{'Saved' if social.tiktok.configured else 'Optional'}}"></label>
-              <label class="field">Refresh Token<input type="password" name="refresh_token" autocomplete="new-password" placeholder="Optional"></label>
-            </div>
-          </details>
-        </div>
-
-        <div class="row" style="margin-top:12px"><label class="chk"><input type="checkbox" name="auto_upload" {{'checked' if social.tiktok.auto_upload else ''}}> Har nayi video khud TikTok par bhejo</label><button class="green sm" type="submit">Save &amp; Connect</button></div>
-      </form>
-      <div class="row" style="margin-top:10px">
-        <form method="post" action="/tiktok-login" data-tt-for="draft private"><input type="hidden" name="channel" value="{{ch.id}}"><button class="green sm" type="submit">Login with TikTok</button></form>
-      </div>
-      <script>
-      (function(){
-        var panel=document.getElementById('platform-tiktok');
-        function sync(){
-          var picked=(panel.querySelector('input[name=mode]:checked')||{}).value||'zernio';
-          panel.querySelectorAll('[data-tt-for]').forEach(function(el){
-            el.style.display=el.getAttribute('data-tt-for').split(' ').indexOf(picked)>=0?'':'none';
-          });
-        }
-        panel.querySelectorAll('input[name=mode]').forEach(function(r){r.addEventListener('change',sync)});
-        sync();
-      })();
-      </script>
-      {% if social.tiktok.mode == 'zernio' %}
-      <div class="guide-box" style="margin-top:12px">
-        <div class="row" style="justify-content:space-between;align-items:center">
-          <strong>TikTok auto PUBLIC post: {{ 'ON' if social.tiktok.auto_upload else 'OFF (box tick karein)' }}{% if social.tiktok.verified_name %} &middot; {{ social.tiktok.verified_name }}{% endif %}</strong>
-          <button class="ghost sm" type="button" onclick="checkTikTokPosts('{{ch.id}}')">TikTok ki aakhri posts check karein</button>
-        </div>
-        <div id="tiktok-recent" class="hint" style="margin-top:8px">Button dabayein: Zernio se aakhri posts ka haal aayega (GitHub par bani posts bhi). <strong>failed</strong> dikhe to neeche "System kab ruk sakta hai" dekhein.</div>
-      </div>
-      <script>
-      function checkTikTokPosts(channel){
-        var box=document.getElementById('tiktok-recent'); box.textContent='Zernio se pooch raha hoon...';
-        fetch('/tiktok-recent?channel='+encodeURIComponent(channel)).then(function(r){return r.json()}).then(function(d){
-          if(!d.ok){box.innerHTML='<span style="color:#ff8a8a">Zernio se jawab nahi aaya: </span>'; box.appendChild(document.createTextNode(d.error)); return;}
-          if(!d.posts.length){box.textContent='Abhi tak koi TikTok post nahi.'; return;}
-          var t=document.createElement('table'); t.style.width='100%'; t.style.fontSize='13px';
-          d.posts.forEach(function(p){
-            var tr=t.insertRow(), a=tr.insertCell(), b=tr.insertCell(), c=tr.insertCell();
-            a.textContent=p.time?new Date(p.time).toLocaleString([], {day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'}):'';
-            b.textContent=p.status; b.style.color=p.status==='published'?'#5be39a':(p.status==='failed'?'#ff8a8a':'#f5c56b');
-            if(p.url){var l=document.createElement('a'); l.href=p.url; l.target='_blank'; l.textContent=p.title; c.appendChild(l);} else {c.textContent=p.title;}
-            if(p.error){var e=document.createElement('div'); e.style.color='#ff8a8a'; e.textContent=p.error; c.appendChild(e);}
-          });
-          box.innerHTML=''; box.appendChild(t);
-        }).catch(function(e){box.textContent='Error: '+e;});
-      }
-      </script>
-      {% endif %}
-      <details class="guide-box"{{' open' if not social.tiktok.configured else ''}}><summary>TikTok connect karne ki poori guide (pehli dafa ~30 minute; URLs aur copy-paste text ke saath)</summary>
-        <p class="hint" style="margin-top:8px">Tarteeb yaad rakhein: <strong>Sandbox se connect &rarr; demo video record &rarr; Production submit</strong>. Production form demo video ke baghair save bhi nahi hota, aur review mein kuch din lagte hain. Sandbox mein review nahi hota, us se aaj hi drafts chalne lagte hain.</p>
-
-        <h4>A. App banayein</h4><ol>
-        <li><a href="https://developers.tiktok.com/apps/" target="_blank">developers.tiktok.com/apps</a> &rarr; <strong>Connect an app</strong> (ya maujooda app kholein). Ownership: Individual.</li>
-        <li><strong>App icon:</strong> 1024&times;1024 PNG. Channel ka logo na ho to koi bhi saaf icon chalega.</li>
-        <li><strong>Category:</strong> Entertainment.</li>
-        <li><strong>Description</strong> (120 akshar tak):<code class="copy">Posts my own daily {{ch.genre or 'short'}} videos to my TikTok account as drafts, so I can review them before posting.</code></li>
-        <li><strong>Terms of Service URL:</strong><code class="copy">{{tiktok_site}}terms.html</code><strong>Privacy Policy URL:</strong><code class="copy">{{tiktok_site}}privacy.html</code></li>
-        <li><strong>Platforms:</strong> sirf &#9745; <strong>Desktop</strong>. <strong>Web/Desktop URL</strong> mein website ka link jata hai, redirect nahi:<code class="copy">{{tiktok_site}}</code></li>
-        </ol>
-
-        <h4>B. "This URL is not verified" ho to</h4><ol>
-        <li>Upar dayein <strong>URL properties</strong> &rarr; <strong>Verify properties</strong> &rarr; type <strong>URL prefix</strong> (Domain nahi) &rarr; URL: <code>{{tiktok_site}}</code></li>
-        <li>TikTok ki <code>tiktok&hellip;.txt</code> file download karein. <strong>Verify abhi na dabayein.</strong></li>
-        <li>Wahi file <strong>yahan upload karein</strong>. Bot isay website par khud bhejta hai (2&ndash;4 minute) aur Jobs mein "Live: &hellip;" aate hi TikTok mein <strong>Verify</strong> dabayein:
-          <form method="post" action="/site-file" enctype="multipart/form-data" class="row" style="margin:8px 0;gap:10px;align-items:center">
-            <input type="hidden" name="channel" value="{{ch.id}}">
-            <input type="file" name="site_file" accept=".txt,.html" required>
-            <button class="green sm" type="submit">Upload &amp; website par lagao</button>
-          </form>
-          {% set present = site_extra_files() %}{% if present %}<span class="hint">Website par pehle se: {% for f in present %}<a href="{{tiktok_site}}{{f}}" target="_blank">{{f}}</a>{{ ', ' if not loop.last else '' }}{% endfor %}</span>{% endif %}
-        </li>
-        <li>Verification har app aur har mode (Production / Sandbox) ki alag hoti hai. URL properties ke dropdown mein "for Production" / "for Sandbox" badal kar dekh lein. File ek dafa website par ho to baad mein sirf Verify dabana hota hai.</li>
-        </ol>
-
-        <h4>C. Products aur Scopes</h4><ol>
-        <li><strong>Add products</strong> &rarr; pehle <strong>Login Kit</strong>, phir <strong>Content Posting API</strong>. Share Kit, Webhooks, Data Portability add na karein.</li>
-        <li><strong>Login Kit &rarr; Redirect URI &rarr; Desktop*</strong> tab (Web tab nahi) mein bilkul yeh, aakhri <code>/</code> samet:<code class="copy">{{tiktok_redirect_uri}}</code></li>
-        <li>Content Posting API mein <strong>Direct Post off</strong> rakhein. <strong>Verify domains</strong> ki zaroorat nahi, bot video file khud bhejta hai.</li>
-        <li><strong>Scopes</strong> mein sirf <code>user.info.basic</code> aur <code>video.upload</code>. TikTok khud <code>user.info.profile</code>, <code>video.list</code> jaise extra scopes jor deta hai; unhe <strong>(&minus;)</strong> se hata dein, warna review late hota hai.</li>
-        </ol>
-
-        <h4>D. Sandbox (aaj hi connect karne ke liye)</h4><ol>
-        <li>Upar <strong>Sandbox</strong> tab &rarr; <strong>Create sandbox</strong>. Sandbox mein bhi A (icon, category, description, links, Desktop) aur C dobara bharein.</li>
-        <li><strong>Sandbox settings &rarr; Target Users &rarr; Add account</strong> &rarr; channel ka TikTok account. Is ke baghair login nahi hota.</li>
-        <li>Upar laal <strong>Apply changes</strong> dabayein jab tak "Saved" na aa jaye. "Unsaved changes" likha ho to kuch save nahi hua.</li>
-        </ol>
-
-        <h4>E. Bot se connect</h4><ol>
-        <li>Sandbox ki <strong>Credentials</strong> mein aankh ke icon se <strong>Client key</strong> aur <strong>Client secret</strong> copy karein (sandbox aur production ki keys alag hoti hain).</li>
-        <li>Upar Client Key / Client Secret paste karein, Access/Refresh Token khaali chhorein &rarr; <strong>Save TikTok Settings</strong>.</li>
-        <li><strong>Login with TikTok</strong> &rarr; channel ke TikTok account se login &rarr; <strong>Authorize</strong>. Upar "TikTok connected to: &hellip;" aa jayega. Login ~1 saal chalta hai; roz ka token bot khud renew karta hai.</li>
-        <li><strong>Automatically send new videos to drafts</strong> tick &rarr; Save. Test: Video Library mein kisi video par <strong>Send TikTok</strong>, phir TikTok app &rarr; Inbox / Profile &rarr; Drafts.</li>
-        <li><strong>Roz ki videos GitHub banata hai</strong>, is liye connect ke baad yeh login GitHub ko bhejna zaroori hai:<code class="copy">.venv\Scripts\python.exe scripts\setup_github_actions.py</code>Jab bhi TikTok dobara login ho ya keys badlein, yeh command phir chalayein.</li>
-        </ol>
-
-        <h4>F. Production review (public app)</h4><ol>
-        <li><strong>Demo video</strong> (MP4, 50MB se kam): <kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> se screen record. Dikhayein: yeh dashboard &rarr; TikTok panel &rarr; Login with TikTok &rarr; authorize &rarr; "connected" &rarr; Send TikTok &rarr; phone mein draft. Koi purani YouTube video na lagayein; us se app reject hoti hai.</li>
-        <li><strong>"Explain how each product and scope works"</strong> mein:<code class="copy">This is a personal desktop tool that I run on my own computer to publish the short videos I create for my own TikTok account.
-Login Kit (user.info.basic): I sign in with my own TikTok account so the tool can show which account is connected.
-Content Posting API (video.upload): the tool sends my finished videos to my TikTok inbox as drafts. I then open the TikTok app, review each draft, and post it myself. Nothing is posted automatically and no other users' data is collected.</code></li>
-        <li><strong>Submit for review</strong>. Approve hone ke baad production ki Client Key/Secret yahan paste karein, dobara <strong>Login with TikTok</strong>, aur E-5 wali command chalayein.</li>
-        </ol>
-
-        <h4>G. Bina click ke PUBLIC auto post (Zernio, free)</h4><ol>
-        <li>TikTok apni app ko har post par insaan ke click ke baghair public post nahi karne deta. Zernio ki app TikTok se audit shuda hai, is liye woh API se seedha public post kar sakti hai. Pehle 2 accounts free, posts unlimited, card nahi chahiye.</li>
-        <li><a href="https://zernio.com" target="_blank">zernio.com</a> par free account banayein &rarr; <strong>Accounts / Connect</strong> &rarr; <strong>TikTok</strong> &rarr; channel ke TikTok account se login karke allow karein.</li>
-        <li>Zernio dashboard &rarr; <strong>API Keys</strong> &rarr; <strong>Create key</strong> &rarr; <code>sk_&hellip;</code> wali key copy karein (yeh sirf ek dafa dikhti hai).</li>
-        <li>Upar <strong>Zernio API key</strong> mein paste karein, <strong>Posting mode</strong> = "Auto PUBLIC post via Zernio", auto wala box tick &rarr; <strong>Save TikTok Settings</strong> &rarr; <strong>Verify TikTok</strong> ("&hellip; (via Zernio)" aana chahiye).</li>
-        <li>GitHub ko bhejein:<code class="copy">.venv\Scripts\python.exe scripts\setup_github_actions.py</code>Ab har nayi video YouTube ke saath TikTok par bhi khud public hogi, "AI-generated" label ke saath.</li>
-        <li><strong>Doosre channel ke liye:</strong> naya Zernio account nahi banana. Usi Zernio mein us channel ka TikTok bhi Connect karein, us channel ke TikTok panel mein <em>wahi</em> API key aur us ka <strong>Zernio TikTok username</strong> likhein. Free plan poore Zernio mein sirf pehle 2 social accounts tak hai; teesre par paisay lagte hain.</li>
-                <li>Yaad rahe: khabar bina dekhe public hogi. Ghalat video ho to TikTok Studio &rarr; Posts se delete karein.</li>
-        </ol>
-
-        <h4>H. Roz kya hota hai (Zernio mode)</h4><ol>
-        <li>GitHub din mein 4 dafa chalta hai (subah ~7:30, dopahar ~1:30, shaam ~7:30, raat ~1:30 Pakistan time). Har run mein channel ki video banti hai.</li>
-        <li>Video bante hi, quality check pass ho to, TikTok par <strong>schedule</strong> ho jati hai: agar YouTube par us ka public hone ka waqt tay hai to TikTok bhi <strong>usi waqt</strong>; warna pichhli TikTok post ke 3 ghante baad. Ek run ki kai videos ek saath public nahi hotin. YouTube ka quota TikTok ko nahi rokta.</li>
-        <li>Caption: video ka title + channel ke hashtags. TikTok par "AI-generated" label khud lagta hai. Long (5 minute) videos bhi TikTok par jaati hain.</li>
-        <li>Haal dekhne ke liye upar <strong>TikTok ki aakhri posts check karein</strong>: <span style="color:#5be39a">published</span> = live (title par click se TikTok khulega), <span style="color:#f5c56b">pending/publishing</span> = chal rahi hai, <span style="color:#ff8a8a">failed</span> = neeche wali list dekhein.</li>
-        </ol>
-
-        <h4>I. System kab ruk sakta hai, aur kya karein</h4><ol>
-        <li><strong>TikTok ka Zernio se rabta toot jaye</strong> (TikTok password badla, "Disconnect" hua, ya TikTok ne login khatam kiya): zernio.com &rarr; Connections &rarr; TikTok &rarr; dobara Connect. Bot mein kuch nahi badalna.</li>
-        <li><strong>Zernio API key delete/badli</strong>: nayi key upar box mein &rarr; Save &rarr; Verify &rarr; GitHub wali command (E-5) chalayein. Is ke baghair GitHub purani key se fail hota rahega.</li>
-        <li><strong>Teesra social account</strong> Zernio mein jora: free sirf 2 accounts tak hai, phir paisay lagte hain.</li>
-        <li><strong>TikTok ki had</strong>: ek account roz ~15 posts tak. Roz 2&ndash;3 videos is se bohat kam hain.</li>
-        <li><strong>Zernio ka rush</strong>: bina card wale free accounts ko TikTok ke rush ke waqt kabhi der ho sakti hai. Post "pending" rahe to thori der baad check karein.</li>
-        <li><strong>Video post hi na ho</strong> agar: quality check fail ho, duplicate ho, approval mode on ho, ya "Automatically send" ka box untick ho. Yeh jaan boojh kar rokta hai.</li>
-        <li><strong>TikTok khud post hata de</strong> (community guidelines, jang/siyasat ki khabar par): TikTok app ke inbox mein notice aata hai. Bot ko is ka pata nahi chalta.</li>
-        <li><strong>GitHub run hi na chale</strong> (GitHub band, ya secret purana): repo &rarr; Actions &rarr; Daily videos mein laal nishaan. Koi bhi key ya login badle to E-5 wali command zaroor chalayein.</li>
-        <li><strong>Ghalat khabar</strong>: ab bina dekhe public hoti hai. Nazar aaye to TikTok Studio &rarr; Posts se delete karein, aur YouTube Studio se bhi.</li>
-        </ol>
-
-        <h4>Masle aur hal</h4><ol>
-        <li><strong>redirect_uri</strong> error: Login Kit ke Desktop tab ka URI upar wale se harf-ba-harf match nahi.</li>
-        <li><strong>scope</strong> error: Scopes mein <code>video.upload</code> nahi, ya changes Apply nahi hue.</li>
-        <li>Login page par account qubool na ho: Sandbox ke Target Users mein woh account nahi.</li>
-        <li>"Please correct all errors before you save": koi lazmi box khaali hai (aksar page refresh se Description/Links mit jate hain), ya production mein demo video nahi.</li>
-        <li>Official docs: <a href="{{social.guides.tiktok}}" target="_blank">Content Posting API</a> &middot; <a href="https://developers.tiktok.com/doc/login-kit-desktop" target="_blank">Login Kit (Desktop)</a></li>
-        </ol>
-      </details>
-    </div>
-  </div>
-  </section>
-
-  <section class="dash-section" id="section-analytics">
-  <div class="section-head"><h2>Analytics &amp; Queue</h2><div class="muted">Performance report and upcoming publish schedule</div></div>
-
-  <div class="row" style="justify-content:space-between;margin-top:22px">
-    <h2 style="margin:0">YouTube Analytics: Last 28 Days</h2>
-    {% if analytics.connected %}
-    <div class="row" style="gap:8px">
-      <form method="post" action="/analytics-refresh"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Refresh Analytics</button></form>
-      <form method="post" action="/analytics-connect" title="Hamesha Google ka sign-in kholta hai ({{ch.name}} ke Gmail se sign in karein)"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="force" value="1"><button class="ghost sm" type="submit">🔗 Reconnect Analytics</button></form>
-    </div>
-    {% endif %}
-  </div>
-  <div class="card" style="margin-top:12px">
-    {% if not analytics.connected %}
-      <strong>Analytics is not connected for {{ch.name}}.</strong>
-      <div class="hint">This uses a separate read-only permission and does not change the upload connection.</div>
-      <form method="post" action="/analytics-connect" style="margin-top:12px"><input type="hidden" name="channel" value="{{ch.id}}"><button class="green" type="submit">Connect Analytics</button></form>
-    {% elif not analytics.data %}
-      <strong>Analytics permission is connected.</strong>
-      <div class="hint">Enable the YouTube Analytics API in Google Cloud once, wait a few minutes, then click Refresh Analytics.</div>
-      <a href="https://console.cloud.google.com/apis/library/youtubeanalytics.googleapis.com" target="_blank"><button class="green" type="button" style="margin-top:12px">Enable YouTube Analytics API</button></a>
-    {% else %}
-      {% set a=analytics.data %}{% set m=a.summary %}
-      <div class="row" style="justify-content:space-between"><div class="muted">{{a.start_date}} to {{a.end_date}}{% if analytics.stale %} ? cached report needs refresh{% endif %}</div></div>
-      <div class="analytics-grid">
-        <div class="metric"><div class="n">{{m.get('views',0)|int}}</div><div class="l">Views</div></div>
-        <div class="metric"><div class="n">{{m.get('estimatedMinutesWatched',0)|round(0)|int}}</div><div class="l">Minutes watched</div></div>
-        <div class="metric"><div class="n">{{m.get('averageViewDuration',0)|round(1)}}s</div><div class="l">Average view duration</div></div>
-        <div class="metric"><div class="n">{{m.get('averageViewPercentage',0)|round(1)}}%</div><div class="l">Average viewed</div></div>
-        <div class="metric"><div class="n">+{{m.get('subscribersGained',0)|int}}</div><div class="l">Subscribers gained</div></div>
-      </div>
-      {% if a.content_types %}
-      <h2 style="margin-top:12px">Shorts vs Long</h2>
-      <table class="analytics-table"><tr><th>Type</th><th>Views</th><th>Watch minutes</th><th>Avg duration</th><th>Avg viewed</th></tr>
-      {% for row in a.content_types %}<tr><td>{{row.creatorContentType}}</td><td>{{row.views|int}}</td><td>{{row.estimatedMinutesWatched|round(0)|int}}</td><td>{{row.averageViewDuration|round(1)}}s</td><td>{{row.averageViewPercentage|round(1)}}%</td></tr>{% endfor %}</table>
-      {% endif %}
-      <h2 style="margin-top:16px">Top Videos</h2>
-      {% if a.top_videos %}<table class="analytics-table"><tr><th>Video</th><th>Views</th><th>Watch minutes</th><th>Avg duration</th><th>Subscribers</th></tr>
-      {% for row in a.top_videos %}<tr><td><a href="https://youtu.be/{{row.video}}" target="_blank">{{row.title}}</a></td><td>{{row.views|int}}</td><td>{{row.estimatedMinutesWatched|round(0)|int}}</td><td>{{row.averageViewDuration|round(1)}}s</td><td>+{{row.subscribersGained|int}}</td></tr>{% endfor %}</table>{% else %}<div class="muted">No analytics rows returned for this period.</div>{% endif %}
-    {% endif %}
-  </div>
-
-  <div class="row" style="justify-content:space-between;margin-top:22px"><h2 style="margin:0">Content Calendar &amp; Queue</h2><span class="chip">{{ch.name}} only</span></div>
-  <div class="card" style="margin-top:12px">
-    {% if calendar %}<table class="analytics-table"><tr><th>Publish time (UTC)</th><th>Type</th><th>Video</th><th>Status</th></tr>
-    {% for row in calendar %}<tr><td>{{row.publish_at[:16].replace('T',' ')}}</td><td>{{row.content_type}}</td><td>{{row.title}}</td><td>{{row.status}}</td></tr>{% endfor %}</table>
-    {% else %}<div class="muted">No scheduled videos in this channel queue yet.</div>{% endif %}
-  </div>
-
-  </section>
-  <section class="dash-section" id="section-create">
-  <div class="section-head"><h2>Create Videos</h2><div class="muted">Every action below applies to {{ch.name}} only</div></div>
-  {{ post_targets() }}
-
-  <div class="card" style="margin-bottom:16px;border-left:4px solid var(--ok)">
-    <div class="row" style="justify-content:space-between">
-      <div><strong>Direct YouTube Upload</strong><div class="hint">Videos upload to YouTube as soon as they are rendered — there is no waiting queue. YouTube then releases each one publicly at its own scheduled time.</div><div class="hint"><strong>{{ch.name}} upload budget today:</strong> {{channel_uploads_today}} / {{channel_upload_limit}} for this channel.{% if upload_queue.count %} <strong>{{upload_queue.count}}</strong> video(s) waiting for the next quota day.{% endif %}</div>{% if upload_pause %}<div class="hint" style="color:#ffd27a"><strong>Waiting for YouTube quota:</strong> resumes {{upload_pause[1]|localdt}}. Video creation remains active.</div>{% endif %}</div>
+      <form method="post" action="/audit-thumbnails" onsubmit="this.querySelector('button').disabled=true"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Check YouTube now</button></form>
     </div>
   </div>
 
-  <div class="workspace-title">Create videos for {{ch.name}}</div>
-  <div class="action-grid">
-    <div class="card action-card">
-      <div class="action-head"><h2>Short Videos</h2><span class="scope">{{ch.name}} only</span></div>
-      <form method="post" action="/generate">
-        <input type="hidden" name="channel" value="{{ch.id}}">
-        <label class="field">Choose topic
-          <select name="topic" required style="max-width:none;width:100%">
-            <option value="" disabled selected>Select from {{stats.topics}} topics...</option>
-            {% for k,t in topics %}<option value="{{k}}">{{t}}</option>{% endfor %}
-          </select>
-        </label>
-        <div class="row" style="margin-top:12px">
-          <label class="chk"><input type="checkbox" name="upload" checked title="YouTube par upload, aur Facebook/TikTok par bhi agar Connections mein auto ON hai"> Upload &amp; post</label>
-          <button type="submit">Create One Short</button>
-        </div>
-      </form>
-      <div class="row" style="margin-top:14px">
-        <form method="post" action="/daily">
-          <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="upload" value="on">
-          <button class="pink" type="submit">Daily Shorts ({{ch.topics_per_day}})</button>
-        </form>
-        <form method="post" action="/batch" class="row">
-          <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="upload" value="on">
-          <input type="number" name="count" value="3" min="1" max="50" style="width:70px">
-          <button class="ghost" type="submit">Create Batch</button>
-        </form>
-        <form method="post" action="/retry">
-          <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="content_type" value="short"><button class="ghost" type="submit">Retry Shorts</button>
-        </form>
-      </div>
-      {% if not ch.builtin %}
-      <div class="row" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line)">
-        <form method="post" action="/gen-topics" class="row">
-          <input type="hidden" name="channel" value="{{ch.id}}">
-          <input type="number" name="count" value="10" min="1" max="30" style="width:70px" title="topics">
-          <input type="hidden" name="scenes" value="5"><button class="ghost" type="submit">Add Short Topics</button>
-        </form>
-      </div>
-      {% endif %}
-      <div class="action-note">Creates vertical Shorts for {{ch.name}} only. Finished videos upload to YouTube straight away.</div>
-    </div>
-
-    <div class="card action-card long">
-      <div class="action-head"><h2>Long Videos (~5 min)</h2><span class="scope">{{ch.name}} only</span></div>
-
-      <form method="post" action="/long-topic">
-        <input type="hidden" name="channel" value="{{ch.id}}">
-        <label class="field">Choose topic
-          <select name="topic" required style="max-width:none;width:100%">
-            <option value="" disabled selected>Select from {{stats.topics}} topics...</option>
-            {% for key,title in topics %}<option value="{{key}}">{{title}}</option>{% endfor %}
-          </select>
-        </label>
-        <div class="row" style="margin-top:12px">
-          <label class="chk"><input type="checkbox" name="upload" checked title="YouTube par upload, aur Facebook/TikTok par bhi agar Connections mein auto ON hai"> Upload &amp; post</label>
-          <button class="pink" type="submit">Create One Long</button>
-        </div>
-      </form>
-
-      <div class="row" style="margin-top:14px">
-        <form method="post" action="/long-auto" class="row">
-          <input type="hidden" name="channel" value="{{ch.id}}">
-          <label class="chk"><input type="checkbox" name="upload" checked title="YouTube par upload, aur Facebook/TikTok par bhi agar Connections mein auto ON hai"> Upload &amp; post</label>
-          <button class="green" type="submit">Auto Long</button>
-        </form>
-        <form method="post" action="/long-batch" class="row">
-          <input type="hidden" name="channel" value="{{ch.id}}">
-          <input type="number" name="count" value="2" min="1" max="20" style="width:70px" title="long videos">
-          <label class="chk"><input type="checkbox" name="upload" checked title="YouTube par upload, aur Facebook/TikTok par bhi agar Connections mein auto ON hai"> Upload &amp; post</label>
-          <button class="ghost" type="submit">Create Batch</button>
-        </form>
-        <form method="post" action="/retry">
-          <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="content_type" value="long">
-          <button class="ghost" type="submit">Retry Long</button>
-        </form>
-      </div>
-
-      <div style="margin:16px 0;border-top:1px solid var(--line)"></div>
-      <form method="post" action="/long-custom">
-        <input type="hidden" name="channel" value="{{ch.id}}">
-        <label class="field">New long-video topic
-          <input type="text" name="prompt" placeholder="e.g. A complete story about a brave little lion" required>
-        </label>
-        <div class="row" style="margin-top:12px">
-          <label class="chk"><input type="checkbox" name="upload" checked title="YouTube par upload, aur Facebook/TikTok par bhi agar Connections mein auto ON hai"> Upload &amp; post</label>
-          <button class="pink" type="submit">Create From My Topic</button>
-        </div>
-      </form>
-      <div class="action-note">Create as many long videos as needed for {{ch.name}}. <b>Upload &amp; post</b> off = video sirf dashboard mein rehti hai; on = banne ke foran baad YouTube par, aur Facebook/TikTok par bhi agar Connections mein un ka auto ON hai.</div>
-    </div>
-
-    <details class="card action-card buffer full advanced-card">
-      <summary>Offline Buffer <span class="scope">{{ch.name}} only</span></summary><div class="advanced-body">
-      <form method="post" action="/offline-buffer" onsubmit="return confirm('Prepare this offline buffer for {{ch.name}} only? Keep the PC online until it finishes.')">
-        <input type="hidden" name="channel" value="{{ch.id}}">
-        <div class="row">
-          <label class="field" style="max-width:130px">Days offline (1-14)
-            <input type="number" name="days" value="3" min="1" max="14">
-          </label>
-          <label class="field">Video type
-            <select name="content_mode" style="max-width:none;width:100%">
-              <option value="both" selected>Shorts + Long videos</option>
-              <option value="long">Long videos only</option>
-              <option value="short">Shorts only</option>
-            </select>
-          </label>
-        </div>
-        <label class="field" style="margin-top:12px">Optional content guideline
-          <input type="text" name="guideline" placeholder="e.g. Focus on animal stories and do not repeat topics">
-        </label>
-        <button class="green" type="submit" style="margin-top:12px">Prepare {{ch.name}} Offline Buffer</button>
-      </form>
-      <div class="action-note">Only {{ch.name}} videos are prepared. Keep this PC online until the job finishes; afterward YouTube publishes the private queue automatically every 3 hours.</div>
-      </div>
-    </details>
-
-    <details class="card action-card custom full advanced-card">
-      <summary>Custom Short <span class="scope">{{ch.name}} only</span></summary><div class="advanced-body">
-      <form method="post" action="/custom" class="row">
-        <input type="hidden" name="channel" value="{{ch.id}}">
-        <input type="text" name="prompt" placeholder="Type your short-video idea..." required style="flex:1;min-width:260px">
-        <select name="scenes" style="max-width:200px" title="Lambai: har scene ek jumla (~6-7 second)"><option value="5">~30 sec (5 scenes)</option><option value="6" selected>~40 sec (6 scenes)</option><option value="8">~1 min (8 scenes)</option><option value="12">~1.5 min (12 scenes)</option></select>
-        <label class="chk" title="YouTube par upload, aur Facebook/TikTok par bhi agar Connections mein auto ON hai"><input type="checkbox" name="upload" checked> Upload &amp; post</label>
-        <button type="submit">Create Custom Short</button>
-      </form>
-      </div>
-    </details>
-  </div>
-
-  <div class="row" style="justify-content:space-between;margin-top:18px">
-    <h2 style="margin:0">Live Creation Status</h2>
-    <span class="scope">{{ch.name}} only</span>
-  </div>
-  <div class="card jobs-box" data-job-scope="{{ch.id}}" style="margin-top:12px">
-    <div class="muted jobs-empty">No creation jobs yet.</div>
-  </div>
-
-  </section>
-  <section class="dash-section" id="section-system">
-  <div class="section-head"><h2>System &amp; Storage</h2><div class="muted">Images, API limits, backup and background jobs</div></div>
-  <div class="card" style="margin-bottom:18px">
-    <form method="post" action="/automation" class="row" style="justify-content:space-between;align-items:center;gap:12px">
-      <input type="hidden" name="channel" value="{{ch.id}}">
-      <div><strong>This PC's automation: {% if automation_on %}<span style="color:var(--ok)">ON</span>{% else %}<span style="color:var(--warn)">OFF</span>{% endif %}</strong>
-        <div class="hint">ON: while this dashboard is open it makes any of today's missing videos and uploads them. OFF: only the daily GitHub run does that; every button here still works. Keep it OFF while GitHub runs the channels, or both upload and share the same quota.</div></div>
-      <input type="hidden" name="on" value="{{'0' if automation_on else '1'}}">
-      <button class="{{'ghost' if automation_on else 'green'}} sm" type="submit">{{'Switch OFF' if automation_on else 'Switch ON'}}</button>
-    </form>
-  </div>
-
-  {% if assets %}
-  <h2>🖼 Asset Coverage</h2>
-  <div class="card">
-    <div class="row" style="justify-content:space-between">
-      <div>Images ready: <strong>{{assets.existing}}</strong> / {{assets.total}} &nbsp; Missing: <strong style="color:var(--warn)">{{assets.missing}}</strong></div>
-    </div>
-    <div class="bar"><i style="width:{{ (100*assets.existing/assets.total)|round(0,'floor') if assets.total else 0 }}%"></i></div>
-    <div class="row" style="margin-top:8px">
-      <form method="post" action="/asset-missing" class="row"><input type="hidden" name="channel" value="{{ch.id}}"><input type="number" name="count" value="10" min="1" max="50" style="width:76px"><button class="ghost sm" type="submit">Generate missing (AI/free)</button></form>
-      <form method="post" action="/asset-upgrade" class="row"><input type="hidden" name="channel" value="{{ch.id}}"><input type="number" name="count" value="30" min="1" max="200" style="width:76px"><button class="green sm" type="submit">⬆ Upgrade low-quality images</button></form>
-    </div>
-  </div>
-  {% endif %}
-
-  <h2>API &amp; Quota Center</h2>
-  <div class="card">
-    <div class="row">
-      <span class="chip">YouTube: {{'paused' if api.youtube_pause else 'ready'}}</span>
-      <span class="chip">Gemini: {{'ready' if api.gemini else 'not configured'}}</span>
-      <span class="chip">OpenAI: {{'ready' if api.openai else 'not configured'}}</span>
-      <span class="chip">Pollinations: {{'ready' if api.pollinations else 'off'}}</span>
-      <span class="chip">Openverse: ready</span><span class="chip">Wikimedia: ready</span><span class="chip">Notifications: {{'ready' if api.notifications else 'optional setup'}}</span> <a class="chip" href="/guardian" target="_blank">Channel Guardian &#8599;</a> <a class="chip" href="/qa" target="_blank">Video QA &#8599;</a>
-    </div>
-    <div class="hint" style="margin-top:12px">Paid OpenAI images today: <strong>{{api.openai_images_used}} / {{api.openai_images_limit}}</strong>. When OpenAI billing/quota is unavailable, the next free source is selected automatically.</div>
-    <div class="row" style="margin-top:10px"><strong>Image fallback order:</strong><span class="chip">1. OpenAI</span><span class="chip">2. Openverse (free)</span><span class="chip">3. Wikimedia (free)</span><span class="chip">Kids cartoon fallback: Pollinations</span></div>
-    <div class="card" style="margin-top:12px;padding:14px">
-      <div class="row" style="justify-content:space-between"><div><strong>Free AI images</strong> <span class="chip">{{'key connected' if api.pollinations_key else 'limited without key'}}</span><div class="hint">Add a free Pollinations key to reduce anonymous HTTP 429 errors. No text-board placeholder is used when a real image cannot be found.</div></div><a href="https://enter.pollinations.ai" target="_blank"><button class="ghost sm" type="button">Get Free Key</button></a></div>
-      <form method="post" action="/pollinations-key" class="row" style="margin-top:10px"><input type="hidden" name="channel" value="{{ch.id}}"><input type="password" name="api_key" placeholder="{{'Key saved - paste a new key to replace' if api.pollinations_key else 'Paste pk_ or sk_ key'}}" style="flex:1;min-width:240px"><button class="green sm" type="submit">Save Image Key</button></form>
-    </div>
-    <div class="card" style="margin-top:12px;padding:14px">
-      <div class="row" style="justify-content:space-between">
-        <div><strong>Thumbnails</strong>
-          <span class="chip">{{'custom thumbnails ON' if api.thumbnails_allowed else 'blocked by YouTube'}}</span>
-          <span class="chip">{{'Pexels connected (free)' if api.pexels_key else 'Pexels key not set'}}</span>
-          <div class="hint">Every new video gets its own 16:9 thumbnail about its topic, with the title on it. Free Pexels stock photos are used first, then AI.
-          {% if not api.thumbnails_allowed %}YouTube refused custom thumbnails for {{ch.name}} — verify that channel at <a href="https://youtube.com/verify" target="_blank">youtube.com/verify</a>, then press "Thumbnails Are Verified".{% endif %}</div>
-        </div>
-      </div>
-      <div class="row" style="margin-top:10px">
-        <form method="post" action="/fix-thumbnails"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="limit" value="10"><button class="green sm" type="submit">🖼 Fix Thumbnails On YouTube (10)</button></form>
-        {% if not api.thumbnails_allowed %}<form method="post" action="/enable-thumbnails"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">✅ Thumbnails Are Verified</button></form>{% endif %}
-        <a href="https://www.pexels.com/api/" target="_blank"><button class="ghost sm" type="button">Get Free Pexels Key</button></a>
-      </div>
-      <form method="post" action="/pexels-key" class="row" style="margin-top:10px"><input type="hidden" name="channel" value="{{ch.id}}"><input type="password" name="api_key" placeholder="{{'Key saved - paste a new key to replace' if api.pexels_key else 'Paste your free Pexels API key'}}" style="flex:1;min-width:240px"><button class="green sm" type="submit">Save Pexels Key</button></form>
-    </div>
-    {% if api.youtube_pause %}<div class="hint">YouTube retry after: {{api.youtube_pause[1]}}</div>{% endif %}
-  </div>
-
-  <h2>💾 Storage (keep the app small)</h2>
-  <div class="card">
-    <div class="row" style="justify-content:space-between">
-      <div class="muted">Local: <strong>runs {{storage.runs_mb}} MB</strong> + <strong>assets {{storage.assets_mb}} MB</strong>
-        &nbsp;•&nbsp; Google Drive: {% if storage.drive %}<span style="color:var(--ok)">● connected</span>{% else %}<span style="color:var(--warn)">● not connected</span>{% endif %}</div>
-      <div class="row">
-        <form method="post" action="/drive-connect"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">🔗 Connect Google Drive</button></form>
-        <form method="post" action="/drive-backup" onsubmit="return confirm('Upload local videos to Drive and delete the local copies?')"><input type="hidden" name="channel" value="{{ch.id}}"><button class="green sm" type="submit">☁ Backup videos to Drive &amp; free space</button></form>
-      </div>
-    </div>
-    <div class="hint">Final videos move to your Drive folder and the local copies are removed, so the app stays small. Connect Drive once first.</div>
-  </div>
-
-  <h2>⚙️ Jobs</h2>
-  <div class="card jobs-box" data-job-scope="all"><div class="muted jobs-empty">No jobs yet.</div></div>
-
-  </section>
-  <section class="dash-section" id="section-library">
-  <div class="section-head"><h2>Video Library</h2><div class="muted">Preview, upload, retry or remove generated videos</div></div>
-
-  <div class="row" style="justify-content:space-between;margin-top:22px">
-    <h2 style="margin:0">Videos: {{ch.name}}</h2>
-    <div class="row">
-      {% if accounts|length > 1 %}
-      <select onchange="location.href=this.value" title="Show videos of one YouTube channel">
-        <option value="/?channel={{ch.id}}&amp;type={{selected_type}}&amp;view={{selected_view}}&amp;account=all" {{'selected' if selected_account=='all' else ''}}>All YouTube channels</option>
-        {% for a in accounts %}<option value="/?channel={{ch.id}}&amp;type={{selected_type}}&amp;view={{selected_view}}&amp;account={{a.id}}" {{'selected' if selected_account==a.id else ''}}>{{a.name}}</option>{% endfor %}
-      </select>
-      {% endif %}
-      <a class="tab {{'active' if selected_view=='all' and selected_type=='all' else ''}}" href="/?channel={{ch.id}}&amp;type=all&amp;view=all&amp;account={{selected_account}}">All</a>
-      <a class="tab {{'active' if selected_view=='unuploaded' else ''}}" href="/?channel={{ch.id}}&amp;type=all&amp;view=unuploaded&amp;account={{selected_account}}">Unuploaded ({{upload_queue.unuploaded_count}})</a>
-      <a class="tab {{'active' if selected_view=='all' and selected_type=='short' else ''}}" href="/?channel={{ch.id}}&amp;type=short&amp;view=all&amp;account={{selected_account}}">Shorts</a>
-      <a class="tab {{'active' if selected_view=='all' and selected_type=='long' else ''}}" href="/?channel={{ch.id}}&amp;type=long&amp;view=all&amp;account={{selected_account}}">Long Videos</a>
-    </div>
-  </div>
-  <div class="grid vids" id="video-grid" style="margin-top:12px">
-    {% for v in videos %}
-    {% set vs=social_uploads.get(v['id'], {}) %}
-    <div class="card vid" data-video-card="{{v['id']}}">
-      {% if v['drive_url'] %}
-        <div class="card" style="text-align:center;padding:28px"><a href="{{v['drive_url']}}" target="_blank">☁ On Google Drive ↗</a></div>
-      {% elif v['video_path'] %}<video controls preload="none"{% if thumb_checks.get(v['id']) and thumb_checks.get(v['id']).kb %} poster="/media?path={{v['thumbnail_path']|urlencode}}"{% endif %} src="/media?path={{v['video_path']|urlencode}}"></video>{% endif %}
-      <div class="ptimes">
-        {% for p in timelines.get(v['id'], []) %}
-        <div class="pt"><div class="pt-name"><span class="pt-ic">{{p.icon}}</span>{% if p.link %}<a href="{{p.link}}" target="_blank">{{p.name}} ↗</a>{% else %}{{p.name}}{% endif %}</div>
-          {% for s in p.steps %}<div class="pt-step {{s.state}}"><span class="dot"></span>{{s.text}}{% if s.when %} <b>{{s.when|localdt}}</b>{% endif %}</div>{% endfor %}
-        </div>
-        {% endfor %}
-      </div>
-      {% set tc=thumb_checks.get(v['id']) %}
-      <div class="thumb-check {{'ok' if tc and tc.ok else 'bad'}}">
-        {% if v['thumbnail_path'] and tc and tc.kb %}<a href="/media?path={{v['thumbnail_path']|urlencode}}" target="_blank"><img src="/media?path={{v['thumbnail_path']|urlencode}}" alt="Thumbnail" loading="lazy"></a>{% endif %}
-        <div class="thumb-verdict">{% if tc and tc.ok %}✓ Thumbnail verified · {{tc.width}}×{{tc.height}} · {{tc.kb}} KB{% else %}✗ Thumbnail not ready: {{tc.summary if tc else 'no thumbnail'}}{% if thumb_required and not v['video_url'] %} · upload is on hold{% endif %}{% endif %}</div>
-      </div>
-      <div class="t">{{v['title']}} <span class="chip">{{v['content_type']}}</span>{% if accounts|length > 1 %} <span class="chip">{{v['account']}}</span>{% endif %}</div>
-      <div class="hint">Created: {{v['created_at']|localdt}}</div>
-      <div class="row" style="justify-content:space-between;margin:2px 0 8px">
-        <span class="st {{v['status']}}" data-video-status="{{v['id']}}">{{v['status']}}</span>
-        {% if v['video_url'] %}<a href="{{v['video_url']}}" target="_blank">YouTube ↗</a>{% endif %}
-      </div>
-      <div class="upload-meter" data-video-progress="{{v['id']}}" style="display:{{'block' if v['status']=='uploading' else 'none'}};margin:8px 0">
-        <div class="row" style="justify-content:space-between"><span class="hint">Uploading to YouTube</span><strong class="upload-percent">{{v['upload_progress']}}%</strong></div>
-        <div class="bar" style="margin-top:5px"><i style="width:{{v['upload_progress']}}%"></i></div>
-      </div>
-      {% if upload_pause and not v['video_url'] and v['status'] in ('rendered','upload_failed','daily_upload_pending') %}
-      <div style="margin:8px 0;padding:9px 10px;border:1px solid #705b20;border-radius:9px;background:#302912">
-        <div class="row" style="justify-content:space-between"><span class="hint">Waiting for YouTube quota reset</span><strong>0%</strong></div>
-        <div class="bar" style="margin-top:5px"><i style="width:0%"></i></div>
-        <div class="hint">Automatic retry: {{upload_pause[1]|localdt}}. Video creation continues while uploads wait.</div>
-      </div>
-      {% endif %}
-      {% if v['status']=='daily_upload_pending' %}<div class="hint" style="margin:6px 0;color:#9fc4ff"><strong>Daily direct upload:</strong> {% if upload_pause %}YouTube quota paused. Automatic retry: {{upload_pause[1]|localdt}}.{% else %}Ready; automatic upload retry will start shortly.{% endif %}</div>{% endif %}      {% if vs %}<div class="social-state">{% for platform,item in vs.items() %}<span class="chip {{item.status}}">{{ {'facebook': 'Facebook', 'tiktok': 'TikTok'}.get(platform, platform|title) }}: {{ {'submitted': '✅ posted', 'failed': '❌ failed', 'uploading': '⏳ uploading'}.get(item.status, item.status) }}</span>{% if item.post_url %}<a href="{{item.post_url}}" target="_blank">Open</a>{% endif %}{% endfor %}</div>{% endif %}      {% if v['status']=='scheduled' and v['publish_at'] %}<div class="hint"><strong>Goes public on YouTube:</strong> {{v['publish_at']|localdt}}</div>{% endif %}
-      <div class="row">
-        <a href="/media?path={{v['video_path']|urlencode}}" download><button class="ghost sm" type="button">Download</button></a>
-        {% if upload_pause and not v['video_url'] and v['status'] in ('rendered','upload_failed','daily_upload_pending') %}<button class="ghost sm" type="button" disabled>Waiting for YouTube quota</button>{% elif v['status']=='daily_upload_pending' %}<form method="post" action="/upload-now"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><input type="hidden" name="type" value="{{selected_type}}"><button class="green sm" type="submit">Upload Now</button></form>{% elif v['status'] in ('awaiting_approval','rendered','upload_failed') %}<form method="post" action="/upload-now"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><input type="hidden" name="type" value="{{selected_type}}"><button class="green sm" type="submit">Upload to YouTube</button></form>{% elif v['status']=='thumbnail_pending' %}<form method="post" action="/upload-one"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><button class="green sm" type="submit">Retry Thumbnail</button></form>{% endif %}
-        {% if v['status'] in ('quality_failed','awaiting_approval','rendered','thumbnail_pending','uploaded','scheduled') %}<form method="post" action="/regenerate-one"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><button class="ghost sm" type="submit">Regenerate</button></form>{% endif %}<a class="ghost sm" href="/qa/{{v['id']}}" target="_blank" style="text-decoration:none">QA</a>
-        {% if social.facebook.configured and not (vs.get('facebook') and vs.get('facebook').status=='submitted') %}<form method="post" action="/social-upload"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><input type="hidden" name="platform" value="facebook"><input type="hidden" name="type" value="{{selected_type}}"><input type="hidden" name="view" value="{{selected_view}}"><button class="ghost sm" type="submit">Share Facebook</button></form>{% endif %}
-        {% if social.tiktok.configured and not (vs.get('tiktok') and vs.get('tiktok').status=='submitted') %}<form method="post" action="/social-upload" onsubmit="return confirm('Send this video to TikTok? Direct Post mode confirms your consent for this upload.')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><input type="hidden" name="platform" value="tiktok"><input type="hidden" name="consent" value="on"><input type="hidden" name="type" value="{{selected_type}}"><input type="hidden" name="view" value="{{selected_view}}"><button class="ghost sm" type="submit">Send TikTok</button></form>{% endif %}        <form method="post" action="/delete-one" onsubmit="return confirm('Delete this video?')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><button class="red sm" type="submit">Delete</button></form>
-      </div>
-      {% if v['error'] %}<div class="err">{% if 'quotaexceeded' in v['error']|lower %}YouTube daily quota is finished. The video is already online; its thumbnail will retry after quota reset.{% else %}{{v['error'][:180]}}{% endif %}</div>{% endif %}
-    </div>
-    {% else %}<div class="muted">No videos yet for {{ch.name}}.</div>{% endfor %}
-  </div>
-  </section>
-
-  <style>
-    .st-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
-    .st-card{background:#141a2e;border:1px solid var(--line);border-radius:12px;padding:12px}
-    .st-row{display:flex;gap:12px;align-items:center;padding:10px 0;border-top:1px solid var(--line)}
-    .st-row img{border-radius:6px;flex:0 0 auto}
-    .st-badge{display:inline-block;font-size:12px;padding:3px 9px;border-radius:999px;background:#1d2440;white-space:nowrap}
-    .st-badge.weak,.st-badge.frame,.st-badge.wrong,.st-badge.worse{background:#3a1515;color:#ff9b9b}
-    .st-badge.shelf_frame,.st-badge.measuring{background:#3a2f12;color:var(--warn)}
-    .st-badge.good,.st-badge.better,.st-badge.ok{background:#123a1f;color:var(--ok)}
-    .st-big{font-size:42px;font-weight:800;line-height:1}
-    .st-steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-top:12px}
-    .st-step{background:#101527;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
-    .st-step b{display:block;margin-bottom:4px}
-    details.st-more>summary{cursor:pointer;color:var(--muted);margin-top:10px}
-  </style>
-
-  {# ============================================================ SEO EXPERT #}
-  <section class="dash-section" id="section-seo">
-  <div class="section-head"><h2>SEO Expert</h2><div class="muted">Kaun si video kamzor hai, kya badalna hai, ek click mein</div></div>
-
-  <div class="card" style="margin-bottom:14px">
-    <div class="row" style="justify-content:space-between;align-items:flex-start;gap:16px">
-      <div class="row" style="gap:16px;align-items:center">
-        {% set a = studio.audit.result if studio.audit else {} %}
-        <div class="st-big" style="color:{{ 'var(--ok)' if (a.score or 0) >= 70 else 'var(--warn)' }}">{{ a.score or '–' }}<span class="muted" style="font-size:15px">/100</span></div>
-        <div><b>Channel SEO score</b>
-          <div class="hint">{% if studio.audit %}{{studio.audit.created_at[:10]}} · {{ a.videos_seen }} videos · {{ 'Analytics ke sath' if (a.data_used or {}).analytics else 'Analytics ke baghair' }}{% else %}Abhi audit nahi hua{% endif %}</div></div>
-      </div>
-      <div class="row" style="gap:8px">
-        <form method="post" action="/studio/seo-audit"><input type="hidden" name="channel" value="{{ch.id}}"><button class="green sm" type="submit">{{ 'Audit dobara' if studio.audit else 'Audit chalao' }}</button></form>
-        <form method="post" action="/studio/autopilot-run"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">🤖 Autopilot abhi</button></form>
-        {% if not studio.analytics_on %}<form method="post" action="/analytics-connect"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Connect Analytics</button></form>{% endif %}
-      </div>
-    </div>
-    {% if a.problems %}
-    <div style="margin-top:14px"><b>3 kaam jo abhi karne hain</b></div>
-    <div class="st-steps">{% for p in a.problems[:3] %}
-      <div class="st-step"><b>{{loop.index}}. {{p.issue}}</b><div>{{p.fix}}</div></div>{% endfor %}</div>
-    {% endif %}
-    {% if a.topics %}
-    <div style="margin-top:14px"><b>Agle topics</b> <span class="hint">SEO Expert ke {{a.topics|length}} naye topics <a href="#topics" onclick="showSection('topics');return false;"><b>💡 New Topics</b></a> tab mein hain; wahan se line mein daalein.</span></div>
-    {% endif %}
-    {% if a %}
-    <details class="st-more"><summary>Poori report (sab masle, keywords, formulas, istemaal hua data)</summary>
-      <p>{{a.summary}}</p>
-      {% if a.problems %}<table style="width:100%;border-collapse:collapse;margin:6px 0 12px">{% for p in a.problems %}<tr style="border-top:1px solid var(--line);vertical-align:top"><td style="width:28%"><b>{{p.issue}}</b></td><td class="muted" style="width:36%">{{p.why}}</td><td>{{p.fix}}</td></tr>{% endfor %}</table>{% endif %}
-      {% if a.keywords %}<b>Keywords</b><div class="row" style="gap:6px;margin:6px 0 12px;flex-wrap:wrap">{% for k in a.keywords %}<span class="chip" title="{{k.intent}}">{{k.term}}</span>{% endfor %}</div>{% endif %}
-      {% if a.title_formulas %}<b>Title formulas</b><ul>{% for f in a.title_formulas %}<li>{{f}}</li>{% endfor %}</ul>{% endif %}
-      {% set du = a.data_used or {} %}{% if du.search_terms %}<b>Log ye search kar ke aaye:</b> {% for t in du.search_terms %}<span class="chip">{{t[0]}} · {{t[1]}}</span> {% endfor %}{% endif %}
-    </details>{% endif %}
-  </div>
-
-
-  <div class="card" style="margin-bottom:14px" id="seo-log">
-    <div class="row" style="justify-content:space-between;gap:12px"><div><b>🤖 SEO Expert ne kya kiya</b>
-      <div class="hint">{{seo_log.source}} ka record{% if seo_log.fetched %} · {{seo_log.fetched}}{% endif %}. Har tabdeeli ke 7 din baad views/din pehle aur baad mein naape jate hain.</div></div>
-      <div class="row" style="gap:6px;flex-wrap:wrap">
-        <span class="st-badge better">⬆ behtar {{seo_log.better or 0}}</span><span class="st-badge">= barabar {{seo_log.same or 0}}</span>
-        <span class="st-badge weak">⬇ kam {{seo_log.worse or 0}}</span><span class="st-badge measuring">⏳ naap rahe {{seo_log.waiting or 0}}</span></div></div>
-    {% for d in seo_log.days %}
-    <div style="margin-top:12px"><b>{{d.day}}</b></div>
-    {% for it in d['items'] %}
-    <div class="st-row" style="align-items:flex-start">
-      {% if it.video_id and it.kind in ('seo','thumbnail','cleanup') %}<a href="https://www.youtube.com/watch?v={{it.video_id}}" target="_blank"><img src="https://i.ytimg.com/vi/{{it.video_id}}/mqdefault.jpg" width="96" height="54" loading="lazy" style="border-radius:6px"></a>{% else %}<span style="font-size:22px;width:96px;text-align:center">{{it.icon}}</span>{% endif %}
-      <div style="flex:1;min-width:0"><b>{{it.icon}} {{it.label}}</b>
-        {% if it.kind == 'seo' and it.change %}<div style="font-size:13px"><span class="muted"><s>{{it.change.old_title}}</s></span><br>➜ <b>{{it.change.new_title}}</b></div>
-          <div class="hint">Badla: {{it.change.fields.replace(',', ', ')}} · us waqt {{it.change.views_at_apply}} views, {{ '%.2f'|format(it.change.before_per_day or 0) }}/din</div>
-          {% if it.change.result %}<div style="font-size:12px;color:{{ 'var(--ok)' if it.change.result == 'better' else ('var(--warn)' if it.change.result == 'worse' else 'inherit') }}">7 din baad: {{ '%.2f'|format(it.change.after_per_day or 0) }}/din · {{ {'better':'⬆ behtar','worse':'⬇ kam','same':'= barabar'}.get(it.change.result, it.change.result) }}</div>{% else %}<div class="hint">⏳ Nateeja {{ it.at[:10] }} se 7 din baad</div>{% endif %}
-        {% else %}<div style="font-size:13px">{{it.title}}</div><div class="hint">{{it.result}}</div>{% endif %}
-      </div>
-      <span class="muted" style="font-size:12px">{{it.at[11:16]}} UTC</span>
-    </div>{% endfor %}
-    {% else %}<div class="muted" style="margin-top:8px">Abhi koi kaam record nahi hua (GitHub ka haal load ho raha ho to thodi der baad dekhein).</div>{% endfor %}
-  </div>
-  <div class="card" style="margin-bottom:14px">
-    <div class="row" style="justify-content:space-between"><b>Videos ({{studio.rows|length}})</b>
-      <form method="post" action="/studio/load-videos"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="anchor" value="seo"><button class="ghost sm" type="submit">↻</button></form></div>
-    {% if studio.error %}<div class="hint" style="color:var(--warn)">{{studio.error}}</div>{% endif %}
-    {% for v in studio.rows %}
-    <div class="st-row">
-      <img src="https://i.ytimg.com/vi/{{v.id}}/mqdefault.jpg" width="112" height="63" loading="lazy">
-      <div style="flex:1;min-width:0"><a href="https://www.youtube.com/watch?v={{v.id}}" target="_blank" style="color:inherit"><b>{{v.title}}</b></a>
-        <div class="muted" style="font-size:12px">{{ 'Short' if v.short else 'Long' }} · {{v.views}} views · {{v.pace}}/din · {{v.age}} din purani</div></div>
-      <span class="st-badge {{v.state}}">{{v.state_label}}</span>
-      <div class="row" style="gap:6px">
-        <a href="/?channel={{ch.id}}&vid={{v.id}}#seo"><button class="ghost sm" type="button">Dekho</button></a>
-        {% if v.state == 'weak' %}<span class="hint" style="font-size:12px">🤖 Autopilot khud theek karega</span>{% endif %}
-        {% if v.privacy == 'public' and v.state != 'measuring' %}<form method="post" action="/studio/seo-auto" onsubmit="return confirm('Abhi naya title, tags aur description YouTube par lagayein?')" title="Intezar nahi karna? Abhi optimize karo"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="vid" value="{{v.id}}"><button class="ghost sm" type="submit" style="font-size:11px;padding:3px 8px">abhi</button></form>{% endif %}
-      </div>
-    </div>{% else %}<div class="muted">Videos load nahi huin.</div>{% endfor %}
-  </div>
-
-  {% if studio.selected %}{% set v = studio.selected %}
-  <div class="card" style="margin-bottom:14px" id="seo-detail">
-    <form method="post" action="/studio/seo-video" class="row" style="justify-content:space-between">
-      <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="vid" value="{{v.id}}">
-      <div><b>{{v.title}}</b><div class="muted">Pehle dekh kar khud chunna ho to yahan</div></div>
-      <button class="ghost sm" type="submit">{{ 'Dobara likho' if studio.seo_video else 'Suggestions likho' }}</button>
-    </form>
-    {% if studio.seo_video %}{% set r = studio.seo_video.result %}
-    {% if r.why %}<div class="hint" style="margin:10px 0">{{r.why}}</div>{% endif %}
-    <form method="post" action="/studio/seo-apply" onsubmit="return confirm('Ye badlaav YouTube par lagayein?')">
-      <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="vid" value="{{v.id}}">
-      <label class="row" style="gap:6px;margin-top:8px"><input type="checkbox" name="apply" value="title" checked> <b>Title</b></label>
-      {% for t in r.titles %}<label class="row" style="gap:6px;margin-left:20px"><input type="radio" name="title" value="{{t}}" {{ 'checked' if loop.index0 == r.best }}> {{t}}</label>{% endfor %}
-      <label class="row" style="gap:6px;margin-top:10px"><input type="checkbox" name="apply" value="tags" checked> <b>Tags</b></label>
-      <input name="tags" value="{{r.tags|join(', ')}}" style="width:100%">
-      <label class="row" style="gap:6px;margin-top:10px"><input type="checkbox" name="apply" value="description"> <b>Description</b></label>
-      <textarea name="description" rows="7" style="width:100%">{{r.description}}</textarea>
-      <button class="green sm" type="submit" style="margin-top:8px">Apply on YouTube</button>
-    </form>{% endif %}
-  </div>{% endif %}
-
-  <details class="card st-more" style="margin-bottom:14px"><summary><b>Kya badla aur nateeja</b> ({{studio.changes|length}} badlaav · autopilot log)</summary>
-    <form method="post" action="/studio/seo-measure" style="margin:8px 0"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Nateeje check karo</button></form>
-    {% for c in studio.changes %}
-    <div class="st-row"><span class="st-badge {{c.result or 'measuring'}}">{{ {'better':'⬆ behtar','worse':'⬇ kam','same':'≈ same'}.get(c.result, '⏳ 7 din') }}</span>
-      <div style="flex:1"><b>{{(c.new_title or c.video_id)[:70]}}</b><div class="muted" style="font-size:12px">{{c.applied_at[:10]}} · {{c.fields}} · pehle {{ '%.1f'|format(c.before_per_day) if c.before_per_day is not none else '-' }}/din → baad {{ '%.1f'|format(c.after_per_day) if c.after_per_day is not none else '…' }}/din</div></div></div>
-    {% endfor %}
-    {% for l in studio.autopilot.log[:15] %}<div class="muted" style="font-size:12px;padding:3px 0">🤖 {{l.at[:16].replace('T',' ')}} · {{l.kind}} · {{l.title[:50]}} · {{l.result[:90]}}</div>{% endfor %}
-  </details>
-  </section>
-
-  {# ============================================================ THUMBNAIL STUDIO #}
-  <section class="dash-section" id="section-thumbs">
-  <div class="section-head"><h2>Thumbnail Studio</h2><div class="muted">Har video ka thumbnail check, ghalat ho to khud theek ({{studio.style or 'no style'}} style)</div></div>
-  {% set bad = studio.health|selectattr('problem')|list %}
-  <div class="card" style="margin-bottom:14px">
-    <div class="row" style="justify-content:space-between;gap:12px">
-      <div><span class="st-big" style="color:{{ 'var(--ok)' if not bad else 'var(--warn)' }}">{{ bad|length }}</span> <b>thumbnail theek karne hain</b>
-        <div class="hint">{% if studio.health %}{{ studio.health|length }} videos check huin · {{ (studio.health|map(attribute='checked_at')|max)[:16].replace('T',' ') }}{% else %}Abhi check nahi hua{% endif %} · 🤖 Guardian har ~2 ghante khud check karta hai aur saved card wapas lagata hai; naya design autopilot roz khud banata hai. Aap ko kuch dabana nahi.</div></div>
-      <div class="row" style="gap:8px">
-        <form method="post" action="/studio/thumbs-check"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">🔍 Sab check karo</button></form>
-        <form method="post" action="/studio/thumbs-fix" onsubmit="return confirm('Saare ghalat thumbnails theek karein?')"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit" {{ '' if bad else 'disabled' }}>🛠 Abhi sab theek karo</button></form>
-      </div>
-    </div>
-    <div class="hint" style="margin-top:6px">Theek karna: bot ka save kiya hua card dobara lagta hai; woh na ho to SEO Expert ke title se naya card banta hai (Cloudflare ki 1 tasveer).</div>
-  </div>
-  <div class="card" style="margin-bottom:14px">
-    {% for h in studio.health %}
-    <div class="st-row">
-      <img src="https://i.ytimg.com/vi/{{h.video_id}}/{{ 'sardefault' if h.short else 'mqdefault' }}.jpg" height="{{ 96 if h.short else 63 }}" width="{{ 54 if h.short else 112 }}" style="object-fit:cover" loading="lazy">
-      <div style="flex:1;min-width:0"><b>{{h.title}}</b><div class="muted" style="font-size:12px">{{ 'Short' if h.short else 'Long' }}{% if h.note %} · {{h.note}}{% endif %}</div></div>
-      <span class="st-badge {{h.state}}">{{h.label}}</span>
-      <div class="row" style="gap:6px">
-        {% if h.problem %}<span class="hint" style="font-size:12px">🤖 Khud theek hoga</span>
-        <form method="post" action="/studio/thumbs-fix" title="Intezar nahi karna? Abhi theek karo"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="vid" value="{{h.video_id}}"><button class="ghost sm" type="submit" style="font-size:11px;padding:3px 8px">abhi</button></form>{% endif %}
-        <a href="/?channel={{ch.id}}&vid={{h.video_id}}#thumbs"><button class="ghost sm" type="button">Naya design</button></a>
-      </div>
-    </div>{% else %}<div class="muted">"Sab check karo" dabayein: har video ka thumbnail YouTube se dekha jayega.</div>{% endfor %}
-  </div>
-  {% if studio.selected %}{% set v = studio.selected %}
-  <div class="card" style="margin-bottom:14px">
-    <div class="row" style="gap:14px;align-items:flex-start">
-      <img src="{{v.thumb}}" style="width:{{ '110px' if v.short else '200px' }};border-radius:6px">
-      <form method="post" action="/studio/thumb-design" style="flex:1">
-        <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="vid" value="{{v.id}}">
-        <b>{{v.title}}</b>
-        <input name="direction" placeholder="Design ka idea (optional)" style="width:100%;margin:8px 0">
-        <div class="row"><select name="count"><option>1</option><option selected>2</option><option>3</option></select><button class="green sm" type="submit">Design banao</button></div>
-      </form>
-    </div>
-    {% if studio.variants %}
-    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax({{ '190px' if v.short else '300px' }},1fr));gap:12px;margin-top:12px">
-      {% for d in studio.variants %}
-      <div class="st-card">
-        <img src="/studio/thumb/{{ch.id}}/{{v.id}}/{{d.file}}" style="width:100%;border-radius:6px">
-        <form method="post" action="/studio/thumb-set" onsubmit="return confirm('Ye thumbnail YouTube par lagayein?')" style="margin:6px 0"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="vid" value="{{v.id}}"><input type="hidden" name="file" value="{{d.file}}"><button class="green sm" type="submit" {{ 'disabled' if d.check != 'ok' }}>YouTube par lagao</button></form>
-        {% if studio.editable %}<form method="post" action="/studio/thumb-redraw"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="vid" value="{{v.id}}"><input type="hidden" name="file" value="{{d.file}}">
-          {% for k in studio.editable %}<input name="{{k}}" value="{{d.plan.get(k, '')}}" placeholder="{{k}}" style="width:100%;margin-top:4px">{% endfor %}
-          <button class="ghost sm" type="submit" style="margin-top:4px">Apne alfaaz se dobara</button></form>{% endif %}
-      </div>{% endfor %}
-    </div>{% endif %}
-  </div>{% endif %}
-  </section>
-
-  {# ============================================================ COMPETITORS #}
-  <section class="dash-section" id="section-rivals">
-  <div class="section-head"><h2>Competitors</h2><div class="muted">Jo topic un ke liye chal raha hai, us par hamari behtar aur apni video</div></div>
   <div class="card comp" style="margin-bottom:18px">
     <div class="comp-head">
       <div><strong>Competitors</strong>
@@ -4326,6 +3477,7 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
       {% endfor %}
       <div class="comp-empty hint" style="display:none">No videos match this filter.</div>
     </div>
+    <div class="comp-pager" aria-label="Pages"></div>
     {% elif ch.competitors %}
     <div class="hint" style="margin-top:10px">Not read yet. Press <b>Read them now</b>.</div>
     {% endif %}
@@ -4333,190 +3485,1456 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
   <script>
   (function () {
     var root = document.querySelector('.card.comp'); if (!root) return;
-    var f = {comp: 'all', kind: 'all', state: 'all'};
+    var f = {comp: 'all', kind: 'all', state: 'all'}, page = 1, PER = 8;
     function apply() {
-      var shown = 0;
+      var match = [];
       root.querySelectorAll('.comp-vid').forEach(function (el) {
         var ok = (f.comp === 'all' || el.dataset.comp === f.comp) &&
                  (f.kind === 'all' || el.dataset.kind === f.kind) &&
                  (f.state === 'all' || el.dataset.state === f.state || (f.state === 'next' && el.dataset.state === 'making'));
-        el.style.display = ok ? '' : 'none'; if (ok) shown++;
+        el.style.display = 'none'; if (ok) match.push(el);
       });
-      var empty = root.querySelector('.comp-empty'); if (empty) empty.style.display = shown ? 'none' : '';
+      var pages = Math.max(1, Math.ceil(match.length / PER));
+      if (page > pages) page = pages;
+      match.slice((page - 1) * PER, page * PER).forEach(function (el) { el.style.display = ''; });
+      var empty = root.querySelector('.comp-empty'); if (empty) empty.style.display = match.length ? 'none' : '';
+      var pager = root.querySelector('.comp-pager'), html = '';
+      if (pages > 1) {
+        html += '<button type="button" data-page="' + (page - 1) + '"' + (page === 1 ? ' disabled' : '') + '>‹ Prev</button>';
+        for (var i = 1; i <= pages; i++) html += '<button type="button" data-page="' + i + '" class="' + (i === page ? 'active' : '') + '">' + i + '</button>';
+        html += '<button type="button" data-page="' + (page + 1) + '"' + (page === pages ? ' disabled' : '') + '>Next ›</button>';
+        html += '<span class="hint">' + ((page - 1) * PER + 1) + '–' + Math.min(page * PER, match.length) + ' of ' + match.length + '</span>';
+      }
+      pager.innerHTML = html;
+      pager.querySelectorAll('[data-page]').forEach(function (b) {
+        b.addEventListener('click', function () { page = +b.dataset.page; apply(); root.querySelector('.comp-bar').scrollIntoView({behavior: 'smooth', block: 'start'}); });
+      });
     }
     function bind(attr, key) {
       root.querySelectorAll('[' + attr + ']').forEach(function (b) {
         b.addEventListener('click', function () {
           root.querySelectorAll('[' + attr + ']').forEach(function (x) { x.classList.remove('active'); });
-          b.classList.add('active'); f[key] = b.getAttribute(attr); apply();
+          b.classList.add('active'); f[key] = b.getAttribute(attr); page = 1; apply();
         });
       });
     }
     bind('data-comp-tab', 'comp'); bind('data-comp-kind', 'kind'); bind('data-comp-state', 'state');
+    apply();
   })();
   </script>
+
+  {% if upload_pause %}
+  <div class="flash error"><strong>YouTube uploads are temporarily paused.</strong> Video creation still continues and finished videos appear below; YouTube upload/retry will wait until <strong>{{upload_pause[1]|localdt}}</strong>. Reason: {{upload_pause[0]}}</div>
+  {% endif %}
+
+
+  <div class="card" style="margin-bottom:18px">
+    <div>
+      <strong>YouTube channels for {{ch.name}}</strong>
+      <div class="hint">{{ch.name}} can publish to as many YouTube channels as you like. Each one gets its <b>own topics</b> — the same video is never sent to two of them, so YouTube never sees reused content.</div>
+      {% if api.youtube_project.independent %}
+        <div class="hint" style="color:var(--ok)"><strong>Independent YouTube API project active</strong> for {{ch.name}}.</div>
+      {% else %}
+        <div class="hint" style="color:#ffd27a"><strong>Google quota is shared with:</strong> {{api.youtube_project.shared_with|join(', ')}}. Give an account its own OAuth JSON below for a truly separate quota.</div>
+      {% endif %}
+    </div>
+    <table style="width:100%;margin-top:12px;border-collapse:collapse">
+      <tr style="text-align:left;color:var(--muted);font-size:13px">
+        <th style="padding:6px 8px">Account</th><th style="padding:6px 8px">YouTube channel</th>
+        <th style="padding:6px 8px">Channel Gmail <span class="hint">(YouTube channel)</span></th>
+        <th style="padding:6px 8px">Quota Gmail <span class="hint">(Google Cloud project)</span></th>
+        <th style="padding:6px 8px">Today</th><th style="padding:6px 8px">Status</th><th></th>
+      </tr>
+      {% for a in accounts %}
+      <tr style="border-top:1px solid var(--line)">
+        <td style="padding:8px"><span class="chip">{{a.id}}</span></td>
+        <td style="padding:8px">{{a.name}}</td>
+        <td style="padding:8px">{% if a.email %}<span class="email">{{a.email}}</span>{% elif a.connected %}<span class="hint">not saved — press Reconnect once to show it</span>{% else %}<span class="hint">—</span>{% endif %}</td>
+        <td style="padding:8px">{% if a.project %}<form method="post" action="/project-email" class="row" style="gap:6px;align-items:center;flex-wrap:nowrap"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="project" value="{{a.project}}"><input name="email" type="email" value="{{a.project_email}}" placeholder="project owner's Gmail" style="width:210px;padding:4px 8px;font-size:13px"><button class="ghost sm" type="submit">Save</button></form><div class="hint" style="margin-top:3px">project: {{a.project}}</div>{% else %}<span class="hint">no OAuth JSON found</span>{% endif %}</td>
+        <td style="padding:8px">{{a.used_today}} / {{a.limit}}</td>
+        <td style="padding:8px">{% if a.connected %}<span style="color:var(--ok)">● Connected</span>{% else %}<span style="color:var(--warn)">● Not connected</span>{% endif %}</td>
+        <td style="padding:8px"><div class="row" style="justify-content:flex-end">
+          <form method="post" action="/connect"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="account" value="{{a.id}}"><button class="{{'ghost' if a.connected else 'green'}} sm" type="submit">🔗 {{'Reconnect' if a.connected else 'Connect & verify'}}</button></form>
+          {% if a.connected %}<form method="post" action="/disconnect" onsubmit="return confirm('Disconnect {{a.name}}?')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="account" value="{{a.id}}"><button class="ghost sm" type="submit">Disconnect</button></form>{% endif %}
+          {% if a.id != 'main' %}<form method="post" action="/account-remove" onsubmit="return confirm('Remove {{a.id}} from {{ch.name}}?')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="account" value="{{a.id}}"><button class="red sm" type="submit">Remove</button></form>{% endif %}
+        </div></td>
+      </tr>
+      {% endfor %}
+    </table>
+    <div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line)">
+      <form method="post" action="/account-add" class="row" style="align-items:center;gap:12px">
+        <input type="hidden" name="channel" value="{{ch.id}}">
+        <button class="green" type="submit">➕ Connect another YouTube channel</button>
+        <span class="hint">One click — Google opens, you pick the channel, and it appears in the list above. No names or ids to fill in.</span>
+      </form>
+      <details style="margin-top:10px">
+        <summary class="hint" style="cursor:pointer">Advanced: give this new channel its own upload quota</summary>
+        <form method="post" action="/account-add" class="row" style="margin-top:10px;align-items:flex-end;gap:10px">
+          <input type="hidden" name="channel" value="{{ch.id}}">
+          <label style="flex:0 0 150px">Account id <span class="hint">(optional)</span><input name="account" placeholder="auto" pattern="[a-z0-9][a-z0-9_-]*"></label>
+          <label style="flex:1 1 260px">Own OAuth JSON file <span class="hint">(from a separate Cloud project)</span><input name="client_secret" placeholder="client_secret_{{ch.id}}_ch2.json"></label>
+          <button type="submit">Add &amp; connect</button>
+        </form>
+        <div class="hint" style="margin-top:8px">Accounts sharing one OAuth JSON also share its daily upload quota. Put the JSON file in the app folder first, then type its filename here.</div>
+      </details>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:18px">
+    <form method="post" action="/youtube-project" enctype="multipart/form-data" class="row" id="own-project">
+      <input type="hidden" name="channel" value="{{ch.id}}">
+      <label class="field">Separate Google OAuth JSON for {{ch.name}}
+        <input type="file" name="client_secret_file" accept=".json,application/json" required>
+      </label>
+      <button class="ghost sm" type="submit">Save Separate Project</button>
+      <a href="https://console.cloud.google.com/apis/credentials" target="_blank" class="hint">Open Google Cloud credentials guide ↗</a>
+    </form>
+  </div>
+
+  <div class="grid stats">
+    <div class="card stat"><div class="n">{{stats.topics}}</div><div class="l">Topics</div></div>
+    <div class="card stat"><div class="n">{{stats.videos}}</div><div class="l">Videos</div></div>
+    <div class="card stat"><div class="n">{{stats.uploaded}}</div><div class="l">Uploaded</div></div>
+    <div class="card stat"><div class="n">{{stats.today}}</div><div class="l">Today</div></div>
+  </div>
+
+  </section>
+  <section class="dash-section" id="section-connections">
+  <div class="section-head"><h2>Connections</h2><div class="muted">{{ch.name}}: which accounts are linked and what posts automatically</div></div>
+  {{ connection_cards() }}
+  <div class="hint" style="margin:-6px 0 14px">Changed a setting or login? Click <b>Send to GitHub</b> in Connections &rarr; YouTube, or the daily GitHub run will keep using the old settings.</div>
+  <div class="card">
+    <div class="row" style="justify-content:space-between"><div><strong>Platform settings</strong><div class="hint">Pick a platform above. These settings are for {{ch.name}} only. Keys and tokens stay on this PC and are not shown again.</div></div><span class="scope">{{ch.name}} only</span></div>
+    <div class="platform-tabs">
+      <button type="button" data-platform="youtube" class="active">YouTube</button>
+      <button type="button" data-platform="facebook">Facebook Page</button>
+      <button type="button" data-platform="tiktok">TikTok</button>
+    </div>
+
+    <div class="platform-panel active" id="platform-youtube">
+      <div><strong>YouTube</strong> {% if setup.youtube %}<span class="chip" style="background:rgba(61,220,151,.18);color:var(--ok)">✅ Connected</span>{% else %}<span class="chip" style="color:#ff8a8a">❌ Setup required</span>{% endif %}</div>
+      <div class="tt-group">
+        <h4>Google OAuth (Cloud project)</h4>
+        {% if setup.project %}<div style="color:var(--ok)">✅ {{ch.name}} has its own Google project, so its own upload quota.</div>
+        {% elif api.youtube_project.shared_with %}<div style="color:var(--warn)">⚠️ Project is shared with: {{ api.youtube_project.shared_with|join(', ') }}. The quota is shared too.</div>
+        {% else %}<div style="color:#ff8a8a">❌ Google OAuth JSON not added yet.</div>{% endif %}
+      </div>
+      <div class="tt-group">
+        <h4>YouTube channels that get the videos</h4>
+        {% for a in accounts %}
+        <div class="row" style="justify-content:space-between;padding:6px 0;border-top:1px solid var(--line)">
+          <span>{{ '✅' if a.connected else '❌' }} <b>{{a.name}}</b> <span class="chip">{{a.id}}</span></span>
+          <span class="hint">{{ a.email or '' }} &middot; today {{a.used_today}} / {{a.limit}}</span>
+        </div>
+        {% else %}<div class="hint">No channels.</div>{% endfor %}
+      </div>
+      <div class="row" style="margin-top:12px">
+        <a href="{{social.guides.youtube}}" target="_blank"><button class="ghost sm" type="button">YouTube API guide</button></a>
+      </div>
+      <div style="margin-top:14px">
+  <div class="card setup-card" id="yt-setup" style="margin:0">
+    <strong>Setup for {{ch.name}}</strong>
+    <div class="hint">Three steps. When all three are green, GitHub makes and uploads this channel's videos every day, even with this PC off.</div>
+    <form method="post" action="/channel-slot" class="row slot-row">
+      <input type="hidden" name="channel" value="{{ch.id}}">
+      <span>🕒 Daily video is made at</span>
+      <select name="slot" onchange="this.form.submit()">
+        {% for i, when, count in slot_options %}<option value="{{i}}" {{'selected' if i == slot_now else ''}}>{{when}} · {{count}} channel{{'' if count == 1 else 's'}}</option>{% endfor %}
+      </select>
+      <span class="hint">Up to about 7 channels fit in one time slot.</span>
+    </form>
+    <form method="post" action="/display-timezone" class="row slot-row">
+      <input type="hidden" name="channel" value="{{ch.id}}">
+      <span>🌍 Time zone</span>
+      <select name="tz" onchange="this.form.submit()">
+        {% for value, name in timezones.items() %}<option value="{{value}}" {{'selected' if value == timezone_now else ''}}>{{name}}</option>{% endfor %}
+      </select>
+      <span class="hint">Display only: all times are shown in this zone. Pick each channel's time above.</span>
+    </form>
+    <form method="post" action="/channel-language" class="row slot-row">
+      <input type="hidden" name="channel" value="{{ch.id}}">
+      <span>🗣 Video language</span>
+      <select name="language" onchange="this.form.submit()">
+        {% for code, name in languages.items() %}<option value="{{code}}" {{'selected' if code == (ch.language or 'en') else ''}}>{{name}}</option>{% endfor %}
+      </select>
+      <span class="hint">Urdu: captions and title in Roman Urdu, spoken by a Pakistani Urdu voice.</span>
+    </form>
+    <ol class="setup-steps">
+      <li class="{{'done' if setup.project else ''}}">
+        <b>{{'✅' if setup.project else '1️⃣'}} Own Google Cloud project</b>
+        <span class="hint">{% if setup.project %}This channel has its own upload quota.{% elif setup.project_file %}Shares a project (and its ~6 uploads a day) with: {{api.youtube_project.shared_with|join(', ')}}. Upload the channel owner's OAuth JSON in the box below.{% else %}No OAuth JSON yet. Upload the channel owner's file in the box below.{% endif %}</span>
+      </li>
+      <li class="{{'done' if setup.youtube else ''}}">
+        <b>{{'✅' if setup.youtube else '2️⃣'}} YouTube connected</b>
+        <span class="hint">{% if setup.youtube %}Signed in{% if accounts and accounts[0].email %} with <b class="email">{{accounts[0].email}}</b>. Uploads go to the channel named in the table below.{% else %}. <span style="color:var(--warn)">Which Gmail is not known yet: this login is older than the email feature. Press <b>🔗 Reconnect</b> in the table below once (same Gmail), then <b>Send to GitHub</b>.</span>{% endif %}{% else %}Press "Connect &amp; verify" below and sign in with the Google account that owns the YouTube channel.{% endif %}</span>
+      </li>
+      <li class="{{'done' if setup.github else ''}}">
+        <b>{{'✅' if setup.github else '3️⃣'}} Sent to GitHub</b>
+        <span class="hint">{% if github.login %}Account: <b>{{github.login}}</b>{% if github.email %} (<b class="email">{{github.email}}</b>){% endif %}{% if github.repo %} &middot; repo {{github.repo}}{% endif %}.<br>{% endif %}{% if setup.github %}GitHub has every channel and login from this PC.{% else %}Something changed on this PC (a channel, login or key) that the daily run does not have yet.{% endif %}</span>
+        {% if not setup.github %}<form method="post" action="/github-sync" style="margin-top:6px"><input type="hidden" name="channel" value="{{ch.id}}"><button class="green sm" type="submit">⬆ Send to GitHub</button></form>{% endif %}
+      </li>
+    </ol>
+    <div class="quick-bar">
+      <span class="hint"><b>Quick links</b> (open them in the Incognito window where the channel owner's Gmail is signed in):</span>
+      <div class="row" style="margin-top:8px;gap:8px;align-items:center">
+        <label class="field" style="flex:0 1 330px">Project ID of this channel's Cloud project
+          <input type="text" id="project-id" placeholder="e.g. my-project-123456" value="{{setup.project_id}}" autocomplete="off" spellcheck="false"></label>
+        <span class="hint" id="project-hint">{% if setup.project_id %}Read from the uploaded JSON.{% else %}Paste it after step 1 — every link below then opens straight on that project, no project picking.{% endif %}</span>
+      </div>
+      <ol class="quick-steps">
+        {% for label, url in quick_links %}<li><a href="{{url}}" target="_blank" rel="noopener" data-url="{{url}}" data-base="{{url.split('?')[0]}}" data-first="{{'1' if loop.first else ''}}"><b>{{loop.index}}</b> {{label}} ↗</a> <span class="hint">{{quick_steps[loop.index0][2]}}</span></li>{% endfor %}
+        <li><a href="#own-project"><b>{{quick_links|length + 1}}</b> Upload JSON ↓</a> <span class="hint">Choose the downloaded file → Save Separate Project → Connect &amp; verify → ⬆ Send to GitHub.</span></li>
+      </ol>
+      <button type="button" class="ghost sm" id="copy-links">📋 Copy all links</button>
+      <div class="hint" style="margin-top:10px"><b>For “Branding links”</b> (click to copy): {% for name, value in branding %}{{name}} <code class="cp" title="Click to copy">{{value}}</code>{{ ' · ' if not loop.last else '' }}{% endfor %}</div>
+    </div>
+    <div class="setup-links">
+      <a class="btn-link green" href="/guide?channel={{ch.id}}">📘 Quick guide with screenshots</a>
+      <a class="btn-link ghost" href="/guide?channel={{ch.id}}&mode=full">Full guide (client does part 1)</a>
+    </div>
+    <script>
+    (function () {
+      // Project ID box: rewrites links 2+ to open on that project, remembered per channel.
+      var box = document.getElementById('project-id'), key = 'project-id:{{ch.id}}';
+      if (box) {
+        try { if (!box.value) box.value = localStorage.getItem(key) || ''; } catch (e) {}
+        var apply = function () {
+          var id = box.value.trim().replace(/[^a-z0-9-]/gi, '');
+          document.querySelectorAll('.quick-steps a[data-base]').forEach(function (a) {
+            var url = a.dataset.first || !id ? a.dataset.base : a.dataset.base + '?project=' + id;
+            a.href = url; a.dataset.url = url;
+          });
+          try { localStorage.setItem(key, id); } catch (e) {}
+        };
+        box.addEventListener('input', apply); apply();
+      }
+    })();
+    (function () {
+      var b = document.getElementById('copy-links'); if (!b) return;
+      b.addEventListener('click', function () {
+        var text = Array.prototype.map.call(document.querySelectorAll('.quick-steps a[data-url]'), function (a, i) {
+          return (i + 1) + '. ' + a.textContent.replace(/^\s*\d+\s*/, '').replace(' ↗', '') + ': ' + a.dataset.url;
+        }).join('\n');
+        var done = function () { b.textContent = '✅ Copied'; setTimeout(function () { b.textContent = '📋 Copy all links'; }, 1500); };
+        if (navigator.clipboard) navigator.clipboard.writeText(text).then(done); else done();
+      });
+    })();
+  if (!window.__cpBound) {
+    window.__cpBound = true;
+    document.addEventListener('click', function (e) {
+      var c = e.target.closest ? e.target.closest('code.cp') : null;
+      if (!c) return;
+      if (!c.dataset.copy) c.dataset.copy = c.textContent.trim();
+      var v = c.dataset.copy;
+      var shown = function () {
+        c.textContent = '✅ copied';
+        clearTimeout(c.__cpTimer);
+        c.__cpTimer = setTimeout(function () { c.textContent = v; }, 1200);
+      };
+      var fallback = function () {
+        var box = document.createElement('textarea');
+        box.value = v; box.setAttribute('readonly', ''); box.style.position = 'fixed'; box.style.opacity = '0';
+        document.body.appendChild(box); box.select();
+        try { document.execCommand('copy'); shown(); } catch (err) { window.prompt('Copy this:', v); }
+        document.body.removeChild(box);
+      };
+      if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(v).then(shown, fallback);
+      else fallback();
+    });
+  }
+    </script>
+    {% if factory %}
+    <details style="margin-top:10px"><summary class="hint" style="cursor:pointer">Channel plan{% if ch.topic %}: "{{ch.topic}}"{% endif %}</summary>
+      <div class="hint" style="margin-top:6px"><b>Look:</b> {{ {'stock':'real video clips','cartoon':'animated cartoon pictures','still':'AI pictures'}.get(ch.visuals, ch.visuals) }} &middot; <b>Voice:</b> {{ch.voice}} &middot; <b>Tone:</b> {{ch.tone}}</div>
+      {% if ch.ideas %}<div class="hint"><b>First video ideas (one a day):</b> {{ch.ideas|join(' · ')}}</div>{% endif %}
+      <form method="post" action="/channel-delete" onsubmit="return confirm('Delete {{ch.name}} from this bot? Its YouTube channel and videos are not touched.')" style="margin-top:8px"><input type="hidden" name="channel" value="{{ch.id}}"><button class="red sm" type="submit">Delete this channel</button></form>
+    </details>
+    {% endif %}
+  </div>
+      </div>
+    </div>
+
+    <div class="platform-panel" id="platform-facebook">
+      <div class="row" style="justify-content:space-between"><div><strong>Facebook Page</strong> {% if social.facebook.configured and social.facebook.verified_name %}<span class="chip" style="background:rgba(61,220,151,.18);color:var(--ok);border-color:rgba(61,220,151,.5)">✅ Connected: {{social.facebook.verified_name}}</span>{% if social.facebook.auto_upload %} <span class="chip" style="color:var(--ok)">auto-publish ON</span>{% else %} <span class="chip">auto-publish off</span>{% endif %}{% elif social.facebook.configured %}<span class="chip" style="color:var(--warn)">⚠ Saved, not connected yet: click Save &amp; Connect</span>{% else %}<span class="chip">setup required</span>{% endif %}<div class="hint">Shorts publish as Page Reels; long videos publish as Page videos.</div>{{ fb_owner_line() }}</div><a href="{{social.guides.facebook_app}}" target="_blank"><button class="ghost sm" type="button">Create Meta App</button></a></div>
+      <form method="post" action="/social-settings" style="margin-top:14px">
+        <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="platform" value="facebook">
+        <div class="platform-grid">
+          <label class="field">Facebook Page ID<input type="text" name="page_id" value="{{social.facebook.page_id}}" placeholder="numbers only, e.g. 123456789012345" autocomplete="off" inputmode="numeric" pattern="[0-9]+" title="The Page ID is a number"></label>
+          <label class="field">Page Access Token<input type="password" name="page_access_token" autocomplete="new-password" placeholder="{{'Saved - leave blank to keep it' if social.facebook.configured else 'Paste Page Access Token'}}"></label>
+        </div>
+        <div class="row" style="margin-top:12px"><label class="field" style="flex:0 1 300px">Facebook video language<select name="fb_language"><option value="same" {{'selected' if social.facebook.language == 'same' else ''}}>Same as YouTube</option><option value="ur" {{'selected' if social.facebook.language == 'ur' else ''}}>Urdu (Roman Urdu, Urdu voice)</option><option value="en" {{'selected' if social.facebook.language == 'en' else ''}}>English</option></select><span class="hint">Different from YouTube: the bot also renders a copy in this language, over the same pictures, and posts that one.</span></label>
+          <label class="field" style="flex:0 1 300px">Facebook posting runs from<select name="fb_place">{% for value, label in social.facebook_places.items() %}<option value="{{value}}" {{'selected' if social.facebook_place == value else ''}}>{{label}}</option>{% endfor %}</select><span class="hint">One place only, for every Page: posting from both made Facebook lock the account. After changing it, press Send to GitHub so the daily run knows.</span></label><label class="chk"><input type="checkbox" name="auto_upload" {{'checked' if social.facebook.auto_upload else ''}}> Automatically publish new videos</label><label class="chk"><input type="checkbox" name="daily_post" {{'checked' if social.facebook.daily_post else ''}}> Also post one picture a day</label><button class="green sm" type="submit">Save &amp; Connect</button></div>
+      </form>
+      <form method="post" action="/facebook-user-token" class="row" style="margin-top:12px;align-items:flex-end;gap:10px;padding:12px;border:1px dashed var(--line);border-radius:10px">
+        <input type="hidden" name="channel" value="{{ch.id}}">
+        <label class="field" style="flex:1 1 320px">⚡ Paste a Facebook token (Graph API Explorer, step 5)
+          <input type="password" name="user_token" autocomplete="new-password" placeholder="EAA… token"></label>
+        <label class="field" style="flex:0 1 220px">Page ID (only if asked)
+          <input type="text" name="page_id" value="" placeholder="leave blank" inputmode="numeric"></label>
+        <button class="green sm" type="submit">Connect this channel</button>
+        <button class="ghost sm" type="submit" name="all_channels" value="1">Connect ALL channels</button>
+        <span class="hint" style="flex-basis:100%">The bot finds the Page itself: the Page with the channel's name (like "Legendra Scope"). It saves its ID and a Page token that never expires, then verifies it. <b>Connect ALL channels</b>: one token links every channel to the Page with its name.</span>
+      </form>
+      <details class="guide-box" {{'open' if not social.facebook.verified_name else ''}}><summary>📘 Facebook setup guide with direct links (one time per Page, ~10 minutes)</summary>
+        <div class="hint" style="margin:8px 0">Sign in to Facebook as an <b>admin of the Page</b>. Click a grey value to copy it. Meta renames menus now and then; pick the closest one.</div>
+        <ol class="fb-steps">
+          <li><b>Create the app:</b> <a href="https://developers.facebook.com/apps/creation/" target="_blank">Create app ↗</a> → app name (e.g. the Page's name) and your email → <b>Next</b>.
+            <br>Use cases: click <b>Content management</b> on the left → tick only <b>“Manage everything on your Page”</b> → <b>Next</b>. <span class="hint">Do not tick ads, Threads or anything else.</span>
+            <br>Business: <b>“I don't want to connect a business portfolio yet”</b> → <b>Next</b> → <b>Next</b> → <b>Create app</b>.</li>
+          <li><b>Permissions:</b> on the app's Dashboard → <b>“Customize the Manage everything on your Page use case”</b> → <b>Add</b> next to <code class="cp">pages_show_list</code> <code class="cp">pages_read_engagement</code> <code class="cp">pages_manage_posts</code> (and <code class="cp">publish_video</code> if listed).</li>
+          <li><b>App settings → Basic</b> (left menu), then <b>Save changes</b>:
+            <ul>
+              <li>App domains: <code class="cp">{{branding[3][1]}}</code></li>
+              <li>Privacy policy URL: <code class="cp">{{branding[1][1]}}</code></li>
+              <li>Terms of Service URL: <code class="cp">{{branding[2][1]}}</code></li>
+              <li>User data deletion: “Data deletion instructions URL” → <code class="cp">{{branding[1][1]}}</code></li>
+              <li>Category: <b>Business and pages</b></li>
+              <li>App icon: <a href="/guide/app-icon.png">⬇ download a ready 1024×1024 icon</a></li>
+            </ul>
+            <span class="hint">“Something went wrong” on Save: fill the data deletion link, save the links first and the icon separately, or try an Incognito window (extensions can break Meta's form).</span></li>
+          <li><b>Do not press Publish.</b> Meta asks for a Business verification there. The app stays in Development mode, which can post to your own Page; check visibility with the test in step 7.</li>
+          <li><b>Get a token:</b> <a href="https://developers.facebook.com/tools/explorer/" target="_blank">Graph API Explorer ↗</a> → Meta App: your app → <b>Permissions</b> tab → <b>Add a Permission</b>: the three from step 2 → <b>Generate Access Token</b> → tick the <b>Page</b> → Continue → copy the token with 📋.
+            <br><span class="hint">“No configurations available” is fine; use the Permissions tab. For a token that never expires, first paste it in the <a href="https://developers.facebook.com/tools/debug/accesstoken/" target="_blank">Access Token Debugger ↗</a> → Debug → <b>Extend Access Token</b>, and use the long one.</span></li>
+          <li><b>Here:</b> paste it in <b>⚡ Fast way</b> above → <b>Get Page token &amp; verify</b>. The badge turns <b>✅ Connected: Page name</b>.</li>
+          <li><b>Test, then switch on:</b> Video Library → <b>Share Facebook</b> on one video → open the Page in an Incognito window, logged out. Visible? Tick <b>Automatically publish new videos</b> → <b>Save Facebook Settings</b> → <b>⬆ Send to GitHub</b> on the setup card. Each new video then goes to the Page too (Shorts as Reels, long videos as Page videos).</li>
+        </ol>
+        <div class="hint">Token stopped working (Facebook password changed, Page role removed)? Repeat steps 5–6. Never send a token in a chat or a screenshot. Reference: <a href="{{social.guides.facebook}}" target="_blank">Reels publishing API ↗</a></div>
+      </details>
+    </div>
+
+    <div class="platform-panel" id="platform-tiktok">
+      <div><strong>TikTok</strong> {% if social.tiktok.verified_name %}<span class="chip" style="background:rgba(61,220,151,.18);color:var(--ok)">Connected: {{social.tiktok.verified_name}}</span>{% elif social.tiktok.configured %}<span class="chip" style="color:var(--warn)">Saved, not connected yet</span>{% else %}<span class="chip">Not set up</span>{% endif %}
+        <div class="hint">Pick a method first. Only that method's settings show below.</div></div>
+      <form method="post" action="/social-settings" style="margin-top:6px">
+        <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="platform" value="tiktok">
+        <input type="hidden" name="privacy" value="{{social.tiktok.privacy}}">
+        <div class="mode-cards">
+          <label class="mode-card"><input type="radio" name="mode" value="zernio" {{'checked' if social.tiktok.mode=='zernio' else ''}}><span><b>Auto PUBLIC post (Zernio)</b><small>Recommended. Every video goes public automatically, no clicks. Free (2 accounts).</small></span></label>
+          <label class="mode-card"><input type="radio" name="mode" value="draft" {{'checked' if social.tiktok.mode in ('draft','direct') else ''}}><span><b>TikTok drafts</b><small>Uses your own TikTok developer app. The video lands in your phone inbox; you post it.</small></span></label>
+          <label class="mode-card"><input type="radio" name="mode" value="private" {{'checked' if social.tiktok.mode=='private' else ''}}><span><b>Private post</b><small>Uses your own app, "Only me". You make it public in TikTok Studio. Needs an app audit.</small></span></label>
+        </div>
+
+        <div class="tt-group" data-tt-for="zernio">
+          <h4>Zernio settings</h4>
+          <div class="platform-grid">
+            <label class="field">Zernio API key<input type="password" name="zernio_api_key" autocomplete="new-password" placeholder="{{'Saved - leave blank to keep it' if social.tiktok.zernio else 'sk_... (zernio.com > API Keys)'}}"></label>
+            <label class="field">This channel's TikTok username<input type="text" name="zernio_username" value="{{social.tiktok.zernio_username}}" placeholder="e.g. trendnerve.global"></label>
+          </div>
+          <div class="hint">One Zernio account serves all channels. Connect each channel's TikTok in that same Zernio account and enter its username here. <a href="https://zernio.com" target="_blank">zernio.com</a></div>
+        </div>
+
+        <div class="tt-group" data-tt-for="draft private">
+          <h4>Your own TikTok developer app</h4>
+          <div class="platform-grid">
+            <label class="field">Client Key<input type="text" name="client_key" value="{{social.tiktok.client_key}}" placeholder="developers.tiktok.com > app > Credentials"></label>
+            <label class="field">Client Secret<input type="password" name="client_secret" autocomplete="new-password" placeholder="Saved - leave blank to keep it"></label>
+          </div>
+          <details style="margin-top:8px"><summary class="hint" style="cursor:pointer">Want to paste tokens yourself? (Not needed: use "Login with TikTok" below)</summary>
+            <div class="platform-grid" style="margin-top:8px">
+              <label class="field">Access Token<input type="password" name="access_token" autocomplete="new-password" placeholder="{{'Saved' if social.tiktok.configured else 'Optional'}}"></label>
+              <label class="field">Refresh Token<input type="password" name="refresh_token" autocomplete="new-password" placeholder="Optional"></label>
+            </div>
+          </details>
+        </div>
+
+        <div class="row" style="margin-top:12px"><label class="chk"><input type="checkbox" name="auto_upload" {{'checked' if social.tiktok.auto_upload else ''}}> Send every new video to TikTok automatically</label><button class="green sm" type="submit">Save &amp; Connect</button></div>
+      </form>
+      <div class="row" style="margin-top:10px">
+        <form method="post" action="/tiktok-login" data-tt-for="draft private"><input type="hidden" name="channel" value="{{ch.id}}"><button class="green sm" type="submit">Login with TikTok</button></form>
+      </div>
+      <script>
+      (function(){
+        var panel=document.getElementById('platform-tiktok');
+        function sync(){
+          var picked=(panel.querySelector('input[name=mode]:checked')||{}).value||'zernio';
+          panel.querySelectorAll('[data-tt-for]').forEach(function(el){
+            el.style.display=el.getAttribute('data-tt-for').split(' ').indexOf(picked)>=0?'':'none';
+          });
+        }
+        panel.querySelectorAll('input[name=mode]').forEach(function(r){r.addEventListener('change',sync)});
+        sync();
+      })();
+      </script>
+      {% if social.tiktok.mode == 'zernio' %}
+      <div class="guide-box" style="margin-top:12px">
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <strong>TikTok auto PUBLIC post: {{ 'ON' if social.tiktok.auto_upload else 'OFF (tick the box)' }}{% if social.tiktok.verified_name %} &middot; {{ social.tiktok.verified_name }}{% endif %}</strong>
+          <button class="ghost sm" type="button" onclick="checkTikTokPosts('{{ch.id}}')">Check latest TikTok posts</button>
+        </div>
+        <div id="tiktok-recent" class="hint" style="margin-top:8px">Click the button to get the status of the latest posts from Zernio (including posts made on GitHub). If you see <strong>failed</strong>, read "When the system can stop" below.</div>
+      </div>
+      <script>
+      function checkTikTokPosts(channel){
+        var box=document.getElementById('tiktok-recent'); box.textContent='Asking Zernio...';
+        fetch('/tiktok-recent?channel='+encodeURIComponent(channel)).then(function(r){return r.json()}).then(function(d){
+          if(!d.ok){box.innerHTML='<span style="color:#ff8a8a">No reply from Zernio: </span>'; box.appendChild(document.createTextNode(d.error)); return;}
+          if(!d.posts.length){box.textContent='No TikTok posts yet.'; return;}
+          var t=document.createElement('table'); t.style.width='100%'; t.style.fontSize='13px';
+          d.posts.forEach(function(p){
+            var tr=t.insertRow(), a=tr.insertCell(), b=tr.insertCell(), c=tr.insertCell();
+            a.textContent=p.time?new Date(p.time).toLocaleString([], {day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'}):'';
+            b.textContent=p.status; b.style.color=p.status==='published'?'#5be39a':(p.status==='failed'?'#ff8a8a':'#f5c56b');
+            if(p.url){var l=document.createElement('a'); l.href=p.url; l.target='_blank'; l.textContent=p.title; c.appendChild(l);} else {c.textContent=p.title;}
+            if(p.error){var e=document.createElement('div'); e.style.color='#ff8a8a'; e.textContent=p.error; c.appendChild(e);}
+          });
+          box.innerHTML=''; box.appendChild(t);
+        }).catch(function(e){box.textContent='Error: '+e;});
+      }
+      </script>
+      {% endif %}
+      <details class="guide-box"{{' open' if not social.tiktok.configured else ''}}><summary>Full guide to connect TikTok (~30 minutes the first time; with URLs and copy-paste text)</summary>
+        <p class="hint" style="margin-top:8px">Remember the order: <strong>connect with Sandbox &rarr; record a demo video &rarr; submit for Production</strong>. The Production form will not even save without a demo video, and the review takes a few days. Sandbox has no review, so drafts start working today.</p>
+
+        <h4>A. Create the app</h4><ol>
+        <li><a href="https://developers.tiktok.com/apps/" target="_blank">developers.tiktok.com/apps</a> &rarr; <strong>Connect an app</strong> (or open your existing app). Ownership: Individual.</li>
+        <li><strong>App icon:</strong> 1024&times;1024 PNG. If the channel has no logo, any clean icon works.</li>
+        <li><strong>Category:</strong> Entertainment.</li>
+        <li><strong>Description</strong> (up to 120 characters):<code class="copy">Posts my own daily {{ch.genre or 'short'}} videos to my TikTok account as drafts, so I can review them before posting.</code></li>
+        <li><strong>Terms of Service URL:</strong><code class="copy">{{tiktok_site}}terms.html</code><strong>Privacy Policy URL:</strong><code class="copy">{{tiktok_site}}privacy.html</code></li>
+        <li><strong>Platforms:</strong> only &#9745; <strong>Desktop</strong>. <strong>Web/Desktop URL</strong> takes the website link, not the redirect:<code class="copy">{{tiktok_site}}</code></li>
+        </ol>
+
+        <h4>B. If you see "This URL is not verified"</h4><ol>
+        <li>Top right: <strong>URL properties</strong> &rarr; <strong>Verify properties</strong> &rarr; type <strong>URL prefix</strong> (not Domain) &rarr; URL: <code>{{tiktok_site}}</code></li>
+        <li>Download TikTok's <code>tiktok&hellip;.txt</code> file. <strong>Do not click Verify yet.</strong></li>
+        <li><strong>Upload that file here</strong>. The bot sends it to the website itself (2&ndash;4 minutes). As soon as "Live: &hellip;" shows in Jobs, click <strong>Verify</strong> in TikTok:
+          <form method="post" action="/site-file" enctype="multipart/form-data" class="row" style="margin:8px 0;gap:10px;align-items:center">
+            <input type="hidden" name="channel" value="{{ch.id}}">
+            <input type="file" name="site_file" accept=".txt,.html" required>
+            <button class="green sm" type="submit">Upload &amp; put on website</button>
+          </form>
+          {% set present = site_extra_files() %}{% if present %}<span class="hint">Already on the website: {% for f in present %}<a href="{{tiktok_site}}{{f}}" target="_blank">{{f}}</a>{{ ', ' if not loop.last else '' }}{% endfor %}</span>{% endif %}
+        </li>
+        <li>Verification is separate for each app and each mode (Production / Sandbox). Switch between "for Production" / "for Sandbox" in the URL properties dropdown to check both. Once the file is on the website, you only need to click Verify later.</li>
+        </ol>
+
+        <h4>C. Products and Scopes</h4><ol>
+        <li><strong>Add products</strong> &rarr; first <strong>Login Kit</strong>, then <strong>Content Posting API</strong>. Do not add Share Kit, Webhooks or Data Portability.</li>
+        <li><strong>Login Kit &rarr; Redirect URI &rarr; Desktop*</strong> tab (not the Web tab), exactly this, including the final <code>/</code>:<code class="copy">{{tiktok_redirect_uri}}</code></li>
+        <li>In Content Posting API keep <strong>Direct Post off</strong>. <strong>Verify domains</strong> is not needed; the bot sends the video file itself.</li>
+        <li><strong>Scopes</strong>: only <code>user.info.basic</code> and <code>video.upload</code>. TikTok adds extra scopes like <code>user.info.profile</code> and <code>video.list</code> by itself; remove them with <strong>(&minus;)</strong>, or the review takes longer.</li>
+        </ol>
+
+        <h4>D. Sandbox (to connect today)</h4><ol>
+        <li>At the top, <strong>Sandbox</strong> tab &rarr; <strong>Create sandbox</strong>. Fill in A (icon, category, description, links, Desktop) and C again in the Sandbox too.</li>
+        <li><strong>Sandbox settings &rarr; Target Users &rarr; Add account</strong> &rarr; the channel's TikTok account. Login does not work without this.</li>
+        <li>Click the red <strong>Apply changes</strong> at the top until "Saved" appears. If it says "Unsaved changes", nothing was saved.</li>
+        </ol>
+
+        <h4>E. Connect to the bot</h4><ol>
+        <li>In the Sandbox <strong>Credentials</strong>, use the eye icon to copy the <strong>Client key</strong> and <strong>Client secret</strong> (sandbox and production keys are different).</li>
+        <li>Paste the Client Key / Client Secret above, leave Access/Refresh Token blank &rarr; <strong>Save TikTok Settings</strong>.</li>
+        <li><strong>Login with TikTok</strong> &rarr; log in with the channel's TikTok account &rarr; <strong>Authorize</strong>. "TikTok connected to: &hellip;" shows above. The login lasts ~1 year; the bot renews the daily token itself.</li>
+        <li><strong>Automatically send new videos to drafts</strong> tick &rarr; Save. Test: click <strong>Send TikTok</strong> on any video in Video Library, then TikTok app &rarr; Inbox / Profile &rarr; Drafts.</li>
+        <li><strong>GitHub makes the daily videos</strong>, so after connecting you must send this login to GitHub:<code class="copy">.venv\Scripts\python.exe scripts\setup_github_actions.py</code>Run this command again whenever you log in to TikTok again or change keys.</li>
+        </ol>
+
+        <h4>F. Production review (public app)</h4><ol>
+        <li><strong>Demo video</strong> (MP4, under 50MB): record the screen with <kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd>. Show: this dashboard &rarr; TikTok panel &rarr; Login with TikTok &rarr; authorize &rarr; "connected" &rarr; Send TikTok &rarr; the draft on the phone. Do not use an old YouTube video; that gets the app rejected.</li>
+        <li>In <strong>"Explain how each product and scope works"</strong>:<code class="copy">This is a personal desktop tool that I run on my own computer to publish the short videos I create for my own TikTok account.
+Login Kit (user.info.basic): I sign in with my own TikTok account so the tool can show which account is connected.
+Content Posting API (video.upload): the tool sends my finished videos to my TikTok inbox as drafts. I then open the TikTok app, review each draft, and post it myself. Nothing is posted automatically and no other users' data is collected.</code></li>
+        <li><strong>Submit for review</strong>. Once approved, paste the production Client Key/Secret here, do <strong>Login with TikTok</strong> again, and run the command from E-5.</li>
+        </ol>
+
+        <h4>G. PUBLIC auto post with no clicks (Zernio, free)</h4><ol>
+        <li>TikTok does not let your own app post publicly without a human click on every post. Zernio's app is audited by TikTok, so it can post publicly straight through the API. First 2 accounts free, unlimited posts, no card needed.</li>
+        <li><a href="https://zernio.com" target="_blank">zernio.com</a> &rarr; create a free account &rarr; <strong>Accounts / Connect</strong> &rarr; <strong>TikTok</strong> &rarr; log in with the channel's TikTok account and allow.</li>
+        <li>Zernio dashboard &rarr; <strong>API Keys</strong> &rarr; <strong>Create key</strong> &rarr; copy the <code>sk_&hellip;</code> key (it is shown only once).</li>
+        <li>Paste it in <strong>Zernio API key</strong> above, <strong>Posting mode</strong> = "Auto PUBLIC post via Zernio", tick the auto box &rarr; <strong>Save TikTok Settings</strong> &rarr; <strong>Verify TikTok</strong> (you should see "&hellip; (via Zernio)").</li>
+        <li>Send to GitHub:<code class="copy">.venv\Scripts\python.exe scripts\setup_github_actions.py</code>Now every new video also goes public on TikTok automatically, along with YouTube, with an "AI-generated" label.</li>
+        <li><strong>For another channel:</strong> do not make a new Zernio account. Connect that channel's TikTok in the same Zernio, then in that channel's TikTok panel enter the <em>same</em> API key and its <strong>Zernio TikTok username</strong>. The free plan covers only the first 2 social accounts in all of Zernio; the third one costs money.</li>
+                <li>Remember: news goes public without review. If a video is wrong, delete it in TikTok Studio &rarr; Posts.</li>
+        </ol>
+
+        <h4>H. What happens every day (Zernio mode)</h4><ol>
+        <li>GitHub runs 4 times a day (morning ~7:30, afternoon ~1:30, evening ~7:30, night ~1:30 Pakistan time). Each run makes the channel's video.</li>
+        <li>As soon as a video is made and passes the quality check, it is <strong>scheduled</strong> on TikTok: if it has a set public time on YouTube, TikTok uses <strong>the same time</strong>; otherwise 3 hours after the last TikTok post. Several videos from one run do not go public at once. The YouTube quota does not block TikTok.</li>
+        <li>Caption: the video title + the channel's hashtags. The "AI-generated" label is added on TikTok automatically. Long (5 minute) videos go to TikTok too.</li>
+        <li>To see the status, use <strong>Check latest TikTok posts</strong> above: <span style="color:#5be39a">published</span> = live (click the title to open TikTok), <span style="color:#f5c56b">pending/publishing</span> = in progress, <span style="color:#ff8a8a">failed</span> = see the list below.</li>
+        </ol>
+
+        <h4>I. When the system can stop, and what to do</h4><ol>
+        <li><strong>TikTok loses its link to Zernio</strong> (TikTok password changed, "Disconnect" was clicked, or TikTok ended the login): zernio.com &rarr; Connections &rarr; TikTok &rarr; Connect again. Nothing changes in the bot.</li>
+        <li><strong>Zernio API key deleted/changed</strong>: put the new key in the box above &rarr; Save &rarr; Verify &rarr; run the GitHub command (E-5). Without this, GitHub keeps failing with the old key.</li>
+        <li><strong>A third social account</strong> added to Zernio: free covers only 2 accounts; after that it costs money.</li>
+        <li><strong>TikTok's limit</strong>: one account can post up to ~15 times a day. 2&ndash;3 videos a day is far below that.</li>
+        <li><strong>Zernio is busy</strong>: free accounts without a card can sometimes be delayed when TikTok is busy. If a post stays "pending", check again a bit later.</li>
+        <li><strong>The video is not posted at all</strong> if: the quality check fails, it is a duplicate, approval mode is on, or the "Automatically send" box is unticked. This is on purpose.</li>
+        <li><strong>TikTok removes a post itself</strong> (community guidelines, war/politics news): a notice comes to the TikTok app inbox. The bot does not know about it.</li>
+        <li><strong>The GitHub run does not run at all</strong> (GitHub down, or an old secret): repo &rarr; Actions &rarr; Daily videos shows a red mark. Whenever any key or login changes, always run the E-5 command.</li>
+        <li><strong>Wrong news</strong>: it now goes public without review. If you spot it, delete it in TikTok Studio &rarr; Posts, and in YouTube Studio too.</li>
+        </ol>
+
+        <h4>Problems and fixes</h4><ol>
+        <li><strong>redirect_uri</strong> error: the URI in the Login Kit Desktop tab does not match the one above letter for letter.</li>
+        <li><strong>scope</strong> error: <code>video.upload</code> is missing from Scopes, or the changes were not applied.</li>
+        <li>The login page rejects the account: that account is not in the Sandbox Target Users.</li>
+        <li>"Please correct all errors before you save": a required box is empty (a page refresh often clears Description/Links), or there is no demo video for production.</li>
+        <li>Official docs: <a href="{{social.guides.tiktok}}" target="_blank">Content Posting API</a> &middot; <a href="https://developers.tiktok.com/doc/login-kit-desktop" target="_blank">Login Kit (Desktop)</a></li>
+        </ol>
+      </details>
+    </div>
+  </div>
+  </section>
+
+  <section class="dash-section" id="section-analytics">
+  <div class="section-head"><h2>Analytics &amp; Queue</h2><div class="muted">Performance report and upcoming publish schedule</div></div>
+
+  <div class="row" style="justify-content:space-between;margin-top:22px">
+    <h2 style="margin:0">YouTube Analytics: Last 28 Days</h2>
+    {% if analytics.connected %}
+    <form method="post" action="/analytics-refresh"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Refresh Analytics</button></form>
+    {% endif %}
+  </div>
+  <div class="card" style="margin-top:12px">
+    {% if not analytics.connected %}
+      <strong>Analytics is not connected for {{ch.name}}.</strong>
+      <div class="hint">This uses a separate read-only permission and does not change the upload connection.</div>
+      <form method="post" action="/analytics-connect" style="margin-top:12px"><input type="hidden" name="channel" value="{{ch.id}}"><button class="green" type="submit">Connect Analytics</button></form>
+    {% elif not analytics.data %}
+      <strong>Analytics permission is connected.</strong>
+      <div class="hint">Enable the YouTube Analytics API in Google Cloud once, wait a few minutes, then click Refresh Analytics.</div>
+      <a href="https://console.cloud.google.com/apis/library/youtubeanalytics.googleapis.com" target="_blank"><button class="green" type="button" style="margin-top:12px">Enable YouTube Analytics API</button></a>
+    {% else %}
+      {% set a=analytics.data %}{% set m=a.summary %}
+      <div class="row" style="justify-content:space-between"><div class="muted">{{a.start_date}} to {{a.end_date}}{% if analytics.stale %} ? cached report needs refresh{% endif %}</div></div>
+      <div class="analytics-grid">
+        <div class="metric"><div class="n">{{m.get('views',0)|int}}</div><div class="l">Views</div></div>
+        <div class="metric"><div class="n">{{m.get('estimatedMinutesWatched',0)|round(0)|int}}</div><div class="l">Minutes watched</div></div>
+        <div class="metric"><div class="n">{{m.get('averageViewDuration',0)|round(1)}}s</div><div class="l">Average view duration</div></div>
+        <div class="metric"><div class="n">{{m.get('averageViewPercentage',0)|round(1)}}%</div><div class="l">Average viewed</div></div>
+        <div class="metric"><div class="n">+{{m.get('subscribersGained',0)|int}}</div><div class="l">Subscribers gained</div></div>
+      </div>
+      {% if a.content_types %}
+      <h2 style="margin-top:12px">Shorts vs Long</h2>
+      <table class="analytics-table"><tr><th>Type</th><th>Views</th><th>Watch minutes</th><th>Avg duration</th><th>Avg viewed</th></tr>
+      {% for row in a.content_types %}<tr><td>{{row.creatorContentType}}</td><td>{{row.views|int}}</td><td>{{row.estimatedMinutesWatched|round(0)|int}}</td><td>{{row.averageViewDuration|round(1)}}s</td><td>{{row.averageViewPercentage|round(1)}}%</td></tr>{% endfor %}</table>
+      {% endif %}
+      <h2 style="margin-top:16px">Top Videos</h2>
+      {% if a.top_videos %}<table class="analytics-table"><tr><th>Video</th><th>Views</th><th>Watch minutes</th><th>Avg duration</th><th>Subscribers</th></tr>
+      {% for row in a.top_videos %}<tr><td><a href="https://youtu.be/{{row.video}}" target="_blank">{{row.title}}</a></td><td>{{row.views|int}}</td><td>{{row.estimatedMinutesWatched|round(0)|int}}</td><td>{{row.averageViewDuration|round(1)}}s</td><td>+{{row.subscribersGained|int}}</td></tr>{% endfor %}</table>{% else %}<div class="muted">No analytics rows returned for this period.</div>{% endif %}
+    {% endif %}
+  </div>
+
+  <div class="row" style="justify-content:space-between;margin-top:22px"><h2 style="margin:0">Content Calendar &amp; Queue</h2><span class="chip">{{ch.name}} only</span></div>
+  <div class="card" style="margin-top:12px">
+    {% if calendar %}<table class="analytics-table"><tr><th>Publish time (UTC)</th><th>Type</th><th>Video</th><th>Status</th></tr>
+    {% for row in calendar %}<tr><td>{{row.publish_at[:16].replace('T',' ')}}</td><td>{{row.content_type}}</td><td>{{row.title}}</td><td>{{row.status}}</td></tr>{% endfor %}</table>
+    {% else %}<div class="muted">No scheduled videos in this channel queue yet.</div>{% endif %}
+  </div>
+
+  </section>
+  <section class="dash-section" id="section-create">
+  <div class="section-head"><h2>Create Videos</h2><div class="muted">Every action below applies to {{ch.name}} only</div></div>
+  {{ post_targets() }}
+
+  <div class="card" style="margin-bottom:16px;border-left:4px solid var(--ok)">
+    <div class="row" style="justify-content:space-between">
+      <div><strong>Direct YouTube Upload</strong><div class="hint">Videos upload to YouTube as soon as they are rendered — there is no waiting queue. YouTube then releases each one publicly at its own scheduled time.</div><div class="hint"><strong>{{ch.name}} upload budget today:</strong> {{channel_uploads_today}} / {{channel_upload_limit}} for this channel.{% if upload_queue.count %} <strong>{{upload_queue.count}}</strong> video(s) waiting for the next quota day.{% endif %}</div>{% if upload_pause %}<div class="hint" style="color:#ffd27a"><strong>Waiting for YouTube quota:</strong> resumes {{upload_pause[1]|localdt}}. Video creation remains active.</div>{% endif %}</div>
+    </div>
+  </div>
+
+  <div class="workspace-title">Create videos for {{ch.name}}</div>
+  <div class="action-grid">
+    <div class="card action-card">
+      <div class="action-head"><h2>Short Videos</h2><span class="scope">{{ch.name}} only</span></div>
+      <form method="post" action="/generate">
+        <input type="hidden" name="channel" value="{{ch.id}}">
+        <label class="field">Choose topic
+          <select name="topic" required style="max-width:none;width:100%">
+            <option value="" disabled selected>Select from {{stats.topics}} topics...</option>
+            {% for k,t in topics %}<option value="{{k}}">{{t}}</option>{% endfor %}
+          </select>
+        </label>
+        <div class="row" style="margin-top:12px">
+          <label class="chk"><input type="checkbox" name="upload" checked title="Uploads to YouTube, and to Facebook/TikTok too if auto is ON in Connections"> Upload &amp; post</label>
+          <button type="submit">Create One Short</button>
+        </div>
+      </form>
+      <div class="row" style="margin-top:14px">
+        <form method="post" action="/daily">
+          <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="upload" value="on">
+          <button class="pink" type="submit">Daily Shorts ({{ch.topics_per_day}})</button>
+        </form>
+        <form method="post" action="/batch" class="row">
+          <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="upload" value="on">
+          <input type="number" name="count" value="3" min="1" max="50" style="width:70px">
+          <button class="ghost" type="submit">Create Batch</button>
+        </form>
+        <form method="post" action="/retry">
+          <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="content_type" value="short"><button class="ghost" type="submit">Retry Shorts</button>
+        </form>
+      </div>
+      {% if not ch.builtin %}
+      <div class="row" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line)">
+        <form method="post" action="/gen-topics" class="row">
+          <input type="hidden" name="channel" value="{{ch.id}}">
+          <input type="number" name="count" value="10" min="1" max="30" style="width:70px" title="topics">
+          <input type="hidden" name="scenes" value="5"><button class="ghost" type="submit">Add Short Topics</button>
+        </form>
+      </div>
+      {% endif %}
+      <div class="action-note">Creates vertical Shorts for {{ch.name}} only. Finished videos upload to YouTube straight away.</div>
+    </div>
+
+    <div class="card action-card long">
+      <div class="action-head"><h2>Long Videos (~5 min)</h2><span class="scope">{{ch.name}} only</span></div>
+
+      <form method="post" action="/long-topic">
+        <input type="hidden" name="channel" value="{{ch.id}}">
+        <label class="field">Choose topic
+          <select name="topic" required style="max-width:none;width:100%">
+            <option value="" disabled selected>Select from {{stats.topics}} topics...</option>
+            {% for key,title in topics %}<option value="{{key}}">{{title}}</option>{% endfor %}
+          </select>
+        </label>
+        <div class="row" style="margin-top:12px">
+          <label class="chk"><input type="checkbox" name="upload" checked title="Uploads to YouTube, and to Facebook/TikTok too if auto is ON in Connections"> Upload &amp; post</label>
+          <button class="pink" type="submit">Create One Long</button>
+        </div>
+      </form>
+
+      <div class="row" style="margin-top:14px">
+        <form method="post" action="/long-auto" class="row">
+          <input type="hidden" name="channel" value="{{ch.id}}">
+          <label class="chk"><input type="checkbox" name="upload" checked title="Uploads to YouTube, and to Facebook/TikTok too if auto is ON in Connections"> Upload &amp; post</label>
+          <button class="green" type="submit">Auto Long</button>
+        </form>
+        <form method="post" action="/long-batch" class="row">
+          <input type="hidden" name="channel" value="{{ch.id}}">
+          <input type="number" name="count" value="2" min="1" max="20" style="width:70px" title="long videos">
+          <label class="chk"><input type="checkbox" name="upload" checked title="Uploads to YouTube, and to Facebook/TikTok too if auto is ON in Connections"> Upload &amp; post</label>
+          <button class="ghost" type="submit">Create Batch</button>
+        </form>
+        <form method="post" action="/retry">
+          <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="content_type" value="long">
+          <button class="ghost" type="submit">Retry Long</button>
+        </form>
+      </div>
+
+      <div style="margin:16px 0;border-top:1px solid var(--line)"></div>
+      <form method="post" action="/long-custom">
+        <input type="hidden" name="channel" value="{{ch.id}}">
+        <label class="field">New long-video topic
+          <input type="text" name="prompt" placeholder="e.g. A complete story about a brave little lion" required>
+        </label>
+        <div class="row" style="margin-top:12px">
+          <label class="chk"><input type="checkbox" name="upload" checked title="Uploads to YouTube, and to Facebook/TikTok too if auto is ON in Connections"> Upload &amp; post</label>
+          <button class="pink" type="submit">Create From My Topic</button>
+        </div>
+      </form>
+      <div class="action-note">Create as many long videos as needed for {{ch.name}}. <b>Upload &amp; post</b> off = the video stays in the dashboard only; on = right after it is made it goes to YouTube, and to Facebook/TikTok too if their auto is ON in Connections.</div>
+    </div>
+
+    <details class="card action-card buffer full advanced-card">
+      <summary>Offline Buffer <span class="scope">{{ch.name}} only</span></summary><div class="advanced-body">
+      <form method="post" action="/offline-buffer" onsubmit="return confirm('Prepare this offline buffer for {{ch.name}} only? Keep the PC online until it finishes.')">
+        <input type="hidden" name="channel" value="{{ch.id}}">
+        <div class="row">
+          <label class="field" style="max-width:130px">Days offline (1-14)
+            <input type="number" name="days" value="3" min="1" max="14">
+          </label>
+          <label class="field">Video type
+            <select name="content_mode" style="max-width:none;width:100%">
+              <option value="both" selected>Shorts + Long videos</option>
+              <option value="long">Long videos only</option>
+              <option value="short">Shorts only</option>
+            </select>
+          </label>
+        </div>
+        <label class="field" style="margin-top:12px">Optional content guideline
+          <input type="text" name="guideline" placeholder="e.g. Focus on animal stories and do not repeat topics">
+        </label>
+        <button class="green" type="submit" style="margin-top:12px">Prepare {{ch.name}} Offline Buffer</button>
+      </form>
+      <div class="action-note">Only {{ch.name}} videos are prepared. Keep this PC online until the job finishes; afterward YouTube publishes the private queue automatically every 3 hours.</div>
+      </div>
+    </details>
+
+    <details class="card action-card custom full advanced-card">
+      <summary>Custom Short <span class="scope">{{ch.name}} only</span></summary><div class="advanced-body">
+      <form method="post" action="/custom" class="row">
+        <input type="hidden" name="channel" value="{{ch.id}}">
+        <input type="text" name="prompt" placeholder="Type your short-video idea..." required style="flex:1;min-width:260px">
+        <select name="scenes" style="max-width:200px" title="Length: each scene is one sentence (~6-7 seconds)"><option value="5">~30 sec (5 scenes)</option><option value="6" selected>~40 sec (6 scenes)</option><option value="8">~1 min (8 scenes)</option><option value="12">~1.5 min (12 scenes)</option></select>
+        <label class="chk" title="Uploads to YouTube, and to Facebook/TikTok too if auto is ON in Connections"><input type="checkbox" name="upload" checked> Upload &amp; post</label>
+        <button type="submit">Create Custom Short</button>
+      </form>
+      </div>
+    </details>
+  </div>
+
+  <div class="row" style="justify-content:space-between;margin-top:18px">
+    <h2 style="margin:0">Live Creation Status</h2>
+    <span class="scope">{{ch.name}} only</span>
+  </div>
+  <div class="card jobs-box" data-job-scope="{{ch.id}}" style="margin-top:12px">
+    <div class="muted jobs-empty">No creation jobs yet.</div>
+  </div>
+
+  </section>
+  <section class="dash-section" id="section-system">
+  <div class="section-head"><h2>System &amp; Storage</h2><div class="muted">Images, API limits, backup and background jobs</div></div>
+  <div class="card" style="margin-bottom:18px">
+    <div class="row" style="justify-content:space-between;gap:12px">
+      <div><strong>📱 Phone notifications (Telegram)</strong>
+        <span class="chip">{{ '✅ connected' if phone.ready else '❌ not connected' }}</span>
+        <div class="hint">Every upload, every video held or flagged for review by Video QA (with Approve / Reject buttons), and autopilot changes go to your phone. Send /status in Telegram to get today's status.</div></div>
+    </div>
+    <ol class="hint" style="margin:10px 0 6px 18px;line-height:1.8">
+      <li>In Telegram, open <a href="https://t.me/BotFather" target="_blank">@BotFather</a> → <b>/newbot</b> → give it a name → paste the token you get here.</li>
+      <li>Open your new bot from the link BotFather gives you and click <b>Start</b>.</li>
+      <li>Click <b>Connect &amp; test</b>: a test message arrives on your phone.</li>
+      <li>Click <b>Send to GitHub</b> so the daily GitHub runs also send messages and read your Approve replies.</li>
+    </ol>
+    <form method="post" action="/phone/token" class="row" style="gap:8px">
+      <input type="hidden" name="channel" value="{{ch.id}}">
+      <input type="password" name="token" placeholder="{{ 'Token saved - paste a new one to replace' if phone.token else 'Bot token from @BotFather' }}" style="flex:1;min-width:260px" required>
+      <button class="ghost sm" type="submit">Save token</button>
+    </form>
+    <div class="row" style="gap:8px;margin-top:8px">
+      <form method="post" action="/phone/connect"><input type="hidden" name="channel" value="{{ch.id}}"><button class="green sm" type="submit" {{ '' if phone.token else 'disabled' }}>Connect &amp; test</button></form>
+      <form method="post" action="/phone/to-github" onsubmit="return confirm('Send the Telegram settings (with the other private files) to GitHub?')"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit" {{ '' if phone.ready else 'disabled' }}>Send to GitHub</button></form>
+    </div>
+  </div>
+  <div class="card" style="margin-bottom:18px">
+    <form method="post" action="/automation" class="row" style="justify-content:space-between;align-items:center;gap:12px">
+      <input type="hidden" name="channel" value="{{ch.id}}">
+      <div><strong>This PC's automation: {% if automation_on %}<span style="color:var(--ok)">ON</span>{% else %}<span style="color:var(--warn)">OFF</span>{% endif %}</strong>
+        <div class="hint">ON: while this dashboard is open it makes any of today's missing videos and uploads them. OFF: only the daily GitHub run does that; every button here still works. Keep it OFF while GitHub runs the channels, or both upload and share the same quota.</div></div>
+      <input type="hidden" name="on" value="{{'0' if automation_on else '1'}}">
+      <button class="{{'ghost' if automation_on else 'green'}} sm" type="submit">{{'Switch OFF' if automation_on else 'Switch ON'}}</button>
+    </form>
+  </div>
+
+  {% if assets %}
+  <h2>🖼 Asset Coverage</h2>
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <div>Images ready: <strong>{{assets.existing}}</strong> / {{assets.total}} &nbsp; Missing: <strong style="color:var(--warn)">{{assets.missing}}</strong></div>
+    </div>
+    <div class="bar"><i style="width:{{ (100*assets.existing/assets.total)|round(0,'floor') if assets.total else 0 }}%"></i></div>
+    <div class="row" style="margin-top:8px">
+      <form method="post" action="/asset-missing" class="row"><input type="hidden" name="channel" value="{{ch.id}}"><input type="number" name="count" value="10" min="1" max="50" style="width:76px"><button class="ghost sm" type="submit">Generate missing (AI/free)</button></form>
+      <form method="post" action="/asset-upgrade" class="row"><input type="hidden" name="channel" value="{{ch.id}}"><input type="number" name="count" value="30" min="1" max="200" style="width:76px"><button class="green sm" type="submit">⬆ Upgrade low-quality images</button></form>
+    </div>
+  </div>
+  {% endif %}
+
+  <h2>API &amp; Quota Center</h2>
+  <div class="card">
+    <div class="row">
+      <span class="chip">YouTube: {{'paused' if api.youtube_pause else 'ready'}}</span>
+      <span class="chip">Gemini: {{'ready' if api.gemini else 'not configured'}}</span>
+      <span class="chip">OpenAI: {{'ready' if api.openai else 'not configured'}}</span>
+      <span class="chip">Pollinations: {{'ready' if api.pollinations else 'off'}}</span>
+      <span class="chip">Openverse: ready</span><span class="chip">Wikimedia: ready</span><span class="chip">Notifications: {{'ready' if api.notifications else 'optional setup'}}</span>
+    </div>
+    <div class="hint" style="margin-top:12px">Paid OpenAI images today: <strong>{{api.openai_images_used}} / {{api.openai_images_limit}}</strong>. When OpenAI billing/quota is unavailable, the next free source is selected automatically.</div>
+    <div class="row" style="margin-top:10px"><strong>Image fallback order:</strong><span class="chip">1. OpenAI</span><span class="chip">2. Openverse (free)</span><span class="chip">3. Wikimedia (free)</span><span class="chip">Kids cartoon fallback: Pollinations</span></div>
+    <div class="card" style="margin-top:12px;padding:14px">
+      <div class="row" style="justify-content:space-between"><div><strong>Free AI images</strong> <span class="chip">{{'key connected' if api.pollinations_key else 'limited without key'}}</span><div class="hint">Add a free Pollinations key to reduce anonymous HTTP 429 errors. No text-board placeholder is used when a real image cannot be found.</div></div><a href="https://enter.pollinations.ai" target="_blank"><button class="ghost sm" type="button">Get Free Key</button></a></div>
+      <form method="post" action="/pollinations-key" class="row" style="margin-top:10px"><input type="hidden" name="channel" value="{{ch.id}}"><input type="password" name="api_key" placeholder="{{'Key saved - paste a new key to replace' if api.pollinations_key else 'Paste pk_ or sk_ key'}}" style="flex:1;min-width:240px"><button class="green sm" type="submit">Save Image Key</button></form>
+    </div>
+    <div class="card" style="margin-top:12px;padding:14px">
+      <div class="row" style="justify-content:space-between">
+        <div><strong>Thumbnails</strong>
+          <span class="chip">{{'custom thumbnails ON' if api.thumbnails_allowed else 'blocked by YouTube'}}</span>
+          <span class="chip" title="REQUIRE_THUMBNAIL in .env">{{'no upload without a verified thumbnail' if thumb_required else 'thumbnail check OFF'}}</span>
+          <span class="chip">{{'Pexels connected (free)' if api.pexels_key else 'Pexels key not set'}}</span>
+          <div class="hint">Every new video gets its own 16:9 thumbnail about its topic, with the title on it. Free Pexels stock photos are used first, then AI.
+          {% if not api.thumbnails_allowed %}YouTube refused custom thumbnails for {{ch.name}} — verify that channel at <a href="https://youtube.com/verify" target="_blank">youtube.com/verify</a>, then press "Thumbnails Are Verified".{% endif %}</div>
+        </div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <form method="post" action="/fix-thumbnails"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="limit" value="10"><button class="green sm" type="submit">🖼 Fix Thumbnails On YouTube (10)</button></form>
+        {% if not api.thumbnails_allowed %}<form method="post" action="/enable-thumbnails"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">✅ Thumbnails Are Verified</button></form>{% endif %}
+        <a href="https://www.pexels.com/api/" target="_blank"><button class="ghost sm" type="button">Get Free Pexels Key</button></a>
+      </div>
+      <form method="post" action="/pexels-key" class="row" style="margin-top:10px"><input type="hidden" name="channel" value="{{ch.id}}"><input type="password" name="api_key" placeholder="{{'Key saved - paste a new key to replace' if api.pexels_key else 'Paste your free Pexels API key'}}" style="flex:1;min-width:240px"><button class="green sm" type="submit">Save Pexels Key</button></form>
+    </div>
+    {% if api.youtube_pause %}<div class="hint">YouTube retry after: {{api.youtube_pause[1]}}</div>{% endif %}
+  </div>
+
+  <h2>💾 Storage (keep the app small)</h2>
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <div class="muted">Local: <strong>runs {{storage.runs_mb}} MB</strong> + <strong>assets {{storage.assets_mb}} MB</strong>
+        &nbsp;•&nbsp; Google Drive: {% if storage.drive %}<span style="color:var(--ok)">● connected</span>{% else %}<span style="color:var(--warn)">● not connected</span>{% endif %}</div>
+      <div class="row">
+        <form method="post" action="/drive-connect"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">🔗 Connect Google Drive</button></form>
+        <form method="post" action="/drive-backup" onsubmit="return confirm('Upload local videos to Drive and delete the local copies?')"><input type="hidden" name="channel" value="{{ch.id}}"><button class="green sm" type="submit">☁ Backup videos to Drive &amp; free space</button></form>
+      </div>
+    </div>
+    <div class="hint">Final videos move to your Drive folder and the local copies are removed, so the app stays small. Connect Drive once first.</div>
+  </div>
+
+  <h2>⚙️ Jobs</h2>
+  <div class="card jobs-box" data-job-scope="all"><div class="muted jobs-empty">No jobs yet.</div></div>
+
+  </section>
+  <style>
+    .st-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
+    .st-card{background:#141a2e;border:1px solid var(--line);border-radius:12px;padding:12px}
+    .st-row{display:flex;gap:12px;align-items:center;padding:10px 0;border-top:1px solid var(--line)}
+    .st-row img{border-radius:6px;flex:0 0 auto}
+    .st-badge{display:inline-block;font-size:12px;padding:3px 9px;border-radius:999px;background:#1d2440;white-space:nowrap}
+    .st-badge.weak,.st-badge.frame,.st-badge.wrong,.st-badge.worse{background:#3a1515;color:#ff9b9b}
+    .st-badge.shelf_frame,.st-badge.measuring{background:#3a2f12;color:var(--warn)}
+    .st-badge.good,.st-badge.better,.st-badge.ok{background:#123a1f;color:var(--ok)}
+    .st-big{font-size:42px;font-weight:800;line-height:1}
+    .st-steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-top:12px}
+    .st-step{background:#101527;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+    .st-step b{display:block;margin-bottom:4px}
+    details.st-more>summary{cursor:pointer;color:var(--muted);margin-top:10px}
+  </style>
+
+  {# ============================================================ SEO EXPERT #}
+  <section class="dash-section" id="section-seo">
+  <div class="section-head"><h2>SEO Expert</h2><div class="muted">Which videos are weak and what to change, in one click</div></div>
+
+  <div class="card" style="margin-bottom:14px">
+    <div class="row" style="justify-content:space-between;align-items:flex-start;gap:16px">
+      <div class="row" style="gap:16px;align-items:center">
+        {% set a = studio.audit.result if studio.audit else {} %}
+        <div class="st-big" style="color:{{ 'var(--ok)' if (a.score or 0) >= 70 else 'var(--warn)' }}">{{ a.score or '–' }}<span class="muted" style="font-size:15px">/100</span></div>
+        <div><b>Channel SEO score</b>
+          <div class="hint">{% if studio.audit %}{{studio.audit.created_at[:10]}} · {{ a.videos_seen }} videos · {{ 'with Analytics' if (a.data_used or {}).analytics else 'without Analytics' }}{% else %}No audit yet{% endif %}</div></div>
+      </div>
+      <div class="row" style="gap:8px">
+        <form method="post" action="/studio/seo-audit"><input type="hidden" name="channel" value="{{ch.id}}"><button class="green sm" type="submit">{{ 'Audit again' if studio.audit else 'Run audit' }}</button></form>
+        <form method="post" action="/studio/autopilot-run"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">🤖 Run autopilot now</button></form>
+        {% if not studio.analytics_on %}<form method="post" action="/analytics-connect"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Connect Analytics</button></form>{% endif %}
+      </div>
+    </div>
+    {% if a.problems %}
+    <div style="margin-top:14px"><b>3 things to do now</b></div>
+    <div class="st-steps">{% for p in a.problems[:3] %}
+      <div class="st-step"><b>{{loop.index}}. {{p.issue}}</b><div>{{p.fix}}</div></div>{% endfor %}</div>
+    {% endif %}
+    {% if a.topics %}
+    <div style="margin-top:14px"><b>Next topics</b> <span class="hint">🤖 Every day the SEO Expert adds one of these to "Next videos line" by itself (Competitors tab); the audit runs weekly by itself. You can also add one with the button.</span></div>
+    <div class="st-steps">{% for t in a.topics[:6] %}
+      <form method="post" action="/queue/add" class="st-step">
+        <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="seo"><input type="hidden" name="topic" value="{{t.title}}"><input type="hidden" name="hook" value="{{t.hook}}"><input type="hidden" name="anchor" value="seo">
+        <b>{{t.title}}</b><div class="hint">{{t.hook}}</div>
+        <button class="ghost sm" type="submit" style="margin-top:6px">➕ Add to next videos line</button>
+      </form>{% endfor %}</div>
+    {% endif %}
+    {% if a %}
+    <details class="st-more"><summary>Full report (all problems, keywords, formulas, data used)</summary>
+      <p>{{a.summary}}</p>
+      {% if a.problems %}<table style="width:100%;border-collapse:collapse;margin:6px 0 12px">{% for p in a.problems %}<tr style="border-top:1px solid var(--line);vertical-align:top"><td style="width:28%"><b>{{p.issue}}</b></td><td class="muted" style="width:36%">{{p.why}}</td><td>{{p.fix}}</td></tr>{% endfor %}</table>{% endif %}
+      {% if a.keywords %}<b>Keywords</b><div class="row" style="gap:6px;margin:6px 0 12px;flex-wrap:wrap">{% for k in a.keywords %}<span class="chip" title="{{k.intent}}">{{k.term}}</span>{% endfor %}</div>{% endif %}
+      {% if a.title_formulas %}<b>Title formulas</b><ul>{% for f in a.title_formulas %}<li>{{f}}</li>{% endfor %}</ul>{% endif %}
+      {% set du = a.data_used or {} %}{% if du.search_terms %}<b>People came by searching:</b> {% for t in du.search_terms %}<span class="chip">{{t[0]}} · {{t[1]}}</span> {% endfor %}{% endif %}
+    </details>{% endif %}
+  </div>
+
+
+  <div class="card" style="margin-bottom:14px" id="seo-log">
+    <div class="row" style="justify-content:space-between;gap:12px"><div><b>🤖 What the SEO Expert did</b>
+      <div class="hint">Record from {{seo_log.source}}{% if seo_log.fetched %} · {{seo_log.fetched}}{% endif %}. 7 days after each change, views/day before and after are measured.</div></div>
+      <div class="row" style="gap:6px;flex-wrap:wrap">
+        <span class="st-badge better">⬆ better {{seo_log.better or 0}}</span><span class="st-badge">= same {{seo_log.same or 0}}</span>
+        <span class="st-badge weak">⬇ worse {{seo_log.worse or 0}}</span><span class="st-badge measuring">⏳ measuring {{seo_log.waiting or 0}}</span></div></div>
+    {% for d in seo_log.days %}
+    <div style="margin-top:12px"><b>{{d.day}}</b></div>
+    {% for it in d['items'] %}
+    <div class="st-row" style="align-items:flex-start">
+      {% if it.video_id and it.kind in ('seo','thumbnail','cleanup') %}<a href="https://www.youtube.com/watch?v={{it.video_id}}" target="_blank"><img src="https://i.ytimg.com/vi/{{it.video_id}}/mqdefault.jpg" width="96" height="54" loading="lazy" style="border-radius:6px"></a>{% else %}<span style="font-size:22px;width:96px;text-align:center">{{it.icon}}</span>{% endif %}
+      <div style="flex:1;min-width:0"><b>{{it.icon}} {{it.label}}</b>
+        {% if it.kind == 'seo' and it.change %}<div style="font-size:13px"><span class="muted"><s>{{it.change.old_title}}</s></span><br>➜ <b>{{it.change.new_title}}</b></div>
+          <div class="hint">Changed: {{it.change.fields.replace(',', ', ')}} · at that time {{it.change.views_at_apply}} views, {{ '%.2f'|format(it.change.before_per_day or 0) }}/day</div>
+          {% if it.change.result %}<div style="font-size:12px;color:{{ 'var(--ok)' if it.change.result == 'better' else ('var(--warn)' if it.change.result == 'worse' else 'inherit') }}">After 7 days: {{ '%.2f'|format(it.change.after_per_day or 0) }}/day · {{ {'better':'⬆ better','worse':'⬇ worse','same':'= same'}.get(it.change.result, it.change.result) }}</div>{% else %}<div class="hint">⏳ Result 7 days after {{ it.at[:10] }}</div>{% endif %}
+        {% else %}<div style="font-size:13px">{{it.title}}</div><div class="hint">{{it.result}}</div>{% endif %}
+      </div>
+      <span class="muted" style="font-size:12px">{{it.at[11:16]}} UTC</span>
+    </div>{% endfor %}
+    {% else %}<div class="muted" style="margin-top:8px">Nothing recorded yet (if the GitHub status is still loading, check again in a moment).</div>{% endfor %}
+  </div>
+  <div class="card" style="margin-bottom:14px">
+    <div class="row" style="justify-content:space-between"><b>Videos ({{studio.rows|length}})</b>
+      <form method="post" action="/studio/load-videos"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="anchor" value="seo"><button class="ghost sm" type="submit">↻</button></form></div>
+    {% if studio.error %}<div class="hint" style="color:var(--warn)">{{studio.error}}</div>{% endif %}
+    {% for v in studio.rows %}
+    <div class="st-row">
+      <img src="https://i.ytimg.com/vi/{{v.id}}/mqdefault.jpg" width="112" height="63" loading="lazy">
+      <div style="flex:1;min-width:0"><a href="https://www.youtube.com/watch?v={{v.id}}" target="_blank" style="color:inherit"><b>{{v.title}}</b></a>
+        <div class="muted" style="font-size:12px">{{ 'Short' if v.short else 'Long' }} · {{v.views}} views · {{v.pace}}/day · {{v.age}} days old</div></div>
+      <span class="st-badge {{v.state}}">{{v.state_label}}</span>
+      <div class="row" style="gap:6px">
+        <a href="/?channel={{ch.id}}&vid={{v.id}}#seo"><button class="ghost sm" type="button">View</button></a>
+        {% if v.state == 'weak' %}<span class="hint" style="font-size:12px">🤖 Autopilot will fix it</span>{% endif %}
+        {% if v.privacy == 'public' and v.state != 'measuring' %}<form method="post" action="/studio/seo-auto" onsubmit="return confirm('Apply a new title, tags and description on YouTube now?')" title="No need to wait: optimize now"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="vid" value="{{v.id}}"><button class="ghost sm" type="submit" style="font-size:11px;padding:3px 8px">now</button></form>{% endif %}
+      </div>
+    </div>{% else %}<div class="muted">Videos did not load.</div>{% endfor %}
+  </div>
+
+  {% if studio.selected %}{% set v = studio.selected %}
+  <div class="card" style="margin-bottom:14px" id="seo-detail">
+    <form method="post" action="/studio/seo-video" class="row" style="justify-content:space-between">
+      <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="vid" value="{{v.id}}">
+      <div><b>{{v.title}}</b><div class="muted">To review and pick yourself first, use this</div></div>
+      <button class="ghost sm" type="submit">{{ 'Write again' if studio.seo_video else 'Write suggestions' }}</button>
+    </form>
+    {% if studio.seo_video %}{% set r = studio.seo_video.result %}
+    {% if r.why %}<div class="hint" style="margin:10px 0">{{r.why}}</div>{% endif %}
+    <form method="post" action="/studio/seo-apply" onsubmit="return confirm('Apply these changes on YouTube?')">
+      <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="vid" value="{{v.id}}">
+      <label class="row" style="gap:6px;margin-top:8px"><input type="checkbox" name="apply" value="title" checked> <b>Title</b></label>
+      {% for t in r.titles %}<label class="row" style="gap:6px;margin-left:20px"><input type="radio" name="title" value="{{t}}" {{ 'checked' if loop.index0 == r.best }}> {{t}}</label>{% endfor %}
+      <label class="row" style="gap:6px;margin-top:10px"><input type="checkbox" name="apply" value="tags" checked> <b>Tags</b></label>
+      <input name="tags" value="{{r.tags|join(', ')}}" style="width:100%">
+      <label class="row" style="gap:6px;margin-top:10px"><input type="checkbox" name="apply" value="description"> <b>Description</b></label>
+      <textarea name="description" rows="7" style="width:100%">{{r.description}}</textarea>
+      <button class="green sm" type="submit" style="margin-top:8px">Apply on YouTube</button>
+    </form>{% endif %}
+  </div>{% endif %}
+
+  <details class="card st-more" style="margin-bottom:14px"><summary><b>What changed and the results</b> ({{studio.changes|length}} changes · autopilot log)</summary>
+    <form method="post" action="/studio/seo-measure" style="margin:8px 0"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Check results</button></form>
+    {% for c in studio.changes %}
+    <div class="st-row"><span class="st-badge {{c.result or 'measuring'}}">{{ {'better':'⬆ better','worse':'⬇ worse','same':'≈ same'}.get(c.result, '⏳ 7 days') }}</span>
+      <div style="flex:1"><b>{{(c.new_title or c.video_id)[:70]}}</b><div class="muted" style="font-size:12px">{{c.applied_at[:10]}} · {{c.fields}} · before {{ '%.1f'|format(c.before_per_day) if c.before_per_day is not none else '-' }}/day → after {{ '%.1f'|format(c.after_per_day) if c.after_per_day is not none else '…' }}/day</div></div></div>
+    {% endfor %}
+    {% for l in studio.autopilot.log[:15] %}<div class="muted" style="font-size:12px;padding:3px 0">🤖 {{l.at[:16].replace('T',' ')}} · {{l.kind}} · {{l.title[:50]}} · {{l.result[:90]}}</div>{% endfor %}
+  </details>
+  </section>
+
+  {# ============================================================ THUMBNAIL STUDIO #}
+  <section class="dash-section" id="section-thumbs">
+  <div class="section-head"><h2>Thumbnail Studio</h2><div class="muted">Checks every video's thumbnail and fixes wrong ones itself ({{studio.style or 'no style'}} style)</div></div>
+  {% set bad = studio.health|selectattr('problem')|list %}
+  <div class="card" style="margin-bottom:14px">
+    <div class="row" style="justify-content:space-between;gap:12px">
+      <div><span class="st-big" style="color:{{ 'var(--ok)' if not bad else 'var(--warn)' }}">{{ bad|length }}</span> <b>thumbnails to fix</b>
+        <div class="hint">{% if studio.health %}{{ studio.health|length }} videos checked · {{ (studio.health|map(attribute='checked_at')|max)[:16].replace('T',' ') }}{% else %}Not checked yet{% endif %} · 🤖 Guardian checks every ~2 hours and puts the saved card back; autopilot makes a new design every day. You don't need to click anything.</div></div>
+      <div class="row" style="gap:8px">
+        <form method="post" action="/studio/thumbs-check"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">🔍 Check all</button></form>
+        <form method="post" action="/studio/thumbs-fix" onsubmit="return confirm('Fix all wrong thumbnails?')"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit" {{ '' if bad else 'disabled' }}>🛠 Fix all now</button></form>
+      </div>
+    </div>
+    <div class="hint" style="margin-top:6px">Fixing: the bot's saved card is put back; if there is none, a new card is made from the SEO Expert's title (1 Cloudflare image).</div>
+  </div>
+  <div class="card" style="margin-bottom:14px">
+    {% for h in studio.health %}
+    <div class="st-row">
+      <img src="https://i.ytimg.com/vi/{{h.video_id}}/{{ 'sardefault' if h.short else 'mqdefault' }}.jpg" height="{{ 96 if h.short else 63 }}" width="{{ 54 if h.short else 112 }}" style="object-fit:cover" loading="lazy">
+      <div style="flex:1;min-width:0"><b>{{h.title}}</b><div class="muted" style="font-size:12px">{{ 'Short' if h.short else 'Long' }}{% if h.note %} · {{h.note}}{% endif %}</div></div>
+      <span class="st-badge {{h.state}}">{{h.label}}</span>
+      <div class="row" style="gap:6px">
+        {% if h.problem %}<span class="hint" style="font-size:12px">🤖 Will be fixed automatically</span>
+        <form method="post" action="/studio/thumbs-fix" title="No need to wait: fix it now"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="vid" value="{{h.video_id}}"><button class="ghost sm" type="submit" style="font-size:11px;padding:3px 8px">now</button></form>{% endif %}
+        <a href="/?channel={{ch.id}}&vid={{h.video_id}}#thumbs"><button class="ghost sm" type="button">New design</button></a>
+      </div>
+    </div>{% else %}<div class="muted">Click "Check all": every video's thumbnail will be checked on YouTube.</div>{% endfor %}
+  </div>
+  {% if studio.selected %}{% set v = studio.selected %}
+  <div class="card" style="margin-bottom:14px">
+    <div class="row" style="gap:14px;align-items:flex-start">
+      <img src="{{v.thumb}}" style="width:{{ '110px' if v.short else '200px' }};border-radius:6px">
+      <form method="post" action="/studio/thumb-design" style="flex:1">
+        <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="vid" value="{{v.id}}">
+        <b>{{v.title}}</b>
+        <input name="direction" placeholder="Design idea (optional)" style="width:100%;margin:8px 0">
+        <div class="row"><select name="count"><option>1</option><option selected>2</option><option>3</option></select><button class="green sm" type="submit">Make design</button></div>
+      </form>
+    </div>
+    {% if studio.variants %}
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax({{ '190px' if v.short else '300px' }},1fr));gap:12px;margin-top:12px">
+      {% for d in studio.variants %}
+      <div class="st-card">
+        <img src="/studio/thumb/{{ch.id}}/{{v.id}}/{{d.file}}" style="width:100%;border-radius:6px">
+        <form method="post" action="/studio/thumb-set" onsubmit="return confirm('Set this thumbnail on YouTube?')" style="margin:6px 0"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="vid" value="{{v.id}}"><input type="hidden" name="file" value="{{d.file}}"><button class="green sm" type="submit" {{ 'disabled' if d.check != 'ok' }}>Set on YouTube</button></form>
+        {% if studio.editable %}<form method="post" action="/studio/thumb-redraw"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="vid" value="{{v.id}}"><input type="hidden" name="file" value="{{d.file}}">
+          {% for k in studio.editable %}<input name="{{k}}" value="{{d.plan.get(k, '')}}" placeholder="{{k}}" style="width:100%;margin-top:4px">{% endfor %}
+          <button class="ghost sm" type="submit" style="margin-top:4px">Redo with my words</button></form>{% endif %}
+      </div>{% endfor %}
+    </div>{% endif %}
+  </div>{% endif %}
+  </section>
+
+  {# ============================================================ GROWTH #}
+  <section class="dash-section" id="section-growth">
+  <div class="section-head"><h2>🚀 Growth</h2><div class="muted">What the GitHub runs do to grow the channels, on their own, every run</div></div>
+
+  <div class="card" style="margin-bottom:14px"><b>💰 Road to monetization</b>
+    <span class="hint">YouTube Partner Program: 1,000 subscribers + 4,000 watch hours (12 months) or 10M Shorts views (90 days). Early door (memberships, Super Thanks): 500 subs + 3,000 h or 3M Shorts views.</span>
+    {% for m in growth.money %}
+    <div style="margin-top:10px"><b>{{m.name}}</b> <span class="muted" style="font-size:12px">checked {{m.checked_at[:16]|replace('T',' ')}}</span>
+      {% set f = m.progress.full %}
+      <div class="muted" style="font-size:13px">👥 {{m.subs}} / 1,000 subs ({{f.subs_pct}}%) ·
+        ⏱ {{ m.hours if m.hours is not none else '?' }} / 4,000 h ({{ f.hours_pct if f.hours_pct is not none else '?' }}%) ·
+        ▶ {{ '{:,}'.format(m.shorts_views) if m.shorts_views is not none else '?' }} / 10M Shorts views ({{ f.shorts_pct if f.shorts_pct is not none else '?' }}%)
+        {% if f.eligible %}<span class="chip" style="background:#1f5a35">✅ eligible: apply in YouTube Studio</span>{% endif %}
+        {% if not m.analytics %}<span class="hint">(watch hours need this channel's Analytics connection)</span>{% endif %}</div>
+      <div style="height:6px;background:#2a2f3a;border-radius:3px;margin-top:4px"><div style="height:6px;border-radius:3px;background:#3f7a5a;width:{{f.subs_pct}}%"></div></div>
+    </div>
+    {% else %}<div class="muted" style="font-size:13px">No numbers yet; the next GitHub run checks them.</div>{% endfor %}
+  </div>
+
+  <div class="card" style="margin-bottom:14px"><b>🛡 YouTube Partner Program readiness</b>
+    <span class="hint">Checks every video and each channel for what gets monetization refused: templated "repetitive" content, reused clips without commentary, misleading titles, missing AI disclosure. A score is a guide, not a promise from YouTube.</span>
+    {% for p in growth.policy %}
+    <div style="margin-top:8px"><b>{{p.name}}</b> <span class="chip" style="background:{{ '#1f5a35' if p.score >= 80 else '#6a4a12' if p.score >= 60 else '#6a1d1d' }}">{{p.score|round|int}}/100</span>
+      <span class="muted" style="font-size:12px">{{p.at[:10]}}</span>
+      <ul style="margin:4px 0 0 18px;font-size:13px">{% for f in p.fixes %}<li>{{f}}</li>{% endfor %}</ul></div>
+    {% else %}<div class="muted" style="font-size:13px">The first audit runs on the next GitHub run.</div>{% endfor %}
+  </div>
+
+  <div class="card" style="margin-bottom:14px"><b>✅ Script fact check &amp; repetition</b>
+    <span class="hint">Every new script: claims checked against Wikipedia (wrong ones fixed, unproven ones hedged), repeated lines and filler removed.</span>
+    {% for c in growth.script_checks %}<div class="muted" style="font-size:13px;margin-top:4px">{{c.at[:16]|replace('T',' ')}} · <b>{{c.name}}</b>: {{c.title}} · {{c.verdict}}{% if c.fixes %} · {{c.fixes}} fix(es){% endif %}</div>
+    {% else %}<div class="muted" style="font-size:13px">No script checked yet.</div>{% endfor %}
+  </div>
+
+  <div class="card" style="margin-bottom:14px"><b>🧠 Learning Brain</b>
+    <span class="hint">Which hook types, video lengths and visual mixes get more views and retention, and a 30-day forecast. Advice goes to the script writer only when each compared group has 8+ videos.</span>
+    {% for l in growth.learning %}<div style="margin-top:8px;font-size:13px"><b>{{l.channel}}</b> <span class="muted" style="font-size:12px">{{l.videos}} videos · {{(l.updated or '')[:10]}}</span>
+      <div class="muted">🎣 Hooks: {% if l.hook_prefer %}prefer {{l.hook_prefer}}{% if l.hook_avoid %}, fewer {{l.hook_avoid}}{% endif %}{% elif l.hook_leans %}leans {{l.hook_leans}} (not enough data yet){% else %}not enough data yet{% endif %}</div>
+      <div class="muted">⏱ Length: {{ l.short_length or l.length_note or 'not enough data yet' }}</div>
+      <div class="muted">🔮 Next 30 days: {{l.forecast_views}} views · {{l.forecast_subs}} subscribers{% if l.backtest_error_pct is not none %} (last test off by {{l.backtest_error_pct}}%){% endif %}</div></div>
+    {% else %}<div class="muted" style="font-size:13px">Builds up after the next GitHub runs.</div>{% endfor %}
+  </div>
+
+  <div class="card" style="margin-bottom:14px"><b>📊 Weekly report</b> <span class="hint">Sent to Telegram every Monday.</span>
+    {% for w in growth.weekly %}<pre style="white-space:pre-wrap;font-size:12px;margin-top:8px">{{w.text}}</pre>
+    {% else %}<div class="muted" style="font-size:13px">The first report comes on Monday.</div>{% endfor %}
+  </div>
+
+  <div class="card" style="margin-bottom:14px"><b>🏆 Winning Shorts → long video + Part 2</b>
+    <span class="hint">A Short 2-10 days old with at least twice the channel's usual views gets a deeper long video and a Part 2 Short in its line; once the long one is public both descriptions link to each other.</span>
+    {% for w in growth.winners %}
+    <div class="st-row"><span class="st-badge measuring">{{ (w.views / w.median)|round(1) if w.median else '' }}x</span>
+      <div style="flex:1;min-width:0"><b>{{w.title}}</b> <span class="muted" style="font-size:12px">{{w.name}} · {{w.views}} views</span>
+        <div class="muted" style="font-size:12px">→ long: {{w.long_title or '…'}} {% if w.linked_at %}· 🔗 linked {{w.linked_at[:10]}}{% endif %}</div></div></div>
+    {% else %}<div class="muted" style="font-size:13px">No winner yet.</div>{% endfor %}
+  </div>
+
+  <div class="card" style="margin-bottom:14px"><b>⚡ Breaking news Shorts</b>
+    <span class="hint">Every run reads the last 24 h of news in each channel's niche; a strong fit jumps to the front of the line (max 1 a day per channel).</span>
+    {% for b in growth.breaking %}<div class="muted" style="font-size:13px;margin-top:4px">{{b.added_at[:16]|replace('T',' ')}} · <b>{{b.name}}</b>: {{b.title}} <span style="font-size:12px">(news: {{b.from_title}})</span></div>
+    {% else %}<div class="muted" style="font-size:13px">None yet.</div>{% endfor %}
+  </div>
+
+  <div class="card" style="margin-bottom:14px"><b>📚 Series playlists</b>
+    <span class="hint">New public videos go into themed playlists, so a viewer who finishes one is offered the next.</span>
+    {% for s in growth.series %}<div class="muted" style="font-size:13px;margin-top:4px"><b>{{s.name}}</b>: <a href="https://www.youtube.com/playlist?list={{s.playlist_id}}" target="_blank">{{s.series}}</a> ({{s.videos}} videos)</div>
+    {% else %}<div class="muted" style="font-size:13px">None yet.</div>{% endfor %}
+  </div>
+
+  <div class="card" style="margin-bottom:14px"><b>🖼 Thumbnail A/B tests</b>
+    <span class="hint">Long videos get two thumbnails; each shows for a while and the one with more views per hour stays. (YouTube does not give click rates to the API, so views decide.)</span>
+    {% for t in growth.ab %}<div class="muted" style="font-size:13px;margin-top:4px">{{ t.channel }} · <b>{{ t.title }}</b>: {{ t.state }}{% if t.winner %} · winner {{t.winner}}{% endif %}</div>
+    {% else %}<div class="muted" style="font-size:13px">No test yet.</div>{% endfor %}
+  </div>
+
+  <div class="card" style="margin-bottom:14px"><b>💬 Comment replies</b>
+    <span class="hint">A first comment on each new video and short, friendly replies to viewers' questions. (YouTube does not let the API pin comments: pin by hand in the app if you like one.)</span>
+    {% for c in growth.comments %}<div class="muted" style="font-size:13px;margin-top:4px">{{ c.when }} · {{ c.channel }}: {{ c.text }}</div>
+    {% else %}<div class="muted" style="font-size:13px">Nothing yet.</div>{% endfor %}
+  </div>
+
+  <div class="card" style="margin-bottom:14px"><b>📝 Community post drafts</b>
+    <span class="hint">YouTube has no API for Community posts. The bot writes one a day per channel and sends it to Telegram; paste it in the YouTube app (Create → Post).</span>
+    {% for d in growth.community %}
+    <div style="margin-top:10px"><b>{{d.name}}</b> <span class="muted" style="font-size:12px">{{d.day}} · {{d.data.kind}}</span>
+      <div style="white-space:pre-wrap;font-size:13px">{{d.data.text}}</div>
+      {% if d.data.kind == 'poll' %}<ol style="margin:4px 0 0 18px;font-size:13px">{% for o in d.data.options %}<li>{{o}}</li>{% endfor %}</ol>
+      {% if d.data.answer %}<div class="muted" style="font-size:12px">Answer: {{d.data.answer}}</div>{% endif %}{% endif %}</div>
+    {% else %}<div class="muted" style="font-size:13px">None yet.</div>{% endfor %}
+  </div>
+
+  <div class="card" style="margin-bottom:14px"><b>📉 Retention lessons</b>
+    <span class="hint">Every 3 days the bot reads each channel's audience retention curves, finds the line where viewers leave, and gives the script writer rules from it.</span>
+    {% for l in growth.lessons %}
+    <div style="margin-top:8px"><b>{{l.name}}</b> <span class="muted" style="font-size:12px">{{l.kind}} · {{l.created_at[:10]}}</span>
+      <ul style="margin:4px 0 0 18px;font-size:13px">{% for r in l.rules %}<li>{{r}}</li>{% endfor %}</ul></div>
+    {% else %}<div class="muted" style="font-size:13px">Not enough views yet.</div>{% endfor %}
+  </div>
+  </section>
+
+  {# ============================================================ COMPETITORS #}
+  <section class="dash-section" id="section-upcoming">
+  <div class="section-head"><h2>📋 Upcoming Topics</h2><div class="muted">What each channel makes next: the SEO Expert's picks, your own topics and hot competitor subjects, in the order the daily runs take them</div></div>
+  <div class="card" style="margin-bottom:14px">
+    <b>All channels</b> <span class="hint">When a channel's line is empty, its daily run picks a hot competitor subject or one from its own topic list.</span>
+    {% for c in upcoming_all %}
+    <div style="margin-top:12px"><b>{{c.name}}</b> <span class="chip">{{c.waiting|length}} waiting</span>
+      {% if c.id != ch.id %}<a class="chip" href="/?channel={{c.id}}#upcoming" style="text-decoration:none">Open</a>{% endif %}</div>
+    {% for q in c.waiting %}
+    <div class="st-row"><span class="st-badge measuring">⏳ {{loop.index}}</span>
+      <div style="flex:1;min-width:0"><b>{{q.title}}</b>
+        <div class="muted" style="font-size:12px">{{ {'winner':'🏆 follow-up to a winning Short','breaking':'⚡ today\'s news (goes first)','anniversary':'📅 anniversary in 3 days (goes first)','repurpose':'✂️ part of a long video'}.get(q.source) or ('🤖 picked by SEO Expert' if q.auto else {'owner':'👤 added by you','seo':'🔎 SEO Expert (added by you)','competitor':'🔥 hot competitor topic'}.get(q.source, q.source)) }}{% if q.ratio %} · {{q.ratio}}x{% endif %} · {{ {'any':'Short/Long','short':'Short','long':'Long'}.get(q.kind, q.kind) }} · added {{q.added_at[:10]}}</div></div></div>
+    {% else %}<div class="muted" style="font-size:13px">Nothing waiting.</div>{% endfor %}
+    {% for q in c.made %}<div class="muted" style="font-size:12px;margin-left:6px">✅ made {{q.used_at[:10]}}: {{q.our_title or q.title}}</div>{% endfor %}
+    {% endfor %}
+    {% if not queue.from_github %}<div class="hint" style="margin-top:6px">Loading GitHub status; the "made" state will show in a moment.</div>{% endif %}
+  </div>
+  <h3 style="margin:6px 0 10px">{{ch.name}}: add, reorder or remove</h3>
+  <div class="card" style="margin-bottom:14px;border-color:#3f7a5a" id="next-line">
+    <div class="row" style="justify-content:space-between;gap:12px;align-items:flex-start">
+      <div><b>📋 Next videos line</b> <span class="chip">{{queue.waiting}} waiting</span>
+        <div class="hint">Topics here go straight to GitHub. This channel's next daily run takes its topic from this line first, then from competitors and our own list. The script, title and pictures are always our own. The <b>➕ Line</b> buttons in SEO Expert, Analyse and hot topics also add here.</div></div>
+    </div>
+    <form method="post" action="/queue/add" class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
+      <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="owner"><input type="hidden" name="anchor" value="upcoming">
+      <input name="title" placeholder="Topic, like: Could thorium reactors power cities by 2050?" style="flex:2;min-width:260px" required>
+      <input name="hook" placeholder="Hook (optional): what the first line should be" style="flex:2;min-width:200px">
+      <select name="kind"><option value="any">Short or Long</option><option value="short">Short only</option><option value="long">Long only</option></select>
+      <button class="green sm" type="submit">➕ Add to line</button>
+    </form>
+    {% for q in queue.rows %}
+    <div class="st-row">
+      <span class="st-badge {{ 'better' if q.state == 'used' else 'measuring' }}">{{ '✅ made' if q.state == 'used' else '⏳ number ' ~ loop.index }}</span>
+      <div style="flex:1;min-width:0"><b>{{q.title}}</b>
+        <div class="muted" style="font-size:12px">{{ {'winner':'🏆 follow-up to a winning Short','breaking':'⚡ today\'s news (goes first)','anniversary':'📅 anniversary in 3 days (goes first)','repurpose':'✂️ part of a long video'}.get(q.source) or ('🤖 picked by SEO Expert' if q.auto else {'owner':'👤 added by you','seo':'🔎 SEO Expert (added by you)','competitor':'🔥 hot competitor topic'}.get(q.source, q.source)) }}{% if q.ratio %} · {{q.ratio}}x{% endif %} · {{ {'any':'Short/Long','short':'Short','long':'Long'}.get(q.kind, q.kind) }} · {{q.added_at[:10]}}{% if q.hook %} · hook: "{{q.hook[:80]}}"{% endif %}</div>
+        {% if q.state == 'used' %}<div style="font-size:12px;color:var(--ok)">{{q.used_at[:16].replace('T',' ')}} · {{q.our_title or 'video made'}}</div>{% endif %}</div>
+      {% if q.state != 'used' %}<div class="row" style="gap:6px">
+        {% if not q.auto %}<form method="post" action="/queue/up"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{q.id}}"><button class="ghost sm" type="submit" title="Move up">↑</button></form>{% endif %}
+        <form method="post" action="/queue/remove"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{q.id}}"><button class="ghost sm" type="submit" title="Remove">✕</button></form></div>{% endif %}
+    </div>{% else %}<div class="muted" style="margin-top:8px">The line is empty. When it is empty, the bot picks a hot competitor topic or one from our own list.</div>{% endfor %}
+    {% if not queue.from_github %}<div class="hint" style="margin-top:6px">Loading GitHub status; the "made" state will show in a moment.</div>{% endif %}
+  </div>
+
+  </section>
+
+  <section class="dash-section" id="section-rivals">
+  <div class="section-head"><h2>Competitors</h2><div class="muted">Topics working for them, made into our own, better videos</div></div>
   <div class="card" style="margin-bottom:14px">
     <div class="row" style="justify-content:space-between;gap:12px;align-items:flex-start">
-      <div><b>Kaise kaam karta hai</b>
-        <div class="hint">🤖 <b>Sab khud hota hai, aap ko kuch dabana nahi.</b> 1) Competitors ki pichle 30 din ki videos padhi jati hain. 2) Jo video un ke aam se kai guna zyada chali (<b>Nx</b>), us ka topic "garam" hai. 3) Roz ka GitHub run khud sab se garam topic par hamari apni video banata hai (un ke alfaaz, footage ya thumbnail kabhi copy nahi). Neeche kisi bhi topic par abhi bhi bana sakte hain, ya <b>🔍 Analyse</b> se dekhein us video mein kya kaam kar raha hai.</div></div>
-      <form method="post" action="/studio/competitor-hooks"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Patterns ka tajziya</button></form>
+      <div><b>How it works</b>
+        <div class="hint">🤖 <b>It all runs by itself; you don't need to click anything.</b> 1) Competitors' videos from the last 30 days are read. 2) A video that did many times better than their usual (<b>Nx</b>) has a "hot" topic. 3) The daily GitHub run makes our own video on the hottest topic (their words, footage or thumbnails are never copied). You can still make one now on any topic below, or use <b>🔍 Analyse</b> to see what works in that video.</div></div>
+      <form method="post" action="/studio/competitor-hooks"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Analyse patterns</button></form>
     </div>
     <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:10px">{% for c in comp.channels %}
       <a href="{{c.link}}" target="_blank" class="chip" style="text-decoration:none">{% if c.avatar %}<img src="{{c.avatar}}" style="width:16px;height:16px;border-radius:50%;vertical-align:middle"> {% endif %}{{c.name or c.url}} · {{c.subs_text}}</a>{% endfor %}
-      <details style="display:inline-block"><summary class="chip" style="cursor:pointer">✎ Competitors badlo</summary>
+      <details style="display:inline-block"><summary class="chip" style="cursor:pointer">✎ Change competitors</summary>
         <form method="post" action="/competitors/save" class="row" style="gap:8px;margin-top:8px"><input type="hidden" name="channel" value="{{ch.id}}">
-          <textarea name="urls" rows="3" placeholder="https://www.youtube.com/@name (ek line mein ek)" style="min-width:360px">{{ (comp.channels|map(attribute='url')|list)|join('\n') }}</textarea>
+          <textarea name="urls" rows="3" placeholder="https://www.youtube.com/@name (one per line)" style="min-width:360px">{{ (comp.channels|map(attribute='url')|list)|join('\n') }}</textarea>
           <button class="ghost sm" type="submit">Save &amp; read</button></form></details>
     </div>
   </div>
 
-  <div class="hint" style="margin:0 0 14px">📋 Agli videos ki line, SEO Expert ke topics aur trending topics ab <a href="#topics" onclick="showSection('topics');return false;"><b>💡 New Topics</b></a> tab mein hain.</div>
+  <div class="card" style="margin-bottom:14px"><b>📋 Next videos line</b> <span class="hint">has its own tab now: <a href="#upcoming" onclick="showSection('upcoming');return false">📋 Upcoming Topics</a>. The ➕ Line buttons below still add to it.</span></div>
 
   {% if studio.cv_analysis %}{% set z = studio.cv_analysis.result %}
   <div class="card" style="margin-bottom:14px;border-color:#5268a5" id="cv">
     <div class="row" style="gap:14px;align-items:flex-start">
       <img src="https://i.ytimg.com/vi/{{z.video_id}}/mqdefault.jpg" width="240" style="border-radius:8px">
-      <div style="flex:1"><b>{{z.their_title}}</b><div class="muted">{{z.channel_title}} · {{z.views}} views · {{ '%.1f'|format(z.ratio or 0) }}x aam se{% if not z.saw_thumbnail %} · thumbnail dekha nahi ja saka{% endif %}</div>
+      <div style="flex:1"><b>{{z.their_title}}</b><div class="muted">{{z.channel_title}} · {{z.views}} views · {{ '%.1f'|format(z.ratio or 0) }}x usual{% if not z.saw_thumbnail %} · could not see the thumbnail{% endif %}</div>
         <div style="margin-top:8px;font-size:15px">💡 {{z.verdict}}</div></div>
     </div>
     <div class="st-steps">
-      <div class="st-step"><b>🎣 Hook</b>{{z.hook.promise}}<div class="hint">{{z.hook.type}} · shuru mein shayad: "{{z.hook.likely_opening}}"</div></div>
-      <div class="st-step"><b>🏷 Title</b>{{z.title.formula}}<div class="hint">Taqatwar alfaaz: {{(z.title.power_words or [])|join(', ')}}</div></div>
+      <div class="st-step"><b>🎣 Hook</b>{{z.hook.promise}}<div class="hint">{{z.hook.type}} · likely opening: "{{z.hook.likely_opening}}"</div></div>
+      <div class="st-step"><b>🏷 Title</b>{{z.title.formula}}<div class="hint">Power words: {{(z.title.power_words or [])|join(', ')}}</div></div>
       <div class="st-step"><b>🖼 Thumbnail</b>"{{z.thumbnail.text}}" · {{z.thumbnail.emotion}} · {{z.thumbnail.colours}}<div class="hint">{{z.thumbnail.why_it_gets_clicks}}</div></div>
       <div class="st-step"><b>🔎 SEO</b>{{z.seo.main_keyword}}<div class="hint">{{z.seo.tags_strategy}} {{z.seo.description_strategy}}</div></div>
     </div>
-    {% if z.what_we_can_do_better %}<div style="margin-top:12px"><b>Hum behtar kya kar sakte hain</b><ul>{% for x in z.what_we_can_do_better %}<li>{{x}}</li>{% endfor %}</ul></div>{% endif %}
-    {% if z.our_video %}<div class="st-step" style="border-color:var(--ok)"><b>✅ Hamari video ka idea</b>{{z.our_video.title}}<div class="hint">Hook: "{{z.our_video.hook}}" · Thumbnail: {{z.our_video.thumbnail_text}} · {{z.our_video.angle}}</div>
+    {% if z.what_we_can_do_better %}<div style="margin-top:12px"><b>What we can do better</b><ul>{% for x in z.what_we_can_do_better %}<li>{{x}}</li>{% endfor %}</ul></div>{% endif %}
+    {% if z.our_video %}<div class="st-step" style="border-color:var(--ok)"><b>✅ Our video idea</b>{{z.our_video.title}}<div class="hint">Hook: "{{z.our_video.hook}}" · Thumbnail: {{z.our_video.thumbnail_text}} · {{z.our_video.angle}}</div>
       <div class="row" style="gap:8px;margin-top:8px">
-        <form method="post" action="/queue/add"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="topic" value="{{z.our_video.title}}"><input type="hidden" name="hook" value="{{z.our_video.hook}}"><input type="hidden" name="anchor" value="rivals"><button class="ghost sm" type="submit">➕ Agli video ki line</button></form>
-        <form method="post" action="/studio/competitor-make"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="video_id" value="{{z.video_id}}"><input type="hidden" name="kind" value="short"><button class="green sm" type="submit">Short banao</button></form>
-        <form method="post" action="/studio/competitor-make"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="video_id" value="{{z.video_id}}"><input type="hidden" name="kind" value="long"><button class="ghost sm" type="submit">Long banao</button></form>
+        <form method="post" action="/queue/add"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="topic" value="{{z.our_video.title}}"><input type="hidden" name="hook" value="{{z.our_video.hook}}"><input type="hidden" name="anchor" value="rivals"><button class="ghost sm" type="submit">➕ Add to next videos line</button></form>
+        <form method="post" action="/studio/competitor-make"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="video_id" value="{{z.video_id}}"><input type="hidden" name="kind" value="short"><button class="green sm" type="submit">Make Short</button></form>
+        <form method="post" action="/studio/competitor-make"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="video_id" value="{{z.video_id}}"><input type="hidden" name="kind" value="long"><button class="ghost sm" type="submit">Make Long</button></form>
       </div></div>{% endif %}
   </div>{% endif %}
 
-  <h3 style="margin:6px 0 10px">🔥 Garam topics (pichle 30 din)</h3>
+  <h3 style="margin:6px 0 10px">🔥 Hot topics (last 30 days)</h3>
   <div class="st-grid">{% for v in comp.videos[:30] %}
     <div class="st-card">
       <a href="https://www.youtube.com/watch?v={{v.video_id}}" target="_blank"><img src="{{v.thumb}}" style="width:100%;border-radius:8px" loading="lazy"></a>
       <div style="font-size:13.5px;margin-top:6px"><b>{{v.title}}</b></div>
       <div class="muted" style="font-size:12px">{{v.competitor_name}} · {{v.views_text}} views · {{v.age}}</div>
       <div class="row" style="gap:6px;margin-top:6px;flex-wrap:wrap">
-        <span class="st-badge {{ 'good' if (v.ratio or 0) >= 3 else '' }}">{{v.ratio}}x aam se</span>
-        <span class="st-badge {{ 'better' if v.state == 'made' else ('measuring' if v.state == 'making' else '') }}">{{ {'made':'✅ hamari bani','making':'⏳ ban rahi','next':'➡ agli baari','skip':'kam garam'}.get(v.state, v.state) }}</span>
+        <span class="st-badge {{ 'good' if (v.ratio or 0) >= 3 else '' }}">{{v.ratio}}x usual</span>
+        <span class="st-badge {{ 'better' if v.state == 'made' else ('measuring' if v.state == 'making' else '') }}">{{ {'made':'✅ ours made','making':'⏳ being made','next':'➡ next up','skip':'not hot enough'}.get(v.state, v.state) }}</span>
       </div>
-      {% if v.our_title %}<div class="hint" style="font-size:12px">Hamari: {{v.our_title[:60]}}</div>{% endif %}
+      {% if v.our_title %}<div class="hint" style="font-size:12px">Ours: {{v.our_title[:60]}}</div>{% endif %}
       <div class="row" style="gap:6px;margin-top:8px">
         <form method="post" action="/studio/competitor-analyse"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="video_id" value="{{v.video_id}}"><button class="ghost sm" type="submit">🔍 Analyse</button></form>
-        <form method="post" action="/queue/add" title="Agli video isi subject par (GitHub)"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="competitor"><input type="hidden" name="title" value="{{v.title}}"><input type="hidden" name="from_title" value="{{v.title}}"><input type="hidden" name="ratio" value="{{v.ratio}}"><input type="hidden" name="kind" value="{{ 'short' if v.short else 'long' }}"><input type="hidden" name="anchor" value="rivals"><button class="green sm" type="submit">➕ Line</button></form>
-        {% if v.state == 'next' %}<span class="hint" style="font-size:12px">🤖 Roz ka run khud banayega</span>
-        <form method="post" action="/studio/competitor-make" title="Intezar nahi karna? Abhi PC par banao"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="video_id" value="{{v.video_id}}"><input type="hidden" name="kind" value="{{ 'short' if v.short else 'long' }}"><button class="ghost sm" type="submit" style="font-size:11px;padding:3px 8px">abhi</button></form>{% endif %}
+        <form method="post" action="/queue/add" title="Next video on this subject (GitHub)"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="competitor"><input type="hidden" name="title" value="{{v.title}}"><input type="hidden" name="from_title" value="{{v.title}}"><input type="hidden" name="ratio" value="{{v.ratio}}"><input type="hidden" name="kind" value="{{ 'short' if v.short else 'long' }}"><input type="hidden" name="anchor" value="rivals"><button class="green sm" type="submit">➕ Line</button></form>
+        {% if v.state == 'next' %}<span class="hint" style="font-size:12px">🤖 The daily run will make it</span>
+        <form method="post" action="/studio/competitor-make" title="No need to wait: make it on this PC now"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="video_id" value="{{v.video_id}}"><input type="hidden" name="kind" value="{{ 'short' if v.short else 'long' }}"><button class="ghost sm" type="submit" style="font-size:11px;padding:3px 8px">now</button></form>{% endif %}
       </div>
-    </div>{% else %}<div class="muted">Upar competitors daalein aur "Save &amp; read" dabayein.</div>{% endfor %}</div>
+    </div>{% else %}<div class="muted">Add competitors above and click "Save &amp; read".</div>{% endfor %}</div>
 
   {% if studio.hooks %}{% set h = studio.hooks.result %}
-  <details class="card st-more" style="margin-top:14px"><summary><b>Patterns: un ki videos kyun chalti hain</b> ({{studio.hooks.created_at[:10]}})</summary>
+  <details class="card st-more" style="margin-top:14px"><summary><b>Patterns: why their videos work</b> ({{studio.hooks.created_at[:10]}})</summary>
     <p>{{h.summary}}</p>
     {% for p in h.hook_patterns or [] %}<div class="st-row" style="display:block"><b>{{p.pattern}}</b><div class="hint">{{p.why_it_works}}</div></div>{% endfor %}
-    {% if h.gaps %}<b>Khaali jagah (hamara mauqa)</b><ul>{% for g in h.gaps %}<li>{{g.topic}}</li>{% endfor %}</ul>{% endif %}
+    {% if h.gaps %}<b>Gaps (our chance)</b><ul>{% for g in h.gaps %}<li>{{g.topic}}</li>{% endfor %}</ul>{% endif %}
     {% for o in h.our_hooks or [] %}
     <form method="post" action="/queue/add" class="st-row"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="topic" value="{{o.title}}"><input type="hidden" name="hook" value="{{o.hook}}"><input type="hidden" name="anchor" value="rivals">
       <div style="flex:1"><b>{{o.title}}</b><div class="muted">"{{o.hook}}"</div></div><button class="ghost sm" type="submit">➕ Line</button></form>{% endfor %}
   </details>{% endif %}
   </section>
 
-  <section class="dash-section" id="section-topics">
-  <div class="section-head"><h2>💡 New Topics</h2><div class="muted">SEO Expert ke naye topics, abhi trending topics, aur agli videos ki line: sab ek jagah</div></div>
-  {% set a = topics_audit.result if topics_audit else {} %}
-  {% set lined = queue.rows|map(attribute='title')|map('lower')|list %}
-  <div class="card" style="margin-bottom:14px">
-    <div class="row" style="justify-content:space-between;gap:12px;align-items:flex-start">
-      <div><b>🔎 SEO Expert ke naye topics</b> {% if a.topics %}<span class="chip">{{a.topics|length}}</span>{% endif %}
-        <div class="hint">{% if topics_audit %}Audit {{topics_audit.created_at[:10]}} se{{ ' (GitHub)' if topics_audit.from_github else '' }}. {% endif %}🤖 Har din in mein se ek khud line mein jata hai (news channels ke ilawa); audit har hafte khud hota hai. Jo pasand ho, abhi <b>➕ Line</b> dabayein.</div></div>
-      <form method="post" action="/studio/seo-audit"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">{{ 'Naye topics (audit dobara)' if topics_audit else 'Audit chalao' }}</button></form>
-    </div>
-    {% if a.topics %}
-    <div class="st-steps">{% for tp in a.topics %}
-      <form method="post" action="/queue/add" class="st-step">
-        <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="seo"><input type="hidden" name="topic" value="{{tp.title}}"><input type="hidden" name="hook" value="{{tp.hook}}"><input type="hidden" name="anchor" value="topics">
-        <b>{{tp.title}}</b><div class="hint">{{tp.hook}}</div>
-        {% if tp.title|lower in lined %}<span class="st-badge measuring" style="margin-top:6px;display:inline-block">📋 line mein hai</span>
-        {% else %}<button class="ghost sm" type="submit" style="margin-top:6px">➕ Line</button>{% endif %}
-      </form>{% endfor %}</div>
-    {% else %}<div class="muted" style="margin-top:8px">Abhi koi topic nahi. <b>Audit chalao</b> dabayein (YouTube se is channel ki videos padh kar naye topics deta hai).</div>{% endif %}
-  </div>
-
-  <div class="card" style="margin-bottom:14px">
-    <b>🔥 Trending abhi</b> <span class="hint">competitors ki pichle 2 din ki videos, sab se tez (views/din) upar; sirf subject liya jata hai, title aur script hamari apni.{% if trending.read %} Padha gaya: {{trending.read}} UTC{{ ' (GitHub)' if trending.from_github else '' }}.{% endif %}</span>
-    {% for v in trending.rows %}
-    <form method="post" action="/queue/add" class="st-row">
-      <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="competitor"><input type="hidden" name="title" value="{{v.title}}"><input type="hidden" name="from_title" value="{{v.title}}"><input type="hidden" name="ratio" value="{{v.ratio}}"><input type="hidden" name="kind" value="{{ 'short' if v.short else 'long' }}"><input type="hidden" name="anchor" value="topics">
-      <img src="{{v.thumb}}" width="96" loading="lazy">
-      <div style="flex:1;min-width:0"><b>{{v.title}}</b><div class="muted" style="font-size:12px">{{v.competitor_name}} · {{v.views_text}} views · {{v.age}} · {{ 'Short' if v.short else 'Long' }}</div></div>
-      <span class="st-badge good">{{v.per_day_text}}/din</span>{% if v.ratio %}<span class="st-badge">{{v.ratio}}x aam se</span>{% endif %}
-      {% if v.state == 'made' %}<span class="st-badge better">✅ hamari bani</span>
-      {% elif v.title|lower in lined %}<span class="st-badge measuring">📋 line mein</span>
-      {% else %}<button class="green sm" type="submit">➕ Line</button>{% endif %}
-    </form>
-    {% else %}<div class="muted" style="margin-top:8px">{% if ch.competitors %}Pichle 2 din mein competitors ki koi nayi video nahi (ya abhi padhi nahi gayi).{% else %}Is channel ke competitors nahi hain; <a href="#rivals" onclick="showSection('rivals');return false;">Competitors</a> tab mein daalein.{% endif %}</div>{% endfor %}
-  </div>
-
-  <div class="card" style="margin-bottom:14px;border-color:#3f7a5a" id="next-line">
-    <div class="row" style="justify-content:space-between;gap:12px;align-items:flex-start">
-      <div><b>📋 Agli videos ki line</b> <span class="chip">{{queue.waiting}} intezar mein</span>
-        <div class="hint">Jo topic yahan hai, wo seedha GitHub par jata hai. Is channel ki agli daily run pehle isi line se topic leti hai, phir competitors aur apni list se. Script, title aur tasveerein hamari apni hoti hain. SEO Expert, Analyse aur garam topics ke <b>➕ Line</b> button bhi yahin daalte hain.</div></div>
-    </div>
-    <form method="post" action="/queue/add" class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
-      <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="source" value="owner"><input type="hidden" name="anchor" value="topics">
-      <input name="title" placeholder="Topic, jaise: Could thorium reactors power cities by 2050?" style="flex:2;min-width:260px" required>
-      <input name="hook" placeholder="Hook (marzi): pehli line kya ho" style="flex:2;min-width:200px">
-      <select name="kind"><option value="any">Short ya Long</option><option value="short">Sirf Short</option><option value="long">Sirf Long</option></select>
-      <button class="green sm" type="submit">➕ Line mein daalo</button>
-    </form>
-    {% for q in queue.rows %}
-    <div class="st-row">
-      <span class="st-badge {{ 'better' if q.state == 'used' else 'measuring' }}">{{ '✅ bani' if q.state == 'used' else '⏳ ' ~ loop.index ~ ' number' }}</span>
-      <div style="flex:1;min-width:0"><b>{{q.title}}</b>
-        <div class="muted" style="font-size:12px">{{ '🤖 SEO Expert ne khud chuna' if q.auto else {'owner':'👤 aap ne','seo':'🔎 SEO Expert (aap ne daala)','competitor':'🔥 competitor ka garam topic'}.get(q.source, q.source) }}{% if q.ratio %} · {{q.ratio}}x{% endif %} · {{ {'any':'Short/Long','short':'Short','long':'Long'}.get(q.kind, q.kind) }} · {{q.added_at[:10]}}{% if q.hook %} · hook: "{{q.hook[:80]}}"{% endif %}</div>
-        {% if q.state == 'used' %}<div style="font-size:12px;color:var(--ok)">{{q.used_at[:16].replace('T',' ')}} · {{q.our_title or 'video bani'}}</div>{% endif %}</div>
-      {% if q.state != 'used' %}<div class="row" style="gap:6px">
-        {% if not q.auto %}<form method="post" action="/queue/up"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{q.id}}"><button class="ghost sm" type="submit" title="Upar karo">↑</button></form>{% endif %}
-        <form method="post" action="/queue/remove"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{q.id}}"><button class="ghost sm" type="submit" title="Hatao">✕</button></form></div>{% endif %}
-    </div>{% else %}<div class="muted" style="margin-top:8px">Line khaali hai. Khaali ho to bot khud competitors ke garam topic ya apni list se banata hai.</div>{% endfor %}
-    {% if not queue.from_github %}<div class="hint" style="margin-top:6px">GitHub ka haal load ho raha hai; "bani" wali halat thodi der mein dikhegi.</div>{% endif %}
-  </div>
-  </section>
-
   <section class="dash-section" id="section-guardian">
-  <div class="section-head"><h2>🛡 Channel Guardian</h2><div class="muted">Har run ke aakhir mein har channel ko dekhta hai. Public kaam aap ki ijazat se.</div></div>
-  <div class="row" style="gap:8px;margin-bottom:12px">
-    <form method="post" action="/guardian/check"><button type="submit">Check now (this PC)</button></form>
-    <a class="chip" href="/guardian" target="_blank">Full page &#8599;</a>
-    <span class="muted" style="font-size:12.5px">GitHub runs: {{guard.ci_age}}</span>
+  <div class="section-head"><h2>🛡 Channel Guardian</h2><div class="muted">Watches every channel every ~2 hours: fixes small problems itself, asks you about big decisions</div></div>
+  {% macro g_block(rows, acts, where) %}
+    {% set waiting = acts|selectattr('status', 'equalto', 'pending')|list %}
+    {% if waiting %}<div class="card" style="margin-bottom:12px;border-color:var(--warn)"><b>🙋 Your decision needed ({{waiting|length}})</b>
+      {% for a in waiting %}<div class="st-row"><div style="flex:1;white-space:pre-line">{{a.channel}} · {{a.summary}}</div>
+        {% if where == 'local' %}<form method="post" action="/guardian/decide" class="row" style="gap:6px"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{a.id}}">
+          <button class="green sm" name="decision" value="approve">Approve</button><button class="ghost sm" name="decision" value="reject">Reject</button></form>
+        {% else %}<span class="hint">Approve / Reject on Telegram</span>{% endif %}</div>{% endfor %}</div>{% endif %}
+    {% set open = rows|selectattr('status', 'equalto', 'open')|list %}
+    <div class="card" style="margin-bottom:12px">
+      {% for f in open %}<div class="st-row">
+        <span class="st-badge {{ 'frame' if f.severity == 'critical' else ('shelf_frame' if f.severity == 'warn' else '') }}">{{ {'critical':'🔴 critical','warn':'🟠 attention','info':'ℹ️ info'}.get(f.severity, f.severity) }}</span>
+        <div style="flex:1;min-width:0"><b>{{f.channel}} · {{f.title}}</b>{% if f.detail %}<div class="muted" style="font-size:12px">{{f.detail[:200]}}</div>{% endif %}
+          {% if f.done %}<div style="font-size:12px;color:var(--ok)">✔ {{f.done[:160]}}</div>{% endif %}</div>
+        <span class="muted" style="font-size:12px">{{f.last_seen[:16].replace('T',' ')}}</span></div>
+      {% else %}<div class="muted">✅ All fine. No open problems.</div>{% endfor %}
+      {% set closed = rows|selectattr('status', 'equalto', 'resolved')|list %}
+      {% if closed %}<details class="st-more"><summary>Resolved ({{closed|length}})</summary>{% for f in closed %}<div class="muted" style="font-size:12px;padding:3px 0">✓ {{f.channel}} · {{f.title[:90]}}</div>{% endfor %}</details>{% endif %}
+    </div>
+  {% endmacro %}
+  <div class="card" style="margin-bottom:14px">
+    <div class="row" style="justify-content:space-between;gap:12px">
+      <div class="hint" style="max-width:900px">Watches: bot health (runs, login, quota), stopped or stuck videos, thumbnails, Analytics (views dropping or suddenly rising), new comments, and competitor hits. <b>Does by itself:</b> retries stuck uploads, puts saved thumbnails back, adds a follow-up topic for a video that is doing well. <b>Asks you:</b> replying to comments, hiding spam, pausing uploads. Daily report on Telegram at 8 pm.</div>
+      <div class="row" style="gap:8px">
+        <form method="post" action="/qa/refresh-github"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Load GitHub status</button></form>
+        <form method="post" action="/guardian/run"><input type="hidden" name="channel" value="{{ch.id}}"><button class="green sm" type="submit">Check now</button></form>
+      </div>
+    </div>
   </div>
-  <h3 style="margin:6px 0">Decisions waiting ({{guard.pending|length}})</h3>
-  <div class="g-list">{% for a in guard.pending %}<div class="g-item warn"><b>{{a.title}}</b>
-    {% if a.data.text %}<div class="muted">“{{a.data.text[:240]}}”</div>{% endif %}
-    {% if a.data.reply %}<div>Draft reply: {{a.data.reply}}</div>{% endif %}{% if a.data.hook %}<div>Hook: {{a.data.hook}}</div>{% endif %}
-    <div class="muted">{{'Approve / Reject on Telegram.' if a.ci else ''}}</div>
-    {% if not a.ci %}<form method="post" action="/guardian/decide" class="row" style="gap:6px;margin-top:6px"><input type="hidden" name="id" value="{{a.id}}"><button name="approve" value="1">Approve</button><button class="ghost" name="approve" value="0">Reject</button></form>{% endif %}
-  </div>{% else %}<div class="muted">Nothing waits for you.</div>{% endfor %}</div>
-  <h3 style="margin:16px 0 6px">Open problems ({{guard.open|length}})</h3>
-  <div class="g-list">{% for f in guard.open[:40] %}<div class="g-item {{f.severity}}"><b>{{f.title}}</b>
-    <div class="muted">{{f.watcher}}{% if f.channel %} &middot; {{f.channel}}{% endif %} &middot; since {{f.first_seen[:16]}}{% if f.done %} &middot; done: {{f.done}}{% endif %}</div>
-    {% if f.detail %}<div class="muted">{{f.detail[:300]}}</div>{% endif %}</div>{% else %}<div class="muted">No open problems.</div>{% endfor %}</div>
+  <h3>☁️ GitHub runs (the real daily work)</h3>
+  {{ g_block(guardian.gh_findings, guardian.gh_actions, 'github') }}
+  <h3>💻 On this PC</h3>
+  {{ g_block(guardian.local_findings, guardian.local_actions, 'local') }}
   </section>
 
   <section class="dash-section" id="section-videoqa">
-  <div class="section-head"><h2>✅ Video QA</h2><div class="muted">{{ch.name}}: har video upload se pehle jaanchi jati hai. Blocked = kahin nahi jati; review = upload hui, dekh lein.</div></div>
-  <div class="analytics-grid" style="grid-template-columns:repeat(3,minmax(0,1fr))">
-    <div class="metric"><div class="n">{{qa.counts.pass or 0}}</div><div class="l">Passed</div></div>
-    <div class="metric"><div class="n">{{qa.counts.held or 0}}</div><div class="l">Went up, check</div></div>
-    <div class="metric"><div class="n">{{qa.counts.blocked or 0}}</div><div class="l">Blocked</div></div>
+  <div class="section-head"><h2>Video QA</h2><div class="muted">Every video is checked before publishing: script, facts, footage, render, subtitles, description</div></div>
+  <div class="hint" style="margin-bottom:12px"><b>pass</b>: can be uploaded. <b>review</b>: a historical claim or check is not certain; it uploads once you Approve. <b>blocked</b>: critical error; it will never upload and must be made again.</div>
+  {% macro qa_list(rows, where) %}
+    {% for r in rows %}{% set c = r.report.counts or {} %}
+    <details class="card" style="margin-bottom:10px;padding:12px">
+      <summary style="cursor:pointer">
+        <span class="chip" style="{{ 'background:#3a1515;color:#ff8a8a' if r.verdict=='blocked' else ('background:#3a2f12;color:var(--warn)' if r.verdict=='review' else 'background:#123a1f;color:var(--ok)') }}">{{r.verdict}}{% if r.decision %} · {{r.decision}}d{% endif %}</span>
+        <strong>#{{r.id}}</strong> {{r.channel}} · {{r.content_type}} · {{(r.title or '')[:70]}}
+        <span class="muted"> · critical {{c.critical or 0}} · review {{c.review or 0}} · major {{c.major or 0}} · minor {{c.minor or 0}}{% if r.video_status %} · video: {{r.video_status}}{% endif %} · {{(r.created_at or '')[:16].replace('T',' ')}}</span>
+      </summary>
+      {% if r.verdict == 'review' and not r.decision %}
+      <form method="post" action="/qa/decide" class="row" style="margin:10px 0;gap:8px">
+        <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="where" value="{{where}}"><input type="hidden" name="qa_id" value="{{r.id}}">
+        <input name="note" placeholder="Note (what you checked)" style="flex:1;min-width:200px">
+        <button class="green sm" name="decision" value="approve" type="submit" onclick="return confirm('I have checked the claims against the sources. Approve?')">Approve</button>
+        <button class="ghost sm" name="decision" value="reject" type="submit">Reject</button>
+      </form>{% endif %}
+      {% if r.note %}<div class="hint">Decision note: {{r.note}} ({{r.decided_by}})</div>{% endif %}
+      <table style="width:100%;border-collapse:collapse;margin-top:8px;font-size:.92em">
+        <tr class="muted" style="text-align:left"><th>Severity</th><th>Check</th><th>Scene / time</th><th>Problem</th><th>Fix</th></tr>
+        {% for i in r.report.issues or [] %}
+        <tr style="border-top:1px solid var(--line,#333);vertical-align:top">
+          <td>{{i.severity}}</td><td>{{i.check}}</td>
+          <td>{% if i.scene %}{{i.scene}}{% endif %}{% if i.at is not none %} @ {{ (i.at|int // 60) }}:{{ '%02d' % (i.at|int % 60) }}{% endif %}</td>
+          <td>{{i.message}}{% if i.evidence %}<div class="muted">{{i.evidence[:160]}}</div>{% endif %}</td><td>{{i.fix}}</td>
+        </tr>{% else %}<tr><td colspan="5" class="muted">No problems found.</td></tr>{% endfor %}
+      </table>
+      {% if r.report.storyboard %}
+      <details style="margin-top:8px"><summary class="muted" style="cursor:pointer">Storyboard ({{r.report.storyboard|length}} scenes)</summary>
+        <table style="width:100%;border-collapse:collapse;font-size:.88em">
+          <tr class="muted" style="text-align:left"><th>#</th><th>Start</th><th>Narration</th><th>On screen</th><th>Shared words</th></tr>
+          {% for s in r.report.storyboard %}
+          <tr style="border-top:1px solid var(--line,#333);vertical-align:top"><td>{{s.scene}}</td>
+            <td>{% if s.start is not none %}{{ (s.start|int // 60) }}:{{ '%02d' % (s.start|int % 60) }}{% endif %}</td>
+            <td>{{(s.narration or '')[:140]}}</td><td>{{s.visual}}: {{(s.visual_description or '')[:80]}}</td>
+            <td>{% if s.relevance is none %}-{% else %}{{s.shared_words|join(', ') or 'none'}}{% endif %}</td></tr>
+          {% endfor %}
+        </table></details>{% endif %}
+      <div class="muted" style="margin-top:6px">Checks run: {{(r.report.checks_run or [])|join(', ')}}</div>
+    </details>
+    {% else %}<div class="muted">No reports yet.</div>{% endfor %}
+  {% endmacro %}
+
+  <h2>GitHub daily runs</h2>
+  <div class="card" style="margin-bottom:14px">
+    <form method="post" action="/qa/refresh-github" class="row" style="justify-content:space-between">
+      <input type="hidden" name="channel" value="{{ch.id}}">
+      <div class="muted">{{qa.repo}} · {% if qa.github_fetched %}loaded {{qa.github_fetched}}{% else %}not loaded yet{% endif %}. Approve/Reject here starts the GitHub "Video QA review" run.</div>
+      <button class="ghost sm" type="submit">Load GitHub reports</button>
+    </form>
   </div>
-  <div class="table-scroll"><table class="analytics-table"><tr><th>#</th><th>Verdict</th><th>Issues</th><th>Checked</th></tr>
-  {% for r in qa.rows %}<tr><td><a href="/qa/{{r.video_id}}" target="_blank">{{r.video_id}}</a></td><td><span class="qa-chip {{r.verdict}}">{{r.verdict}}</span></td>
-  <td>{% for s in ('critical','review','major','minor') %}{% if r[s] %}<span class="chip">{{r[s]}} {{s}}</span> {% endif %}{% endfor %}</td><td class="muted">{{(r.created_at or '')[:16]}}</td></tr>
-  {% else %}<tr><td colspan="4" class="muted">No video of this channel has been checked on this PC yet. The scheduled runs' reports: <a href="/qa" target="_blank">/qa</a>.</td></tr>{% endfor %}</table></div>
+  {{ qa_list(qa.github, 'github') }}
+
+  <h2>This PC</h2>
+  {{ qa_list(qa.local, 'local') }}
+  </section>
+  <section class="dash-section" id="section-botapi">
+  <div class="section-head"><h2>Bot API</h2><div class="muted">Let other bots control this bot, and let this bot talk to other bots</div></div>
+
+  <h2>🔑 This bot's API</h2>
+  <div class="card">
+    <div class="hint">Give the other bot (like your SEO bot) this address and a key. The key goes in the <code>Authorization: Bearer &lt;key&gt;</code> header of every request.</div>
+    <script>
+    async function copyKey(keyId, btn){
+      const body=new URLSearchParams({key_id:keyId});
+      const r=await fetch('/bot-api/key-copy',{method:'POST',body,headers:{'X-Requested-With':'storybot'}});
+      const d=await r.json();
+      if(!r.ok){alert(d.error||'Could not copy');return;}
+      const holder=document.createElement('input');holder.id='key-copy-holder';holder.value=d.key;holder.style.position='fixed';holder.style.opacity='0';
+      document.body.appendChild(holder);copyText('key-copy-holder',btn);holder.remove();
+    }
+    function copyText(id, btn){
+      const el=document.getElementById(id); const text=el.tagName==='INPUT'?el.value:el.textContent;
+      const done=()=>{const t=btn.textContent;btn.textContent='Copied ✓';setTimeout(()=>btn.textContent=t,1500);};
+      if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(text).then(done).catch(()=>prompt('Copy this (Ctrl+C):',text));}
+      else{const ta=document.createElement('textarea');ta.value=text;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();done();}
+    }
+    </script>
+    <div class="row" style="margin:10px 0"><strong>API address:</strong> <code id="api-base">{{bot_api.base_url}}</code>
+      <button class="ghost sm" type="button" onclick="copyText('api-base', this)">Copy</button></div>
+    {% if bot_api.new_key %}
+    <div class="card" style="margin:10px 0;padding:14px;border:1px solid var(--ok)">
+      <strong>🔑 New key for {{bot_api.new_key.name}}</strong> <span class="chip">{{bot_api.new_key.scopes}}</span> <span class="chip">{{bot_api.new_key.where}}</span>
+      <div class="row" style="margin-top:8px">
+        <input id="new-api-key" value="{{bot_api.new_key.key}}" readonly style="flex:1;min-width:260px;font-family:monospace" onclick="this.select()">
+        <button class="green sm" type="button" onclick="copyText('new-api-key', this)">Copy key</button>
+      </div>
+      <div class="hint" style="color:var(--warn)">Copy it now and save it in the other bot. This key will never be shown again; if you lose it, Revoke it and create a new one.</div>
+    </div>
+    {% endif %}
+    <div class="hint" style="margin-bottom:10px"><b>read</b>: view channels, accounts, videos, topics. <b>write</b>: add new topics, make videos, change a video's title/description/tags (SEO). Full list: <a href="/api/v1" target="_blank">/api/v1</a> and docs/BOT_API.md.</div>
+    <form method="post" action="/bot-api/key-create" class="row">
+      <input type="hidden" name="channel" value="{{ch.id}}">
+      <input name="name" placeholder="Key name, e.g. seo-bot" required style="flex:1;min-width:200px">
+      <label class="row" style="gap:4px"><input type="checkbox" name="scopes" value="read" checked> read</label>
+      <label class="row" style="gap:4px"><input type="checkbox" name="scopes" value="write"> write</label>
+      <button class="green sm" type="submit">Create API key</button>
+      <div class="row" style="width:100%;gap:14px;margin-top:6px"><span class="muted">Channels this key may use:</span>
+        <label class="row" style="gap:4px"><input type="checkbox" name="channels" value="*"> <b>All channels</b> (new ones too)</label>
+        {% for c in channels %}<label class="row" style="gap:4px"><input type="checkbox" name="channels" value="{{c.id}}"> {{c.name}}</label>{% endfor %}
+      </div>
+    </form>
+    {% if bot_api.key_list %}
+    <div style="margin-top:14px">
+      {% for k in bot_api.key_list|reverse %}
+      {% set kc = k.channels if k.channels is defined else ['*'] %}
+      <div style="border-top:1px solid var(--line, #333);padding:12px 0{% if k.revoked %};opacity:.55{% endif %}">
+        <div class="row" style="gap:10px;align-items:center">
+          <strong style="font-size:1.05em">{{k.name}}</strong>
+          <code>{{k.hint}}</code>
+          {% if k.revoked %}<span class="chip">revoked</span>
+          {% elif k.copyable %}<button class="green sm" type="button" onclick="copyKey('{{k.id}}', this)">Copy</button>
+          {% else %}<button class="ghost sm" type="button" onclick="alert('This key was made before the copy feature existed, so its full key is not saved. Delete it and create a new key; Copy will work on that one.')">Copy</button>{% endif %}
+        </div>
+        <div class="row" style="gap:14px;margin-top:8px;align-items:center;flex-wrap:wrap">
+          <span class="chip">{{k.scopes|join(' + ')}}</span>
+          {% if k.revoked %}<span class="muted">channels: {{ 'all' if '*' in kc else kc|join(', ') }}</span>
+          {% else %}
+          <form method="post" action="/bot-api/key-channels" class="row" style="gap:8px">
+            <input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="key_id" value="{{k.id}}">
+            <label class="row" style="gap:3px"><input type="checkbox" name="channels" value="*" {{'checked' if '*' in kc}}> All</label>
+            {% for c in channels %}<label class="row" style="gap:3px"><input type="checkbox" name="channels" value="{{c.id}}" {{'checked' if c.id in kc}}> {{c.name}}</label>{% endfor %}
+            <button class="ghost sm" type="submit">Save</button>
+          </form>{% endif %}
+          <span class="muted">created {{k.created_at[:16].replace('T',' ')}} · last used {{(k.last_used_at or 'never')[:16].replace('T',' ')}}</span>
+          <span class="row" style="gap:6px;margin-left:auto">
+            {% if not k.revoked %}<form method="post" action="/bot-api/key-revoke" onsubmit="return confirm('Revoke this key? Any bot using it stops working.')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="key_id" value="{{k.id}}"><button class="ghost sm" type="submit">Revoke</button></form>{% endif %}
+            <form method="post" action="/bot-api/key-delete" onsubmit="return confirm('Delete key {{k.name}}? Any bot using it stops working, and it leaves this list.')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="key_id" value="{{k.id}}"><button class="ghost sm" type="submit" style="color:var(--bad, #e55)">Delete</button></form>
+          </span>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+
+  <h2>🔗 Connected bots</h2>
+  <div class="card">
+    <div class="hint">Add the other bot's address and the key it gave you here. From code you can call that bot with <code>bot_api.call("name", "GET", "/api/v1/status")</code>.</div>
+    <form method="post" action="/bot-api/bot-add" class="row" style="margin-top:10px">
+      <input type="hidden" name="channel" value="{{ch.id}}">
+      <input name="name" placeholder="Name, e.g. seo-bot" required style="width:150px">
+      <input name="base_url" placeholder="http://127.0.0.1:8100" required style="flex:1;min-width:200px">
+      <input type="password" name="api_key" placeholder="That bot's API key" required style="flex:1;min-width:200px">
+      <button class="green sm" type="submit">Add &amp; test</button>
+    </form>
+    {% for b in bot_api.bot_list %}
+    <div class="row" style="justify-content:space-between;margin-top:12px;padding-top:10px;border-top:1px solid var(--line, #333)">
+      <div><strong>{{b.name}}</strong> <code>{{b.base_url}}</code> <span class="chip">key {{b.key_hint}}</span>
+        <span class="chip">{% if b.last_ok %}✅ connected{% elif b.last_ok is sameas false %}❌ not reachable{% else %}not tested{% endif %}</span>
+        {% if b.last_result %}<div class="hint">{{b.last_result}}{% if b.last_checked_at %} ({{b.last_checked_at[:16].replace('T',' ')}}){% endif %}</div>{% endif %}</div>
+      <div class="row">
+        <form method="post" action="/bot-api/bot-test"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="name" value="{{b.name}}"><button class="ghost sm" type="submit">Test</button></form>
+        <form method="post" action="/bot-api/bot-remove" onsubmit="return confirm('Remove {{b.name}}?')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="name" value="{{b.name}}"><button class="ghost sm" type="submit">Remove</button></form>
+      </div>
+    </div>
+    {% else %}<div class="muted" style="margin-top:10px">No bots connected yet.</div>{% endfor %}
+  </div>
+  </section>
+  <section class="dash-section" id="section-library">
+  <div class="section-head"><h2>Video Library</h2><div class="muted">Preview, upload, retry or remove generated videos</div></div>
+
+  <div class="row" style="justify-content:space-between;margin-top:22px">
+    <h2 style="margin:0">Videos: {{ch.name}}</h2>
+    <div class="row">
+      {% if accounts|length > 1 %}
+      <select onchange="location.href=this.value" title="Show videos of one YouTube channel">
+        <option value="/?channel={{ch.id}}&amp;type={{selected_type}}&amp;view={{selected_view}}&amp;account=all" {{'selected' if selected_account=='all' else ''}}>All YouTube channels</option>
+        {% for a in accounts %}<option value="/?channel={{ch.id}}&amp;type={{selected_type}}&amp;view={{selected_view}}&amp;account={{a.id}}" {{'selected' if selected_account==a.id else ''}}>{{a.name}}</option>{% endfor %}
+      </select>
+      {% endif %}
+      <a class="tab {{'active' if selected_view=='all' and selected_type=='all' else ''}}" href="/?channel={{ch.id}}&amp;type=all&amp;view=all&amp;account={{selected_account}}">All</a>
+      <a class="tab {{'active' if selected_view=='unuploaded' else ''}}" href="/?channel={{ch.id}}&amp;type=all&amp;view=unuploaded&amp;account={{selected_account}}">Unuploaded ({{upload_queue.unuploaded_count}})</a>
+      <a class="tab {{'active' if selected_view=='all' and selected_type=='short' else ''}}" href="/?channel={{ch.id}}&amp;type=short&amp;view=all&amp;account={{selected_account}}">Shorts</a>
+      <a class="tab {{'active' if selected_view=='all' and selected_type=='long' else ''}}" href="/?channel={{ch.id}}&amp;type=long&amp;view=all&amp;account={{selected_account}}">Long Videos</a>
+    </div>
+  </div>
+  <div class="grid vids" id="video-grid" style="margin-top:12px">
+    {% for v in videos %}
+    {% set vs=social_uploads.get(v['id'], {}) %}
+    <div class="card vid" data-video-card="{{v['id']}}">
+      {% if v['drive_url'] %}
+        <div class="card" style="text-align:center;padding:28px"><a href="{{v['drive_url']}}" target="_blank">☁ On Google Drive ↗</a></div>
+      {% elif v['video_path'] %}<video controls preload="none"{% if thumb_checks.get(v['id']) and thumb_checks.get(v['id']).kb %} poster="/media?path={{v['thumbnail_path']|urlencode}}"{% endif %} src="/media?path={{v['video_path']|urlencode}}"></video>{% endif %}
+      <div class="ptimes">
+        {% for p in timelines.get(v['id'], []) %}
+        <div class="pt"><div class="pt-name"><span class="pt-ic">{{p.icon}}</span>{% if p.link %}<a href="{{p.link}}" target="_blank">{{p.name}} ↗</a>{% else %}{{p.name}}{% endif %}</div>
+          {% for s in p.steps %}<div class="pt-step {{s.state}}"><span class="dot"></span>{{s.text}}{% if s.when %} <b>{{s.when|localdt}}</b>{% endif %}</div>{% endfor %}
+        </div>
+        {% endfor %}
+      </div>
+      {% set tc=thumb_checks.get(v['id']) %}
+      <div class="thumb-check {{'ok' if tc and tc.ok else 'bad'}}">
+        {% if v['thumbnail_path'] and tc and tc.kb %}<a href="/media?path={{v['thumbnail_path']|urlencode}}" target="_blank"><img src="/media?path={{v['thumbnail_path']|urlencode}}" alt="Thumbnail" loading="lazy"></a>{% endif %}
+        <div class="thumb-verdict">{% if tc and tc.ok %}✓ Thumbnail verified · {{tc.width}}×{{tc.height}} · {{tc.kb}} KB{% else %}✗ Thumbnail not ready: {{tc.summary if tc else 'no thumbnail'}}{% if thumb_required and not v['video_url'] %} · upload is on hold{% endif %}{% endif %}</div>
+        {% if v['status'] not in ('uploading','duplicate_blocked','files_lost') and (v['video_path'] or v['video_url']) %}<form method="post" action="/remake-thumbnail" onsubmit="this.querySelector('button').disabled=true"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><button class="ghost sm" type="submit">Remake thumbnail</button></form>{% endif %}
+      </div>
+      <div class="t">{{v['title']}} <span class="chip">{{v['content_type']}}</span>{% if accounts|length > 1 %} <span class="chip">{{v['account']}}</span>{% endif %}</div>
+      <div class="hint">Created: {{v['created_at']|localdt}}</div>
+      <div class="row" style="justify-content:space-between;margin:2px 0 8px">
+        <span class="st {{v['status']}}" data-video-status="{{v['id']}}">{{v['status']}}</span>
+        {% if v['video_url'] %}<a href="{{v['video_url']}}" target="_blank">YouTube ↗</a>{% endif %}
+      </div>
+      <div class="upload-meter" data-video-progress="{{v['id']}}" style="display:{{'block' if v['status']=='uploading' else 'none'}};margin:8px 0">
+        <div class="row" style="justify-content:space-between"><span class="hint">Uploading to YouTube</span><strong class="upload-percent">{{v['upload_progress']}}%</strong></div>
+        <div class="bar" style="margin-top:5px"><i style="width:{{v['upload_progress']}}%"></i></div>
+      </div>
+      {% if upload_pause and not v['video_url'] and v['status'] in ('rendered','upload_failed','daily_upload_pending') %}
+      <div style="margin:8px 0;padding:9px 10px;border:1px solid #705b20;border-radius:9px;background:#302912">
+        <div class="row" style="justify-content:space-between"><span class="hint">Waiting for YouTube quota reset</span><strong>0%</strong></div>
+        <div class="bar" style="margin-top:5px"><i style="width:0%"></i></div>
+        <div class="hint">Automatic retry: {{upload_pause[1]|localdt}}. Video creation continues while uploads wait.</div>
+      </div>
+      {% endif %}
+      {% if v['status']=='daily_upload_pending' %}<div class="hint" style="margin:6px 0;color:#9fc4ff"><strong>Daily direct upload:</strong> {% if upload_pause %}YouTube quota paused. Automatic retry: {{upload_pause[1]|localdt}}.{% else %}Ready; automatic upload retry will start shortly.{% endif %}</div>{% endif %}      {% if vs %}<div class="social-state">{% for platform,item in vs.items() %}<span class="chip {{item.status}}">{{ {'facebook': 'Facebook', 'tiktok': 'TikTok'}.get(platform, platform|title) }}: {{ {'submitted': '✅ posted', 'failed': '❌ failed', 'uploading': '⏳ uploading'}.get(item.status, item.status) }}</span>{% if item.post_url %}<a href="{{item.post_url}}" target="_blank">Open</a>{% endif %}{% endfor %}</div>{% endif %}      {% if v['status']=='scheduled' and v['publish_at'] %}<div class="hint"><strong>Goes public on YouTube:</strong> {{v['publish_at']|localdt}}</div>{% endif %}
+      <div class="row">
+        <a href="/media?path={{v['video_path']|urlencode}}" download><button class="ghost sm" type="button">Download</button></a>
+        {% if upload_pause and not v['video_url'] and v['status'] in ('rendered','upload_failed','daily_upload_pending') %}<button class="ghost sm" type="button" disabled>Waiting for YouTube quota</button>{% elif v['status']=='daily_upload_pending' %}<form method="post" action="/upload-now"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><input type="hidden" name="type" value="{{selected_type}}"><button class="green sm" type="submit">Upload Now</button></form>{% elif v['status'] in ('awaiting_approval','rendered','upload_failed') %}<form method="post" action="/upload-now"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><input type="hidden" name="type" value="{{selected_type}}"><button class="green sm" type="submit">Upload to YouTube</button></form>{% elif v['status']=='thumbnail_pending' %}<form method="post" action="/upload-one"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><button class="green sm" type="submit">Retry Thumbnail</button></form>{% endif %}
+        {% if v['status'] in ('quality_failed','awaiting_approval','rendered','thumbnail_pending','uploaded','scheduled') %}<form method="post" action="/regenerate-one"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><button class="ghost sm" type="submit">Regenerate</button></form>{% endif %}
+        {% if social.facebook.configured and not (vs.get('facebook') and vs.get('facebook').status=='submitted') %}<form method="post" action="/social-upload"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><input type="hidden" name="platform" value="facebook"><input type="hidden" name="type" value="{{selected_type}}"><input type="hidden" name="view" value="{{selected_view}}"><button class="ghost sm" type="submit">Share Facebook</button></form>{% endif %}
+        {% if social.tiktok.configured and not (vs.get('tiktok') and vs.get('tiktok').status=='submitted') %}<form method="post" action="/social-upload" onsubmit="return confirm('Send this video to TikTok? Direct Post mode confirms your consent for this upload.')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><input type="hidden" name="platform" value="tiktok"><input type="hidden" name="consent" value="on"><input type="hidden" name="type" value="{{selected_type}}"><input type="hidden" name="view" value="{{selected_view}}"><button class="ghost sm" type="submit">Send TikTok</button></form>{% endif %}        <form method="post" action="/delete-one" onsubmit="return confirm('Delete this video?')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{v['id']}}"><button class="red sm" type="submit">Delete</button></form>
+      </div>
+      {% if v['error'] %}<div class="err">{% if 'quotaexceeded' in v['error']|lower %}YouTube daily quota is finished. The video is already online; its thumbnail will retry after quota reset.{% else %}{{v['error'][:180]}}{% endif %}</div>{% endif %}
+    </div>
+    {% else %}<div class="muted">No videos yet for {{ch.name}}.</div>{% endfor %}
+  </div>
   </section>
 </div>
 <script>
@@ -4529,9 +4947,9 @@ function showPlatform(name){
 }
 document.querySelectorAll('.platform-tabs button').forEach(x=>x.addEventListener('click',()=>showPlatform(x.dataset.platform)));
 function openPlatform(name){showSection('connections');showPlatform(name);}
-function openSetup(){showSection('overview');const el=document.getElementById('yt-setup');if(el)el.scrollIntoView({behavior:'smooth',block:'start'});}
+function openSetup(){openPlatform('youtube');const el=document.getElementById('yt-setup');if(el)el.scrollIntoView({behavior:'smooth',block:'start'});}
 showPlatform(localStorage.getItem('storybot-platform')||'youtube');function showSection(name){
-  const valid=['overview','connections','create','analytics','library','system','seo','thumbs','rivals','topics','guardian','videoqa'];
+  const valid=['overview','connections','create','analytics','library','system','seo','upcoming','growth','thumbs','rivals','guardian','videoqa','botapi'];
   if(!valid.includes(name)) name='overview';
   document.querySelectorAll('.dash-section').forEach(x=>x.classList.toggle('active',x.id==='section-'+name));
   document.querySelectorAll('.section-nav button').forEach(x=>x.classList.toggle('active',x.dataset.section===name));
@@ -4643,19 +5061,6 @@ document.addEventListener('submit', function(event){
     .finally(function(){ if(button){ button.disabled=false; button.textContent=label; } });
 });
 </script>
-<script>
-function bkLogoPreview(input){
-  var box = input.form.querySelector('.bk-logo-confirm');
-  if(!input.files || !input.files[0]){ box.hidden = true; return; }
-  var reader = new FileReader();
-  reader.onload = function(e){ box.querySelector('img').src = e.target.result; box.hidden = false; };
-  reader.readAsDataURL(input.files[0]);
-}
-function bkLogoCancel(button){
-  var form = button.form; form.querySelector('input[type=file]').value = '';
-  form.querySelector('.bk-logo-confirm').hidden = true;
-}
-</script>
 </body></html>
 """
 
@@ -4734,6 +5139,11 @@ def _port_is_free(port: int) -> bool:
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         return probe.connect_ex(("127.0.0.1", port)) != 0
+
+
+from src.bot_api import blueprint as _bot_api_blueprint  # noqa: E402
+
+app.register_blueprint(_bot_api_blueprint(start_job, JOBS))
 
 
 if __name__ == "__main__":

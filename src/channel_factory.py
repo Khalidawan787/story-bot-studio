@@ -177,10 +177,7 @@ def create_channel(spec: dict) -> str:
         # Shared until the channel gets its own Cloud project on the dashboard.
         "client_secret": "client_secret.json",
         "token": f"token_{channel_id}.json",
-        # A new channel: 2 Shorts a day and a long video 3 times a week (the
-        # owner's rule, 2026-11-03).
         "topics_per_day": 2,
-        "long_days": ["Mon", "Wed", "Fri"],
         # The daily build slot with the fewest channels (slots.py).
         "slot": slot,
         "language": spec["language"],
@@ -191,6 +188,8 @@ def create_channel(spec: dict) -> str:
         # has a topic bank of its own (see _automatic_long_idea).
         "ideas": spec["first_topics"],
         "topic": spec["topic"],
+        # Two Shorts every day, but the long documentary only three days a week.
+        "long_days": ["Mon", "Wed", "Fri"],
         "created_by": "factory",
         "created_at": datetime.now().isoformat(timespec="seconds"),
     })
@@ -316,4 +315,45 @@ def sync_to_github() -> str:
         "fingerprint": _fingerprint(),
         "synced_at": datetime.now().isoformat(timespec="seconds"),
     }), encoding="utf-8")
-    return "GitHub updated: the daily run now has every channel and login on this PC."
+    return "GitHub updated: the daily run now has every channel and login on this PC." + _welcome_run()
+
+
+_WELCOME_FILE = settings.root / "data" / "welcome_runs.json"
+
+
+def _welcome_run() -> str:
+    """Start a small GitHub run (no new videos) for Pages connected since the last one,
+    so their welcome post goes out within minutes instead of at the next daily run.
+
+    The welcome itself is made on GitHub, the one place Facebook posts come from;
+    this only asks for a run once per Page."""
+    import subprocess
+
+    from .social_accounts import account, facebook_place
+
+    if facebook_place() != "github":
+        return ""
+    pages = {str(account(ch.id, "facebook").get("page_id") or "") for ch in _channels_for_welcome()}
+    pages.discard("")
+    try:
+        asked = set(json.loads(_WELCOME_FILE.read_text(encoding="utf-8")))
+    except Exception:
+        asked = set()
+    new = pages - asked
+    if not new:
+        return ""
+    done = subprocess.run(
+        ["gh", "workflow", "run", "daily-videos.yml", "-f", "slot=auto", "-f", "shorts_per_channel=0",
+         "-f", "long_videos=false", "-f", "upload=true"],
+        cwd=settings.root, capture_output=True, text=True, timeout=60,
+    )
+    if done.returncode != 0:
+        return " (Welcome post: the next daily run makes it.)"
+    _WELCOME_FILE.write_text(json.dumps(sorted(asked | new)), encoding="utf-8")
+    return f" Welcome post for {len(new)} new Facebook Page(s): a short GitHub run was started for it."
+
+
+def _channels_for_welcome():
+    from .channels import load_channels
+
+    return [ch for ch in load_channels() if ch.id]

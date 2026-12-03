@@ -1,0 +1,82 @@
+name: Video QA review
+
+# A person's decision on a video that Video QA held for review (an uncertain
+# historical claim, a check that could not run). Approve: the video joins the
+# upload queue and the next daily run uploads it. Reject: it never publishes.
+# A video blocked by a critical check cannot be approved; it has to be remade.
+#
+# Started from the dashboard's Video QA tab, or by hand:
+#   gh workflow run video-qa-review.yml -f qa_id=12 -f decision=approve
+
+on:
+  workflow_dispatch:
+    inputs:
+      qa_id:
+        description: "QA report number (Video QA tab / python -m src.cli qa-list)"
+        required: true
+      decision:
+        description: "approve or reject"
+        type: choice
+        options: [approve, reject]
+        required: true
+      note:
+        description: "Why (kept with the decision)"
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Same group as the daily run: a decision waits for a running build, which
+    # would otherwise overwrite the state branch and lose it.
+    concurrency:
+      group: daily-videos
+      cancel-in-progress: false
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Restore the bot's state
+        run: |
+          set -e
+          git fetch --depth=1 origin bot-state
+          git archive origin/bot-state | tar -x -C .
+          git checkout HEAD -- data/verified_subjects.json data/studio_manual.json data/topic_queue.json 2>/dev/null || git checkout HEAD -- data/verified_subjects.json data/studio_manual.json
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip -q
+          pip install -q -r requirements.txt
+
+      - name: Record the decision
+        env:
+          QA_ID: ${{ github.event.inputs.qa_id }}
+          DECISION: ${{ github.event.inputs.decision }}
+          NOTE: ${{ github.event.inputs.note }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          python -m src.cli qa-review --id "$QA_ID" --decision "$DECISION" --note "$NOTE" --by "$ACTOR"
+          python -m src.cli qa-list --limit 5
+
+      - name: Save the bot's state
+        env:
+          QA_ID: ${{ github.event.inputs.qa_id }}
+          DECISION: ${{ github.event.inputs.decision }}
+        run: |
+          set -e
+          git config user.name  "storybot"
+          git config user.email "storybot@users.noreply.github.com"
+          git checkout --orphan state-push
+          git rm -rf --cached . >/dev/null
+          git add -f bot.sqlite3 data/*.json 2>/dev/null || true
+          git commit -q -m "QA review $QA_ID: $DECISION"
+          git push -f origin state-push:bot-state

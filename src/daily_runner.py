@@ -4,7 +4,7 @@ import json
 import random
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 from .config import settings
 from .db import acquire_generation_lock, release_generation_lock
@@ -118,7 +118,7 @@ def _long_idea_prompt(channel: Channel, seed_title: str) -> str:
 def _topic_history(channel_id: str) -> dict[str, TopicHistory]:
     if not settings.db_path.exists():
         return {}
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         rows = conn.execute(
             """
@@ -142,7 +142,7 @@ def _topics_generated_today(channel_id: str) -> set[str]:
     if not settings.db_path.exists():
         return set()
     today = datetime.now().date()
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         rows = conn.execute("SELECT topic, created_at FROM videos WHERE channel = ? AND status NOT IN ('quality_failed', 'duplicate_blocked')", (channel_id,)).fetchall()
     except sqlite3.OperationalError:
@@ -164,7 +164,7 @@ def short_videos_generated_today_count(channel_id: str = "kids") -> int:
     if not settings.db_path.exists():
         return 0
     today = datetime.now().date()
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         rows = conn.execute(
             """SELECT created_at FROM videos
@@ -182,11 +182,35 @@ def short_videos_generated_today_count(channel_id: str = "kids") -> int:
     )
 
 
+def hours_since_last_short(channel_id: str) -> float | None:
+    """Hours since this channel's newest Short was made, or None if it has none."""
+    if not settings.db_path.exists():
+        return None
+    conn = sqlite3.connect(settings.db_path, timeout=30)
+    try:
+        row = conn.execute(
+            """SELECT MAX(created_at) FROM videos
+               WHERE channel = ? AND COALESCE(content_type, 'short') = 'short'
+                 AND status NOT IN ('quality_failed', 'duplicate_blocked')""",
+            (channel_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    finally:
+        conn.close()
+    if not row or not row[0]:
+        return None
+    try:
+        return (datetime.now() - datetime.fromisoformat(row[0]).replace(tzinfo=None)).total_seconds() / 3600
+    except ValueError:
+        return None
+
+
 def videos_generated_today_count(channel_id: str = "kids") -> int:
     if not settings.db_path.exists():
         return 0
     today = datetime.now().date()
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         rows = conn.execute("SELECT created_at FROM videos WHERE channel = ? AND status NOT IN ('quality_failed', 'duplicate_blocked')", (channel_id,)).fetchall()
     except sqlite3.OperationalError:
@@ -208,7 +232,7 @@ def _analytics_category_scores(channel: Channel, lessons: dict) -> dict[str, flo
     """Score categories from cached top-video views/retention; no live API call."""
     if not settings.db_path.exists():
         return {}
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         cached = conn.execute(
             "SELECT payload FROM analytics_cache WHERE channel = ?", (channel.id,)
@@ -313,10 +337,37 @@ def select_daily_topics(count: int = 2, channel: Channel | None = None) -> list[
 
     # Genre channels start with a small seed bank. Replenish it before selection
     # and never auto-publish a genre topic that already exists in video history.
+    # avoid_covered_subjects: subjects the channel already has (its database
+    # and its YouTube uploads) are not picked, however new the script's wording
+    # (topic_similarity.py); also the same tests as the picking below, so a
+    # script too like one already made does not count as unused.
+    from .topic_similarity import enabled as avoids_covered
+
+    avoid = avoids_covered(channel)
+    recent: list[str] = []
+    if avoid:
+        from .topic_similarity import recent_titles
+
+        try:
+            recent = recent_titles(channel)
+        except Exception as exc:
+            print(f"[daily_runner] {channel.id}: could not read recent titles ({exc})")
+
+    def repeats(key: str) -> bool:
+        if not recent:
+            return False
+        from .topic_similarity import covered_by
+
+        return covered_by(lessons[key].get("title"), recent) is not None
+
     if not channel.builtin:
+        made = [_lesson_signature(lessons[key]) for key in history
+                if key in lessons and not key.startswith("long_")] if avoid else []
         unused = [
             key for key in lessons
             if not key.startswith("long_") and key not in history and key not in today_topics
+            and not repeats(key)
+            and not any(_too_similar_signature(_lesson_signature(lessons[key]), sig) for sig in made)
         ]
         shortage = max(0, count - len(unused))
         if shortage:
@@ -351,6 +402,7 @@ def select_daily_topics(count: int = 2, channel: Channel | None = None) -> list[
         for key, raw in lessons.items()
         if key not in today_topics and not key.startswith("long_")
         and (channel.builtin or key not in history)
+        and not repeats(key)
         and not any(_too_similar_signature(_lesson_signature(raw), sig) for sig in used_signatures)
     ]
     from .trending import is_trending_channel
@@ -477,24 +529,10 @@ def _run_short_batch(
                     results.append((label, f"OK {assets.job_id}"))
                 except Exception as exc:
                     results.append((label, f"FAILED {exc}"))
-                    _phone_alert(target.id, "Short", str(exc))
-                    from . import run_log
-
-                    run_log.record(target.id, "short", False, str(exc), topic_key)
         return results
     finally:
         if locked:
             release_generation_lock(lock_name)
-
-
-def _phone_alert(channel_id: str, kind: str, detail: str) -> None:
-    """A video that could not be made: one Telegram message (never raises)."""
-    try:
-        from .telegram_bot import attempt_failed
-
-        attempt_failed(channel_id, kind, detail)
-    except Exception:
-        pass
 
 
 def run_daily_batch(
@@ -526,38 +564,11 @@ def run_daily_catchup(target_count: int = 3, upload: bool = True, start_hour: in
     return run_daily_batch(count=missing, upload=upload, channel=channel, queue=queue)
 
 def long_videos_generated_today_count(channel_id: str) -> int:
-    """Count today's completed/attempted long-form jobs independently of Shorts.
-
-    A channel with long_days counts its day in the dashboard's time zone, the
-    same day long_day_today() checks. Counting in UTC let Ain News make two long
-    videos on Friday 30 Oct 2026 (US Eastern): one before UTC midnight, one after.
-    """
+    """Count today's completed/attempted long-form jobs independently of Shorts."""
     if not settings.db_path.exists():
         return 0
-    zone = None
-    try:
-        from .channels import get_channel
-
-        if getattr(get_channel(channel_id), "long_days", ()):
-            from .slots import _zone
-
-            zone = _zone()
-    except Exception:
-        zone = None
-    if zone is not None:
-        today = datetime.now(zone).date()
-
-        def day_of(created_at: str):
-            moment = datetime.fromisoformat(created_at)
-            if moment.tzinfo is None:
-                moment = moment.replace(tzinfo=timezone.utc)
-            return moment.astimezone(zone).date()
-    else:
-        today = datetime.now().date()
-
-        def day_of(created_at: str):
-            return datetime.fromisoformat(created_at).date()
-    conn = sqlite3.connect(settings.db_path)
+    today = datetime.now().date()
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         rows = conn.execute(
             "SELECT created_at FROM videos WHERE channel = ? AND content_type = 'long' AND status NOT IN ('quality_failed', 'duplicate_blocked')",
@@ -569,7 +580,7 @@ def long_videos_generated_today_count(channel_id: str) -> int:
         conn.close()
     return sum(
         1 for (created_at,) in rows
-        if created_at and day_of(created_at) == today
+        if created_at and datetime.fromisoformat(created_at).date() == today
     )
 
 
@@ -648,7 +659,6 @@ def run_long_video(
         raise
     except Exception as exc:
         run_log.record(channel.id, "long", False, str(exc), title)
-        _phone_alert(channel.id, "long", str(exc))
         raise
     run_log.record(channel.id, "long", True, assets.job_id, title)
     return key, assets

@@ -3,6 +3,10 @@ name: Status page
 # Rebuilds the public status page from the bot's saved state, without making
 # or uploading any video. The daily run already refreshes the page; this is for
 # seeing a change to the page right away, or refreshing it by hand.
+#
+# Repository variable STATUS_PAGE_MODE: deploykey (default; push to
+# <owner>/story-bot-studio, or STATUS_PAGE_REPO, with STATUS_PAGE_DEPLOY_KEY)
+# or pages (this repository's GitHub Pages).
 
 on:
   workflow_dispatch:
@@ -14,8 +18,8 @@ concurrency:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
+  pages: write        # STATUS_PAGE_MODE=pages only
+  id-token: write     # required by actions/deploy-pages
 
 jobs:
   build:
@@ -29,7 +33,11 @@ jobs:
         run: |
           set -e
           if git ls-remote --exit-code --heads origin bot-state >/dev/null 2>&1; then
-            git fetch --depth=1 origin bot-state
+            for try in 1 2 3; do
+              git fetch --depth=1 origin +bot-state:refs/remotes/origin/bot-state && break
+              [ "$try" = 3 ] && exit 1
+              sleep 15
+            done
             git archive origin/bot-state | tar -x -C .
           fi
 
@@ -53,13 +61,38 @@ jobs:
       - name: Build the status page
         run: python scripts/build_status_page.py site
 
-      - name: Package the status page
+      # This repo is private, so the page lives in a small public repo of its own.
+      - name: Publish the status page
+        if: ${{ vars.STATUS_PAGE_MODE != 'pages' }}
+        env:
+          DEPLOY_KEY: ${{ secrets.STATUS_PAGE_DEPLOY_KEY }}
+          PAGE_REPO: ${{ vars.STATUS_PAGE_REPO || format('{0}/story-bot-studio', github.repository_owner) }}
+        run: |
+          set -e
+          key="$RUNNER_TEMP/status_page_key"
+          # A key set from Windows PowerShell arrives with CRLF line ends, which ssh cannot read.
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$key"
+          chmod 600 "$key"
+          touch site/.nojekyll
+          cd site
+          git init -q -b main
+          git config user.name  "storybot"
+          git config user.email "storybot@users.noreply.github.com"
+          git add -A
+          git commit -q -m "status $(date -u '+%Y-%m-%d %H:%M UTC')"
+          GIT_SSH_COMMAND="ssh -i $key -o StrictHostKeyChecking=accept-new" \
+            git push -f "git@github.com:$PAGE_REPO.git" main
+          rm -rf .git "$key"
+
+      - name: Package the status page for GitHub Pages
+        if: ${{ vars.STATUS_PAGE_MODE == 'pages' }}
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
 
   publish:
     needs: build
+    if: ${{ vars.STATUS_PAGE_MODE == 'pages' }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages

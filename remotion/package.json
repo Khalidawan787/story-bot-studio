@@ -6,13 +6,19 @@
     "render": "remotion render"
   },
   "dependencies": {
+    "@react-three/fiber": "9.2.0",
     "@remotion/cli": "4.0.548",
+    "@remotion/lottie": "4.0.548",
+    "@remotion/three": "4.0.548",
+    "lottie-web": "5.13.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "remotion": "4.0.548"
+    "remotion": "4.0.548",
+    "three": "0.178.0"
   },
   "devDependencies": {
     "@types/react": "19.3.3",
+    "@types/three": "0.178.1",
     "typescript": "7.0.2"
   },
   "allowScripts": {

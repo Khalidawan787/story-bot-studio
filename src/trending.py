@@ -421,33 +421,8 @@ def fetch_world_trends(limit: int = 25, channel: Channel | None = None) -> list[
     if failures:
         print(f"[trending] {len(failures)} source(s) unavailable: {failures[0]}")
 
-    _boost_competitor_stories(channel, merged.values())
     ranked = sorted(merged.values(), key=lambda t: (-rank_value(t), t.title))
     return ranked[:limit]
-
-
-def _boost_competitor_stories(channel: Channel | None, trends) -> None:
-    """A real news story that the channel's competitors are doing well with ranks higher.
-
-    Only today's actual news is ranked; a competitor video never becomes a
-    topic by itself (competitors.hot_titles).
-    """
-    if channel is None or not getattr(channel, "competitors", ()):
-        return
-    try:
-        from .competitors import hot_titles
-
-        hot = hot_titles(channel)
-    except Exception as exc:
-        print(f"[trending] competitor ranking skipped ({exc})")
-        return
-    for trend in trends:
-        best = max((ratio for title, ratio in hot if _same_story(trend.title, title)
-                    or any(_same_story(line, title) for line in trend.headlines[:5])), default=0.0)
-        if best:
-            trend.peak += min(8.0, 3.0 + best)
-            trend.sources.add("competitors")
-            print(f"[trending] '{trend.title[:60]}' is doing {best:.1f}x on a competitor channel; ranked higher")
 
 
 # ------------------------------------------------------------------ history
@@ -582,7 +557,7 @@ def plain_title(channel: Channel, title: str) -> str:
     return " ".join(title.split()).strip(" -:|")
 
 
-def _news_prompt(channel: Channel, trend: Trend, scenes: int, long_form: bool, hook: str = "") -> str:
+def _news_prompt(channel: Channel, trend: Trend, scenes: int, long_form: bool) -> str:
     """Grounded prompt: the model explains the REAL headlines, not invented ones."""
     context = trend.context() or f"- {trend.title}"
     today = datetime.now().strftime("%B %d, %Y")
@@ -598,17 +573,6 @@ def _news_prompt(channel: Channel, trend: Trend, scenes: int, long_form: bool, h
             "scenes. Each scene line is one narrated sentence of 12-20 words, so the Short "
             "runs 60 to 85 seconds. Open with the single most surprising fact so nobody scrolls away."
         )
-        if hook:
-            # The hook test (hook_tests.py) decides how scene 1 opens.
-            shape = f"{shape} {hook}"
-        try:
-            # The SEO Expert's audit: wording, title and opening only; the facts
-            # stay the headlines' (2026-12-02).
-            from .ai_studio import audit_brief
-
-            shape += audit_brief(channel, facts_only=True)
-        except Exception:
-            pass
     sport_rule = (
         "   This is a SPORT story. Report only the results, scores, injuries, "
         "transfers and records the headlines state. Do not predict the outcome, "
@@ -653,13 +617,9 @@ def generate_trending_topics(channel: Channel, count: int = 2, scenes: int = 12)
     added: list[str] = []
     used_signatures: list[str] = []
 
-    from .hook_tests import next_style, record
-
     for trend in trends:
-        test = next_style(channel.id)
         try:
-            raw = _script_json(_news_prompt(channel, trend, scenes, long_form=False,
-                                            hook=test[1] if test else ""))
+            raw = _script_json(_news_prompt(channel, trend, scenes, long_form=False))
         except Exception as exc:
             print(f"[trending] {channel.id}: script failed for '{trend.title[:60]}' ({exc})")
             continue
@@ -671,8 +631,6 @@ def generate_trending_topics(channel: Channel, count: int = 2, scenes: int = 12)
             key = f"{key}_{len(lessons) + 1}"
         lessons[key] = lesson
         added.append(key)
-        if test:
-            record(channel.id, key, test[0])
         used_signatures.append(trend.key)
         sources = ", ".join(sorted(trend.sources))
         print(f"[trending] picked '{trend.title[:70]}' (sources: {sources})")

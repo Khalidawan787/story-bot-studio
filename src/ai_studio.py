@@ -227,15 +227,6 @@ def seo_audit(channel) -> dict:
     data, used = _data_block(summary, demand, {v["id"]: v["title"] for v in videos})
     theirs = "\n".join(f"- {v['ratio']}x their usual | {v['views']} views | {v['title']}"
                        for v in overview(channel.id, 20)["videos"]) or "- (no competitors set)"
-    # What is trending NOW (the owner's request, 2026-12-02): the competitors'
-    # videos of the last 2 days, fastest first. The topics are built on these.
-    from .competitors import trending
-
-    hot = trending(channel.id, days=2, limit=12)
-    if hot:
-        theirs = ("TRENDING NOW, published in the last 2 days (views per day):\n"
-                  + "\n".join(f"- {v['per_day']}/day | {v['age']} | {v['title']}" for v in hot)
-                  + "\n\nTheir best of the last 30 days:\n" + theirs)
     result = _ai(
         f"{_SEO_RULES}\n\n{_channel_brief(channel)}\n\nOur latest videos (views so far):\n{ours}\n\n"
         f"Competitors' best recent videos (views per day against their usual):\n{theirs}\n\n{data}\n\n"
@@ -250,8 +241,7 @@ def seo_audit(channel) -> dict:
         '"topics": [{"title": "<our original title>", "why": "<evidence from the data above>", '
         '"search_intent": "...", "hook": "<first spoken line>"}], '
         '"title_formulas": ["<pattern with an example>"]}\n'
-        "Give 5-8 problems, 10-15 keywords, 8 topics, 4 title formulas. Build the topics on what is "
-        "TRENDING NOW (the last 2 days) where it fits this channel, then on the rest.", strong=True)
+        "Give 5-8 problems, 10-15 keywords, 8 topics, 4 title formulas.", strong=True)
     result["videos_seen"] = len(videos)
     result["data_used"] = used
     _save(channel.id, "seo_audit", result)
@@ -359,40 +349,6 @@ def _clean_seo(result: dict, video: dict) -> dict:
             "current": {"title": video["title"], "tags": video["tags"], "description": video["description"]}}
 
 
-def audit_brief(channel, facts_only: bool = False) -> str:
-    """The newest SEO audit of this channel as a note for the script writer, so the
-    next video is made with what the audit found (why views are low, the title
-    formulas and search words that work). "" when there is no audit yet.
-
-    facts_only: a fact-checked or news script; the audit may change the wording,
-    the title and which TRUE fact opens, never the facts themselves."""
-    try:
-        audit = latest(channel.id, "seo_audit")
-    except Exception:
-        return ""
-    if not audit:
-        return ""
-    result = audit[0].get("result") or {}
-    lines = [f"\nSEO EXPERT'S AUDIT of this channel ({str(audit[0].get('created_at', ''))[:10]}, "
-             f"score {result.get('score', '?')}/100). Make this video with it: the TITLE, the HOOK "
-             "(scene 1) and the first seconds must follow it."]
-    problems = [p for p in result.get("problems") or [] if isinstance(p, dict)][:5]
-    if problems:
-        lines.append("Why our views are low, and the fix:")
-        lines += [f"- {str(p.get('issue', ''))[:160]} -> {str(p.get('fix', ''))[:200]}" for p in problems]
-    formulas = result.get("title_formulas") or result.get("formulas") or []
-    formulas = [str(f.get("formula") if isinstance(f, dict) else f)[:120] for f in formulas][:4]
-    if formulas:
-        lines.append("Title formulas that work here: " + " | ".join(formulas))
-    words = [str(k.get("term") if isinstance(k, dict) else k)[:40] for k in result.get("keywords") or []][:10]
-    if words:
-        lines.append("Words viewers search for (use one in the title where it is true): " + ", ".join(words))
-    if facts_only:
-        lines.append("These lessons change only the wording, the title and which TRUE fact opens; every "
-                     "fact still comes from the SOURCE alone.")
-    return "\n".join(lines)[:1800] + "\n"
-
-
 def apply_seo(channel, video_id: str, title: str | None, description: str | None, tags: list[str] | None) -> list[str]:
     """Put the chosen parts on YouTube and keep the change for the before/after check."""
     from .bot_api import update_video_seo
@@ -428,22 +384,12 @@ def _style_module(channel):
     elif style == "future":
         from . import future_thumbnail as mod
     else:
-        # Story Bot Studio: every channel already has its own layout in
-        # visuals.create_thumbnail (crime, poster, Ain, sleep...), so the
-        # studio draws with that (2026-12-02).
-        return None
+        raise ValueError(f"{channel.name} has no designed thumbnail style yet (Overview → Brand & thumbnail style).")
     return mod
 
 
-def _our_card(channel, headline: str, out: Path, vertical: bool) -> Path:
-    """A card in this channel's own layout with `headline` as its title."""
-    from .visuals import create_thumbnail
-
-    return create_thumbnail(_lesson(headline, channel), None, out, channel, "short" if vertical else "long")
-
-
 # The fields a person may edit on each style's card.
-EDITABLE = {"doodle": ["headline"], "mystery": ["top", "big", "tag"], "future": ["top", "big", "sub"], "": ["headline"]}
+EDITABLE = {"doodle": ["headline"], "mystery": ["top", "big", "tag"], "future": ["top", "big", "sub"]}
 
 
 def _studio_dir(channel_id: str, video_id: str) -> Path:
@@ -470,16 +416,6 @@ def design_variants(channel, video_id: str, count: int = 2, direction: str = "")
     folder = _studio_dir(channel.id, video_id)
     vertical = video["short"]
     made = []
-    if mod is None:
-        for n in range(count):
-            out = folder / f"v{datetime.now().strftime('%H%M%S')}_{n + 1}.jpg"
-            _our_card(channel, video["title"], out, vertical)
-            check = check_thumbnail(out)
-            meta = {"file": out.name, "visual": "", "plan": {"headline": video["title"]}, "short": vertical,
-                    "check": "ok" if check.ok else check.summary, "title": video["title"]}
-            out.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-            made.append(meta)
-        return made
     for n in range(count):
         brief = video["title"] + (f". Design direction: {direction}" if direction else "") + \
             (f". Variant {n + 1}: a different angle from the others." if count > 1 else "")
@@ -526,16 +462,10 @@ def redraw(channel, video_id: str, file: str, fields: dict) -> dict:
     folder = _studio_dir(channel.id, video_id)
     meta = json.loads((folder / Path(file).with_suffix(".json").name).read_text(encoding="utf-8"))
     plan = dict(meta["plan"])
-    for key in EDITABLE.get(str(getattr(channel, "thumbnail_style", "") or ""), []):
+    for key in EDITABLE.get(str(channel.thumbnail_style), []):
         if key in fields and str(fields[key]).strip():
             plan[key] = str(fields[key]).strip()[:60]
     out = folder / f"v{datetime.now().strftime('%H%M%S')}_edit.jpg"
-    if mod is None:
-        _our_card(channel, plan.get("headline") or meta["title"], out, bool(meta["short"]))
-        check = check_thumbnail(out)
-        new = {**meta, "file": out.name, "plan": plan, "check": "ok" if check.ok else check.summary}
-        out.with_suffix(".json").write_text(json.dumps(new, ensure_ascii=False, indent=2), encoding="utf-8")
-        return new
     mod.compose_for_lesson(_lesson(meta["title"], channel), out, channel,
                            "short" if meta["short"] else "long", plan=plan, visual=folder / meta["visual"])
     check = check_thumbnail(out)
@@ -569,7 +499,7 @@ def set_on_youtube(channel, video_id: str, file: str) -> str:
     if not check.ok:
         raise ValueError(f"the card fails the thumbnail check: {check.summary}")
     set_thumbnail(video_id, path, attempts=2, client_secret_file=channel.client_secret_path,
-                  token_file=channel.token_path, channel_id=channel.id)
+                  token_file=channel.token_path)
     try:
         from .thumbnail_memory import remember
 
@@ -637,11 +567,11 @@ def _health_conn() -> sqlite3.Connection:
 
 PROBLEMS = {"frame", "shelf_frame", "wrong"}
 HEALTH_LABELS = {
-    "ok": "✅ Sahi thumbnail",
-    "frame": "❌ YouTube ka frame (thumbnail nahi laga)",
-    "shelf_frame": "⚠️ Shorts list mein frame dikh raha",
-    "wrong": "❌ Bot ka card nahi, koi aur tasveer",
-    "waiting": "⏳ Abhi public nahi",
+    "ok": "✅ Correct thumbnail",
+    "frame": "❌ YouTube frame (thumbnail not set)",
+    "shelf_frame": "⚠️ Shorts list shows a frame",
+    "wrong": "❌ Not the bot's card, a different picture",
+    "waiting": "⏳ Not public yet",
 }
 
 
@@ -748,7 +678,7 @@ def _vision_json(prompt: str, image: bytes | None) -> dict:
     import base64
     import urllib.request
 
-    from .genre_topics import _extract_json, gemini_keys
+    from .genre_topics import _extract_json, gemini_keys, gemini_request
 
     if image:
         for model in [*SEO_MODELS, settings.gemini_model]:
@@ -759,10 +689,8 @@ def _vision_json(prompt: str, image: bytes | None) -> dict:
                                                              "data": base64.b64encode(image).decode()}}]}],
                     "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7},
                 }).encode("utf-8")
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
                 try:
-                    with urllib.request.urlopen(urllib.request.Request(
-                            url, data=body, headers={"Content-Type": "application/json"}), timeout=120) as r:
+                    with urllib.request.urlopen(gemini_request(model, key, body), timeout=120) as r:
                         payload = json.loads(r.read())
                     result = _extract_json(payload["candidates"][0]["content"]["parts"][0]["text"])
                     result["saw_thumbnail"] = True

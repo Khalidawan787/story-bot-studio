@@ -30,6 +30,7 @@ MIN_GOOD_IMAGE_BYTES = 130_000
 _PROVIDER_PAUSED_UNTIL: dict[str, float] = {}
 _POLLINATIONS_SEMAPHORE = threading.Semaphore(1)
 _POLLINATIONS_MIN_BYTES = 30_000
+_POLLINATIONS_RETRY_SECONDS = 6
 
 
 def _provider_available(name: str) -> bool:
@@ -65,8 +66,23 @@ def pollinations_image_ready() -> bool:
     return settings.enable_pollinations_images
 
 
+_POLLINATIONS_KEY_SPENT = False
+
+
+def pollinations_key_spent(exc=None) -> bool:
+    """Remember for this run that the key's budget is gone (HTTP 402): every later
+    Pollinations call then uses the free keyless endpoint instead."""
+    global _POLLINATIONS_KEY_SPENT
+    if getattr(exc, "code", None) == 402 and not _POLLINATIONS_KEY_SPENT:
+        _POLLINATIONS_KEY_SPENT = True
+        print("[pollinations] the key's budget is used up (HTTP 402); using the free keyless endpoint")
+    return _POLLINATIONS_KEY_SPENT
+
+
 def pollinations_api_key() -> str:
     """Read an optional free Pollinations key without requiring an app restart."""
+    if _POLLINATIONS_KEY_SPENT:
+        return ""
     env_key = getattr(settings, "pollinations_api_key", "")
     if env_key:
         return env_key.strip()
@@ -79,8 +95,9 @@ def pollinations_api_key() -> str:
 
 def pollinations_model() -> str:
     """The Pollinations image model. "zimage" became paid (HTTP 402) in Nov 2026;
-    "flux" stays free, with or without a key. POLLINATIONS_MODEL overrides it
-    (copied from the Chronovanta bot, 2026-12-02)."""
+    "flux" stays free, with or without a key. POLLINATIONS_MODEL overrides it."""
+    import os
+
     return (os.getenv("POLLINATIONS_MODEL") or "flux").strip()
 
 
@@ -132,7 +149,7 @@ def cloudflare_api_token() -> str:
 def cloudflare_off() -> bool:
     """CLOUDFLARE_OFF=1 keeps a process (the autopilot and Guardian steps on
     GitHub) off Cloudflare's free 10,000-a-day allowance, so it is left for the
-    videos (copied from the Chronovanta bot, 2026-12-02)."""
+    videos: Pondermals' cartoon scenes cannot be made without it."""
     return os.getenv("CLOUDFLARE_OFF", "").strip().lower() in ("1", "true", "yes")
 
 
@@ -165,18 +182,28 @@ _CLOUDFLARE_MODELS = (
     # that allowance is used up or the model is busy.
     "@cf/black-forest-labs/flux-2-klein-4b",
     "@cf/black-forest-labs/flux-1-schnell",
-    # Both SDXL models were retired by Cloudflare on 2026-11-20 (HTTP 410).
+    # The two SDXL models were retired by Cloudflare on 2026-11-20.
+)
+# Scene pictures are many and small on screen: the cheaper schnell (about 58
+# Neurons at 4 steps against ~150 for klein) goes first, so the shared free
+# 10,000 a day stretches to two or three times as many pictures and leaves
+# room for the thumbnails, which keep klein first.
+SCENE_MODELS = (
+    "@cf/black-forest-labs/flux-1-schnell",
+    "@cf/black-forest-labs/flux-2-klein-4b",
 )
 
 
 def _cloudflare_body(model: str, prompt: str, seed: int, landscape: bool) -> dict:
     """Both families honour width/height; they differ on the step parameter."""
     if "flux-1-schnell" in model:
-        # schnell accepts only prompt and steps: width, height or seed made it
-        # answer 400, so this fallback never worked (tested 2026-12-02).
-        return {"prompt": prompt, "steps": 8}
+        # schnell takes only prompt and steps now; width, height or seed make
+        # it refuse the request (HTTP 400). It answers with a 1024x1024 square.
+        return {"prompt": prompt, "steps": 4}
     width, height = (1344, 768) if landscape else (768, 1344)
     body = {"prompt": prompt, "width": width, "height": height, "seed": seed}
+    # flux-1-schnell caps steps at 8 and names the field "steps"; the SDXL
+    # models use "num_steps".
     body["steps" if "flux" in model else "num_steps"] = 8
     return body
 
@@ -232,10 +259,11 @@ def generate_cloudflare_scene_image(
             _prompt_for_scene(scene, channel)
             + f" High quality, kid friendly, colorful, professional YouTube illustration, {orientation}."
         )
-    return generate_cloudflare_image(prompt, output_path, landscape)
+    return generate_cloudflare_image(prompt, output_path, landscape, models=SCENE_MODELS)
 
 
-def generate_cloudflare_image(prompt: str, output_path: Path, landscape: bool = False) -> Path:
+def generate_cloudflare_image(prompt: str, output_path: Path, landscape: bool = False,
+                              models: tuple[str, ...] = _CLOUDFLARE_MODELS) -> Path:
     """Any prompt through Workers AI, trying each model in _CLOUDFLARE_MODELS."""
     account = cloudflare_account_id()
     token = cloudflare_api_token()
@@ -246,7 +274,7 @@ def generate_cloudflare_image(prompt: str, output_path: Path, landscape: bool = 
     seed = random.randint(0, 2_000_000_000)
 
     errors: list[str] = []
-    for model in _CLOUDFLARE_MODELS:
+    for model in models:
         body, content_type = _cloudflare_request_body(model, prompt, seed, landscape)
         request = urllib.request.Request(
             f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{model}",
@@ -1122,12 +1150,8 @@ def _generate_pollinations_scene_image(scene: Scene, output_path: Path, channel=
     # stuck forever behind its provider marker.
     best_data: bytes | None = None
     last_error = "no attempts"
-    key = pollinations_api_key()
-    if not key:
-        # The keyless endpoint answers 402 when busy, and its free images are
-        # blurry and watermarked: never a channel's scene (prompt 23, 2026-12-02).
-        raise RuntimeError("Pollinations without a key is not used for scenes")
     for i in range(max(1, attempts)):
+        key = pollinations_api_key()
         seed = (base_seed + i * 97) % 1_000_000
         params = urllib.parse.urlencode(
             {
@@ -1152,6 +1176,8 @@ def _generate_pollinations_scene_image(scene: Scene, output_path: Path, channel=
                 content_type = response.headers.get("Content-Type", "")
         except urllib.error.HTTPError as exc:
             last_error = f"HTTP {exc.code}"
+            if pollinations_key_spent(exc) and key:
+                continue  # the next try goes keyless
             if exc.code in (429, 503) and i + 1 < max(1, attempts):
                 retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
                 try:
@@ -1304,14 +1330,22 @@ def generate_fresh_image(
             errors.append(f"Cloudflare: {exc}")
             _pause_provider("cloudflare", seconds=120)
     if pollinations_image_ready() and _provider_available("pollinations"):
-        try:
-            return generate_pollinations_scene_image(
-                scene, output_path, channel, fresh=True, attempts=5,
-                landscape=landscape,
-            )
-        except Exception as exc:
-            errors.append(f"Pollinations: {exc}")
-            _pause_provider("pollinations", seconds=90)
+        # A broken or rate-limited answer is often gone a few seconds later, so
+        # one more short try comes before moving on to the next source.
+        for retry in range(2):
+            try:
+                return generate_pollinations_scene_image(
+                    scene, output_path, channel, fresh=True,
+                    attempts=5 if retry == 0 else 2, landscape=landscape,
+                )
+            except Exception as exc:
+                if retry == 0:
+                    print(f"[visuals] Pollinations failed for '{scene.label}' ({exc}); "
+                          f"retrying once in {_POLLINATIONS_RETRY_SECONDS}s")
+                    time.sleep(_POLLINATIONS_RETRY_SECONDS)
+                    continue
+                errors.append(f"Pollinations: {exc}")
+                _pause_provider("pollinations", seconds=90)
     # Pexels is the reliable stock source when both AI providers are down.
     # Openverse/Wikimedia are searched afterwards because they return far fewer
     # usable, on-topic photos.

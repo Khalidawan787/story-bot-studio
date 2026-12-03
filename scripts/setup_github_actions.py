@@ -10,7 +10,6 @@ Re-run it whenever a token or key changes on this PC.
 """
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
@@ -36,47 +35,24 @@ def _gh() -> str:
 
 
 def _check_auth(gh: str) -> None:
-    """Signed in as this repository's owner (the secrets go to that account).
-
-    `gh auth status` fails when ANY signed-in account is broken: on 16 Nov 2026
-    another bot's account (active, expired token) stopped Send to GitHub although
-    Khalidawan787 was fine. So only the owner's own login is checked.
-    """
-    owner = origin_repo().split("/")[0]
-    token = subprocess.run([gh, "auth", "token", "--user", owner], capture_output=True, text=True)
-    if token.returncode != 0 or not token.stdout.strip():
-        raise SystemExit(f"Not signed in to GitHub as {owner}. Run:  gh auth login  (and sign in as {owner})")
+    # Ask for the active account only: `gh auth status` fails when ANY saved
+    # account has a dead token (e.g. a suspended one), even if the active
+    # account works.
+    result = subprocess.run([gh, "api", "user", "-q", ".login"], capture_output=True, text=True)
+    if result.returncode != 0 or not result.stdout.strip():
+        raise SystemExit("Not signed in to GitHub. Run:  gh auth login")
+    print(f"Signed in as {result.stdout.strip()}; secrets go to {_repo()}.\n")
 
 
-def origin_repo() -> str:
-    """'owner/name' of this folder's origin remote."""
-    remote = subprocess.run(["git", "remote", "get-url", "origin"], cwd=ROOT,
-                            capture_output=True, text=True).stdout.strip()
-    match = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?$", remote)
+def _repo() -> str:
+    """owner/name of the `origin` remote. Named explicitly, because with a second
+    remote (an old account kept as old-origin) gh refuses to guess."""
+    url = subprocess.run(["git", "remote", "get-url", "origin"], cwd=ROOT,
+                         capture_output=True, text=True).stdout.strip()
+    match = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", url)
     if not match:
-        raise SystemExit(f"The origin remote is not a GitHub repository: {remote or '(none)'}")
+        raise SystemExit(f"The origin remote is not a GitHub repository: {url or '(none)'}")
     return match.group(1)
-
-
-def owner_env(gh: str) -> dict[str, str]:
-    """Environment that makes gh act as the repository's owner.
-
-    gh is signed in with more than one GitHub account on the owner's PC, and the
-    active one may belong to another bot. The secret must always go to this
-    repository's owner (the account in `git remote get-url origin`), whichever
-    account is active. Falls back to the active account when the owner's token
-    is not in gh.
-    """
-    env = dict(os.environ)
-    remote = subprocess.run(["git", "remote", "get-url", "origin"], cwd=ROOT,
-                            capture_output=True, text=True).stdout.strip()
-    match = re.search(r"github\.com[:/]([^/]+)/", remote)
-    if match:
-        token = subprocess.run([gh, "auth", "token", "--user", match.group(1)],
-                               capture_output=True, text=True)
-        if token.returncode == 0 and token.stdout.strip():
-            env["GH_TOKEN"] = token.stdout.strip()
-    return env
 
 
 def main() -> None:
@@ -93,10 +69,8 @@ def main() -> None:
     blob = ci_secrets.pack()
     print(f"\nUploading {len(blob) // 1024} KB to the repository secret {SECRET_NAME} ...")
     result = subprocess.run(
-        # The repository named explicitly: with a second git remote in the
-        # folder, gh refused to guess ("multiple remotes detected").
-        [gh, "secret", "set", SECRET_NAME, "-R", origin_repo()],
-        input=blob, text=True, cwd=ROOT, capture_output=True, env=owner_env(gh),
+        [gh, "secret", "set", SECRET_NAME, "-R", _repo()],
+        input=blob, text=True, cwd=ROOT, capture_output=True,
     )
     if result.returncode != 0:
         raise SystemExit(f"gh secret set failed:\n{result.stderr.strip()}")

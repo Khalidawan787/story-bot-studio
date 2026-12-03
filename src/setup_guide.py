@@ -24,7 +24,7 @@ CONSOLE = "https://console.cloud.google.com"
 # The public GitHub Pages site carries the home, privacy and terms pages that
 # Google needs on the Branding page before an app can be published
 # (scripts/legal_pages.py). One set of links serves every channel's project.
-SITE = os.getenv("STATUS_PAGE_URL", "https://khalidawan787.github.io/story-bot-studio/").rstrip("/") + "/"
+SITE = os.getenv("STATUS_PAGE_URL", "https://YOUR-GITHUB-NAME.github.io/story-bot-studio/").rstrip("/") + "/"
 SITE_DOMAIN = SITE.split("//", 1)[-1].split("/", 1)[0]
 BRANDING = [
     ("Application home page", SITE),
@@ -42,137 +42,104 @@ def _copy(value: str) -> str:
 STEPS = [
     {
         "id": "c1", "who": "client", "title": "Make a new project",
-        "urdu": "Naya project banayen",
         "link": f"{CONSOLE}/projectcreate", "link_label": "Open: New project",
         "do": "Open the link with your Gmail. In “Project name” type <b>My YouTube Bot</b>. Leave everything else as it is and press <b>Create</b>.",
-        "do_urdu": "Link apne Gmail se kholen. “Project name” mein <b>My YouTube Bot</b> likhen, baqi kuch na badlen, <b>Create</b> dabayen.",
         "tip": "It takes a few seconds. A bell icon at the top says when it is ready.",
     },
     {
         "id": "c2", "who": "client", "title": "Open “IAM” and press “Grant access”",
-        "urdu": "IAM kholen aur “Grant access” dabayen",
         "link": f"{CONSOLE}/iam-admin/iam", "link_label": "Open: IAM",
         "do": "At the top of the page, check that <b>My YouTube Bot</b> is selected. Then press <b>Grant access</b>.",
-        "do_urdu": "Page ke upar dekh lein ke <b>My YouTube Bot</b> chuna hua hai. Phir <b>Grant access</b> dabayen.",
         "tip": "If another project is shown, click its name at the top and pick My YouTube Bot.",
     },
     {
         "id": "c3", "who": "client", "title": "Add the bot manager as Editor",
-        "urdu": "Bot manager ki Gmail ko Editor banayen",
         "link": "", "link_label": "",
         "do": "In “New principals” type <b>{email}</b>. In “Select a role” choose <b>Basic → Editor</b>. Press <b>Save</b>.",
-        "do_urdu": "“New principals” mein <b>{email}</b> likhen. “Select a role” mein <b>Basic → Editor</b> chunen. <b>Save</b> dabayen.",
         "tip": "This only lets the bot manager set up this one project. It gives no access to your Gmail, files or YouTube.",
     },
     {
         "id": "c4", "who": "client", "title": "Send the Project ID",
-        "urdu": "Project ID bhej dein",
         "link": f"{CONSOLE}/home/dashboard", "link_label": "Open: Project dashboard",
         "do": "In the “Project info” box, copy the <b>Project ID</b> (for example <i>my-youtube-bot-123456</i>) and send it to the bot manager. That is all.",
-        "do_urdu": "“Project info” box mein se <b>Project ID</b> copy karke bot manager ko bhej dein. Bas.",
         "tip": "",
     },
     {
         "id": "y1", "who": "you", "title": "Open the client's project",
-        "urdu": "Client ka project kholen",
         "link": f"{CONSOLE}/home/dashboard{{q}}", "link_label": "Open: project",
         "do": "With <b>your</b> Gmail, pick the client's project in the dropdown at the top (search for the Project ID they sent).",
-        "do_urdu": "<b>Apne</b> Gmail se, upar dropdown mein client ka project chunen (us ki bheji hui Project ID se dhoondhen).",
         "tip": "Every next link opens on the project selected at the top, so check it first.",
     },
     {
         "id": "y2", "who": "you", "title": "Turn on YouTube Data API v3",
-        "urdu": "YouTube Data API v3 on karen",
         "link": f"{CONSOLE}/apis/library/youtube.googleapis.com{{q}}", "link_label": "Open: YouTube Data API v3",
         "do": "Press <b>Enable</b>.",
-        "do_urdu": "<b>Enable</b> dabayen.",
         "tip": "If it says “Manage” instead, it is already on.",
     },
     {
         "id": "y3", "who": "you", "title": "Create the sign-in screen",
-        "urdu": "Sign-in screen banayen",
         "link": f"{CONSOLE}/auth/overview{{q}}", "link_label": "Open: Google Auth Platform",
         "do": "Press <b>Get started</b>. App name: <b>Story Bot</b>; support email: yours → <b>Next</b>. Audience: <b>External</b> → <b>Next</b>. Contact email: yours → <b>Next</b>. Tick the agreement → <b>Create</b>.",
-        "do_urdu": "<b>Get started</b> → App name <b>Story Bot</b>, email apna → Audience <b>External</b> → contact email apna → agreement tick → <b>Create</b>.",
         "tip": "",
     },
     {
         "id": "y3b", "who": "you", "title": "Fill the Branding links",
-        "urdu": "Branding page par links daalen",
         "link": f"{CONSOLE}/auth/branding{{q}}", "link_label": "Open: Branding",
         "do": "Under <b>App domain</b> paste (click a value to copy it):<br>"
               + "<br>".join(f"{name}: {_copy(value)}" for name, value in BRANDING[:3])
               + f"<br>Under <b>Authorized domains</b> press <b>+ Add domain</b>: {_copy(BRANDING[3][1])}"
               + "<br>Check <b>Developer contact information</b> has your email, then <b>Save</b>.",
-        "do_urdu": "App domain mein teen links (home, privacy, terms), Authorized domain mein domain, phir <b>Save</b>. "
-                   "Yeh links har channel ke project mein same hain.",
         "tip": "Without these Google keeps “Publish app” grey (“complete your configuration on the Branding page”). "
                "Logo stays empty: a logo would make Google ask for a full verification.",
     },
     {
         "id": "y4", "who": "you", "title": "Publish it (In production)",
-        "urdu": "Publish karen (In production)",
         "link": f"{CONSOLE}/auth/audience{{q}}", "link_label": "Open: Audience",
         "do": "Under “Publishing status” press <b>Publish app</b> → <b>Confirm</b>. It must say <b>In production</b>.",
-        "do_urdu": "“Publishing status” ke neeche <b>Publish app</b> → <b>Confirm</b>. <b>In production</b> likha aana chahiye.",
         "tip": "Important: left on “Testing”, Google ends the sign-in every 7 days, uploads stop, and Connect shows “Access blocked: … has not completed the Google verification process”. If “Publish app” is grey, the Branding step above is not saved yet; refresh this page after saving.",
     },
     {
         "id": "y5", "who": "you", "title": "Create a Desktop client",
-        "urdu": "Desktop client banayen",
         "link": f"{CONSOLE}/auth/clients/create{{q}}", "link_label": "Open: Create client",
         "do": "Application type: <b>Desktop app</b>. Name: anything. Press <b>Create</b>.",
-        "do_urdu": "Application type <b>Desktop app</b>, naam kuch bhi, <b>Create</b>.",
         "tip": "",
     },
     {
         "id": "y6", "who": "you", "title": "Download the JSON file",
-        "urdu": "JSON file download karen",
         "link": "", "link_label": "",
         "do": "In the window that opens, press <b>Download JSON</b>. The file is named like <i>client_secret_….json</i>.",
-        "do_urdu": "Jo window khulegi us mein <b>Download JSON</b> dabayen.",
         "tip": "Closed the window? Open “Clients”, click the client's name and use the download icon.",
     },
     {
         "id": "d1", "who": "dashboard", "title": "Upload the JSON to the channel",
-        "urdu": "JSON file channel mein lagayen",
         "link": "", "link_label": "",
         "do": "On the channel page, in <b>Separate Google OAuth JSON</b>, choose the downloaded file and press <b>Save Separate Project</b>.",
-        "do_urdu": "Channel ke page par <b>Separate Google OAuth JSON</b> mein file chunen aur <b>Save Separate Project</b> dabayen.",
         "tip": "Step 1 of the setup card turns green.",
     },
     {
         "id": "d2", "who": "dashboard", "title": "Connect YouTube",
-        "urdu": "YouTube connect karen",
         "link": "", "link_label": "",
         "do": "Press <b>Connect &amp; verify</b> and choose the Gmail that <b>owns the YouTube channel</b>.",
-        "do_urdu": "<b>Connect &amp; verify</b> dabayen aur woh Gmail chunen jis ka YouTube channel hai.",
         "tip": "If the client is not with you, they can do this on a short screen-share call.",
     },
     {
         "id": "d3", "who": "dashboard", "title": "Pass the “unverified app” screen",
-        "urdu": "“Google hasn't verified this app” screen",
         "link": "", "link_label": "",
         "do": "Press <b>Advanced</b>, then <b>Go to Story Bot (unsafe)</b>.",
-        "do_urdu": "<b>Advanced</b> → <b>Go to Story Bot (unsafe)</b>.",
         "tip": "Normal for your own app that Google has not reviewed. It is your project, not someone else's. "
                "If instead it says <b>“Access blocked … Error 403: access_denied”</b>, the app is still on Testing: "
                "go back to the Publish step, then press Connect again.",
     },
     {
         "id": "d4", "who": "dashboard", "title": "Pick the channel and allow",
-        "urdu": "Channel chunen aur Allow karen",
         "link": "", "link_label": "",
         "do": "If the account has several YouTube channels, pick the right one. Tick both permissions and press <b>Continue</b>.",
-        "do_urdu": "Kai channels hon to sahi channel chunen, dono permissions tick karke <b>Continue</b>.",
         "tip": "The dashboard then shows the YouTube channel's name. Check that it is the right one.",
     },
     {
         "id": "d5", "who": "dashboard", "title": "Send to GitHub",
-        "urdu": "GitHub par bhejein",
         "link": "", "link_label": "",
         "do": "Press <b>⬆ Send to GitHub</b> on the setup card.",
-        "do_urdu": "Setup card par <b>⬆ Send to GitHub</b> dabayen.",
         "tip": "From the next morning's run, this channel makes and uploads videos by itself.",
     },
 ]
@@ -184,28 +151,25 @@ QUICK = [
     {
         "id": "q0", "who": "quick",
         "title": "Open a private window and sign in as the client",
-        "urdu": "Private window mein client ke Gmail se sign in",
         "link": "https://accounts.google.com/", "link_label": "Open: Google sign-in",
         "do": "In Chrome press <b>Ctrl + Shift + N</b> (Incognito), open the link and sign in with the <b>client's Gmail</b>. Open every link below in this same window.",
-        "do_urdu": "Chrome mein <b>Ctrl + Shift + N</b> dabayen, link kholen, <b>client ke Gmail</b> se sign in karen. Neeche ke saare links isi window mein kholen.",
         "tip": "Google may ask the client for a code on their phone. Have them ready on WhatsApp.",
     },
-    {"id": "c1", "title": "Make a new project", "urdu": "Naya project banayen",
+    {"id": "c1", "title": "Make a new project",
      "do": "Project name: <b>YouTube Bot</b> → <b>Create</b>. Wait for the bell icon to say it is ready.",
-     "do_urdu": "Project name <b>YouTube Bot</b> → <b>Create</b>. Bell icon ka intezar karen.", "tip": ""},
+     "tip": ""},
     {"id": "y2"}, {"id": "y3"}, {"id": "y3b"}, {"id": "y4"}, {"id": "y5"}, {"id": "y6"},
     {"id": "d1"},
     {"id": "d2", "do": "Press <b>Connect &amp; verify</b>. Google opens: pick the <b>client's Gmail</b> (or “Use another account” and sign in as the client).",
-     "do_urdu": "<b>Connect &amp; verify</b> → Google mein <b>client ka Gmail</b> chunen (ya “Use another account”).",
      "tip": "This window is your normal browser, not the Incognito one, so the client's account may need adding here once."},
     {"id": "d3"}, {"id": "d4"}, {"id": "d5"},
 ]
 
 WHO = {
-    "client": ("Part 1 — The client does this (2 minutes)", "Hissa 1 — Client ka kaam"),
-    "you": ("Part 2 — You do this in the client's project (5 minutes)", "Hissa 2 — Aap ka kaam, client ke project mein"),
-    "dashboard": ("Part 3 — In this dashboard (2 minutes)", "Hissa 3 — Dashboard mein"),
-    "quick": ("In the client's Google account (about 6 minutes)", "Client ke Google account mein, sab kuch aap khud"),
+    "client": "Part 1 — The client does this (2 minutes)",
+    "you": "Part 2 — You do this in the client's project (5 minutes)",
+    "dashboard": "Part 3 — In this dashboard (2 minutes)",
+    "quick": "In the client's Google account (about 6 minutes)",
 }
 _IDS = {step["id"] for step in STEPS} | {"q0"}
 
@@ -248,7 +212,6 @@ def steps_for(project_id: str = "", email: str = "") -> list[dict]:
         row = dict(step)
         row["link"] = step["link"].replace("{q}", q)
         row["do"] = step["do"].replace("{email}", who)
-        row["do_urdu"] = step["do_urdu"].replace("{email}", who)
         row["has_shot"] = shot_path(step["id"]) is not None
         rows.append(row)
     return rows
@@ -312,7 +275,7 @@ def client_guide_html(email: str) -> str:
         tip = f'<p class="tip">💡 {step["tip"]}</p>' if step["tip"] else ""
         blocks.append(
             f'<section><h2><span>{number}</span>{step["title"]}</h2>'
-            f'<p>{step["do"]}</p><p class="ur">{step["do_urdu"]}</p>{link}{tip}{image}</section>'
+            f'<p>{step["do"]}</p>{link}{tip}{image}</section>'
         )
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -324,13 +287,12 @@ h1{{font-size:24px;margin:8px 0 4px}} .lead{{color:#4a5275;margin:0 0 18px}}
 section{{background:#fff;border:1px solid #dfe3f0;border-radius:14px;padding:16px 18px;margin:0 0 16px}}
 h2{{font-size:18px;margin:0 0 8px;display:flex;gap:10px;align-items:center}}
 h2 span{{flex:0 0 30px;height:30px;border-radius:50%;background:#3d5afe;color:#fff;display:grid;place-items:center;font-size:15px}}
-p{{margin:6px 0}} .ur{{color:#4a5275;font-size:15px}} .tip{{font-size:14px;color:#5b6283}}
+p{{margin:6px 0}} .tip{{font-size:14px;color:#5b6283}}
 .btn{{display:inline-block;margin:8px 0 4px;background:#3d5afe;color:#fff;text-decoration:none;padding:9px 14px;border-radius:10px;font-weight:600}}
 img{{display:block;max-width:100%;height:auto;margin-top:12px;border:1px solid #dfe3f0;border-radius:10px}}
 </style></head><body><main>
 <h1>Connect your YouTube channel</h1>
-<p class="lead">Four short steps on a computer, about 2 minutes. Sign in to Google with the Gmail that owns your YouTube channel first.<br>
-<span class="ur">Computer par 4 chhote qadam, taqreeban 2 minute. Pehle us Gmail se Google mein sign in karen jis ka YouTube channel hai.</span></p>
+<p class="lead">Four short steps on a computer, about 2 minutes. Sign in to Google with the Gmail that owns your YouTube channel first.</p>
 {''.join(blocks)}
 <p class="tip">Nothing here shares your password. You can remove the access at any time from the same IAM page.</p>
 </main></body></html>"""

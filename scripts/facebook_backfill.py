@@ -53,7 +53,7 @@ def _parse_times(raw: str) -> list[datetime | None]:
 
 
 def _candidates(channel: str, days: int) -> list[sqlite3.Row]:
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     rows = conn.execute(

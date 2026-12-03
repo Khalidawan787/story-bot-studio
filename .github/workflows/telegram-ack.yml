@@ -1,0 +1,53 @@
+name: Telegram quick answer
+
+# Every ~10 minutes: answers Approve / Reject presses on Telegram right away
+# and starts a short upload run (src/telegram_ack.py). The daily run still
+# reads and acts on the press; this only makes the answer quick.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write      # start the short "Daily videos" upload run
+
+concurrency:
+  group: telegram-ack
+  cancel-in-progress: false
+
+jobs:
+  ack:
+    # TELEGRAM_ACK=off (repository variable): the job is skipped and uses no
+    # runner minutes, for a copy of the bot that does not want a run every 10 min.
+    if: ${{ vars.TELEGRAM_ACK != 'off' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python packages
+        run: pip install -q -r requirements.txt
+      - name: Restore private files
+        env:
+          BOT_SECRETS_B64: ${{ secrets.BOT_SECRETS_B64 }}
+        run: python scripts/ci_secrets.py unpack
+      - name: Presses answered before
+        uses: actions/cache/restore@v4
+        with:
+          path: data/telegram_acked.json
+          key: telegram-acked-${{ github.run_id }}
+          restore-keys: telegram-acked-
+      - name: Answer new presses
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python -m src.telegram_ack
+      - name: Remember answered presses
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data/telegram_acked.json
+          key: telegram-acked-${{ github.run_id }}

@@ -53,18 +53,7 @@ def enabled() -> bool:
     return os.getenv("ENABLE_SOUND_DESIGN", "true").strip().lower() not in ("false", "0", "off", "no")
 
 
-def palette(channel) -> tuple | None:
-    """Story Bot Studio's channels (2026-12-02): None = no sound design at all."""
-    genre = str(getattr(channel, "genre", "") or "")
-    cid = str(getattr(channel, "id", "") or "")
-    if "snuggle" in cid or "sleep" in genre:
-        return None  # a sleep story stays calm: no boom, no whoosh
-    if getattr(channel, "made_for_kids", False) or genre == "kids":
-        return PALETTES["doodle"]
-    if genre == "crime":
-        return PALETTES["mystery"]
-    if genre == "motivation":
-        return PALETTES["future"]
+def palette(channel) -> tuple:
     style = str(getattr(channel, "thumbnail_style", "") or "")
     if getattr(channel, "visuals", "") == "cartoon":
         return PALETTES["doodle"]
@@ -92,13 +81,9 @@ def add_sound_design(video_path: Path, run_dir: Path, channel) -> Path:
         return video_path
     run_dir = Path(run_dir)
     try:
-        timings = json.loads((run_dir / "scene_timings.json").read_text(encoding="utf-8"))
-        # This bot keeps one row per scene (video._write_scene_timings).
-        starts = [row["start"] for row in timings] if isinstance(timings, list) else timings["starts"]
+        starts = json.loads((run_dir / "scene_timings.json").read_text(encoding="utf-8"))["starts"]
     except Exception:
         print("[sound] no scene timings; sound design skipped")
-        return video_path
-    if palette(channel) is None:
         return video_path
     try:
         hook, transition, bed, t_db, bed_db = palette(channel)

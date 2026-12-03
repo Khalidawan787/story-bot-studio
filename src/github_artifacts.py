@@ -4,7 +4,7 @@ A runner starts empty: the videos of an earlier run are gone, and only the
 database remembers them. A video that could not be uploaded when it was made
 (quota, a refused login) therefore had nothing left to upload on the next run
 and failed for ever with "Thumbnail missing". The daily workflow keeps every
-run's video.mp4 and thumbnail.jpg as an artifact for a week, so the retry
+run's video.mp4 and thumbnail.jpg as an artifact for two days, so the retry
 fetches them from there.
 
 Only works inside GitHub Actions (GITHUB_TOKEN and GITHUB_REPOSITORY set, and
@@ -20,11 +20,12 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-# synthetic_media.txt: the AI anchor is in the video (anchor_lipsync.py).
-# The QA gate's files come back too: the queued upload uses metadata.json as it
-# was checked, and refuses a video whose qa_report.json says blocked.
-KEPT_FILES = ("video.mp4", "thumbnail.jpg", "synthetic_media.txt",
-              "metadata.json", "qa_report.json", "scene_timings.json")
+# Long videos are uploaded as video_with_end_screen.mp4; leaving that name out
+# meant a long video that had to wait was never kept, and was lost next run.
+# synthetic_media.txt: the AI news anchor is in the video (anchor_lipsync.py), so
+# a later upload of a kept video still declares it (policy_check.synthetic_decision).
+KEPT_FILES = ("video.mp4", "video_with_end_screen.mp4", "thumbnail.jpg", "scene_timings.json",
+              "synthetic_media.txt")
 
 
 class _DropAuthOnRedirect(urllib.request.HTTPRedirectHandler):

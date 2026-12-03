@@ -36,17 +36,8 @@ STYLES = {
 
 
 def _style(channel) -> tuple[str, dict]:
-    # Story Bot Studio's channels (2026-12-02): kids are doodle; crime, the
-    # fact-checked history channel and the sleep stories take the serif
-    # "mystery" look (with a timeline on a past year); the rest "future".
-    genre = str(getattr(channel, "genre", "") or "")
-    cid = str(getattr(channel, "id", "") or "")
-    if getattr(channel, "made_for_kids", False) or genre == "kids":
+    if getattr(channel, "visuals", "") == "cartoon":
         return "doodle", STYLES["doodle"]
-    if genre == "crime" or getattr(channel, "verified_facts", False) or "snuggle" in cid or "sleep" in genre:
-        return "mystery", STYLES["mystery"]
-    if not getattr(channel, "thumbnail_style", ""):
-        return "future", STYLES["future"]
     name = str(getattr(channel, "thumbnail_style", "") or "future")
     return name, STYLES.get(name, STYLES["future"])
 

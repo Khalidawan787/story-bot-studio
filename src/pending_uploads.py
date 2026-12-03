@@ -19,7 +19,8 @@ from .db import (
 from .lessons import load_lesson_for
 from .schedule import cancel_publish_at, next_publish_at
 from .seo import build_metadata
-from .youtube_upload import DuplicateTitle, ThumbnailUploadError, set_thumbnail, upload_video
+from .youtube_upload import ThumbnailUploadError, set_thumbnail, upload_video
+from .thumbnail_check import ThumbnailNotReady, ensure_ready, thumbnail_required
 
 
 # Serialize cap checks and upload starts across dashboard background jobs.
@@ -70,7 +71,7 @@ def pending_rows(
         return []
     if content_type not in {None, "short", "long"}:
         raise ValueError("content_type must be short, long, or None")
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         where = ["status IN ('rendered', 'upload_failed', 'thumbnail_pending', 'daily_upload_pending')"]
@@ -115,36 +116,6 @@ def _thumbnail_rate_limited_today(row: sqlite3.Row) -> bool:
         return datetime.fromisoformat(upload_date).date() == datetime.now(timezone.utc).date()
     except Exception:
         return False
-
-
-def thumbnail_wait_reason(channel_id: str) -> str:
-    """Why a new video of this channel must not be uploaded yet, or "".
-
-    The owner's rule (2026-11-04): no video goes public without its thumbnail.
-    A thumbnail fails after the upload has already happened, so the safe moment
-    to wait is before it: while YouTube's thumbnail limit is hit (a 429 in the
-    last 24 hours) or the channel may not set thumbnails, its new videos wait
-    as pending and go up once a thumbnail can be set. Works with every login.
-    """
-    if not thumbnail_upload_allowed(channel_id):
-        return "custom thumbnails are not allowed on this channel yet (youtube.com/verify)"
-    if not settings.db_path.exists():
-        return ""
-    since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
-    conn = sqlite3.connect(settings.db_path)
-    try:
-        row = conn.execute(
-            """SELECT 1 FROM videos WHERE channel = ? AND COALESCE(upload_date, '') >= ?
-                 AND (lower(COALESCE(error, '')) LIKE '%too many thumbnails%'
-                      OR lower(COALESCE(error, '')) LIKE '%uploadratelimitexceeded%')
-                 AND status = 'thumbnail_pending' LIMIT 1""",
-            (channel_id, since),
-        ).fetchone()
-    except sqlite3.Error:
-        row = None
-    finally:
-        conn.close()
-    return "YouTube's thumbnail limit was hit in the last 24 hours" if row else ""
 
 
 def _quota_day_start() -> datetime:
@@ -299,7 +270,7 @@ def find_uploaded_duplicate(
     exclude_video_id: int | None = None,
 ) -> tuple[int, str, str] | None:
     """Return an existing YouTube copy of this topic or exact MP4."""
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
@@ -345,7 +316,7 @@ def find_uploaded_duplicate(
 def mark_duplicate_blocked(video_id: int, duplicate: tuple[int, str, str]) -> None:
     old_id, old_url, reason = duplicate
     message = f"Duplicate upload blocked ({reason}); existing video #{old_id}: {old_url}"
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         conn.execute(
             """UPDATE videos SET status = 'duplicate_blocked', error = ?,
@@ -398,6 +369,149 @@ def _thumbnail_reenabled_at(channel_id: str) -> str | None:
         return None
 
 
+def _is_tall(path: Path) -> bool:
+    try:
+        from PIL import Image
+
+        with Image.open(path) as image:
+            return image.height > image.width
+    except Exception:
+        return False
+
+
+def youtube_shows_card(video_id: str, card: Path) -> bool | None:
+    """Whether YouTube's picture for the video is our card; None if it cannot be fetched.
+
+    YouTube's 1280x720 maxresdefault is the custom thumbnail itself: a long
+    video's card fills it, a Short's tall card sits in the middle on a blur.
+    Both are shrunk to a small grey grid and compared."""
+    import io
+    import urllib.request
+
+    try:
+        from PIL import Image, ImageOps
+
+        request = urllib.request.Request(f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg",
+                                         headers={"User-Agent": "Mozilla/5.0 story-bot-studio"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            shown = Image.open(io.BytesIO(response.read())).convert("L")
+        ours = Image.open(card).convert("L")
+    except Exception:
+        return None
+    if ours.height > ours.width:
+        # The tall card, scaled to the frame's height, centred.
+        width = round(shown.height * ours.width / ours.height)
+        left = (shown.width - width) // 2
+        shown = shown.crop((left, 0, left + width, shown.height))
+    size = (18, 32) if ours.height > ours.width else (32, 18)
+    a = ImageOps.autocontrast(shown.resize(size)).tobytes()
+    b = ImageOps.autocontrast(ours.resize(size)).tobytes()
+    # The same card scores about 1; another one of the same design (another
+    # person's Short) 26 or more.
+    difference = sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+    return difference < 10
+
+
+def reapply_thumbnails(hours: float = 30) -> list[str]:
+    """Set the thumbnail again on every video uploaded in the last `hours`.
+
+    A thumbnail set in the same minute as the upload did not always stay: two
+    Shorts went out showing a frame of the video although the card had been
+    made. The second pass runs at the end of the daily run, when YouTube has
+    finished with the upload; a video whose thumbnail still fails is marked
+    thumbnail_pending so the next run tries again.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from .channels import get_channel
+    from .youtube_upload import set_thumbnail
+
+    since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    conn = sqlite3.connect(settings.db_path, timeout=30)
+    try:
+        rows = conn.execute(
+            """SELECT id, channel, video_url, thumbnail_path, status FROM videos
+               WHERE status IN ('uploaded', 'thumbnail_pending') AND video_url LIKE 'https://%'
+                 AND COALESCE(upload_date, created_at, '') >= ?""",
+            (since,),
+        ).fetchall()
+    finally:
+        conn.close()
+    messages = []
+    restyled = set()
+    conn = sqlite3.connect(settings.db_path, timeout=30)
+    try:
+        restyled = {r[0] for r in conn.execute(
+            "SELECT video_id FROM thumbnail_audit WHERE COALESCE(note, '') LIKE 'restyled%'")}
+    except sqlite3.OperationalError:
+        pass
+    finally:
+        conn.close()
+    for row_id, channel_id, url, thumb, status in rows:
+        video_id = str(url).rsplit("v=", 1)[-1].split("&")[0]
+        if video_id in restyled:
+            # The audit replaced an off-style card; putting the old file back would undo it.
+            messages.append(f"[{channel_id}] {video_id}: restyled by the audit, left as it is")
+            continue
+        path = Path(str(thumb or ""))
+        if not path.is_file() and status == "thumbnail_pending":
+            # A thumbnail that failed on an earlier run: its card comes back from
+            # that run's kept artifact. One that went through was checked then.
+            from . import github_artifacts
+
+            try:
+                github_artifacts.restore_run_files(path.parent)
+            except Exception as exc:
+                messages.append(f"[{channel_id}] {video_id}: kept thumbnail not fetched ({exc})")
+                continue
+        if not path.is_file():
+            if status == "thumbnail_pending":
+                messages.append(f"[{channel_id}] {video_id}: thumbnail still pending, no kept file found")
+            continue
+        from .style_match import style_ok
+
+        styled, problem = style_ok(path, get_channel(channel_id))
+        if not styled:
+            # Putting an off-style card back would undo the audit's replacement.
+            messages.append(f"[{channel_id}] {video_id}: own card is {problem[:80]}; left to the audit")
+            continue
+        shown = youtube_shows_card(video_id, path)
+        if shown:
+            # A Short also needs YouTube's Shorts-list copy of the thumbnail.
+            from .thumbnail_audit import shorts_card_shown
+
+            if path.suffix and _is_tall(path) and shorts_card_shown(video_id) is False:
+                shown = False
+        if shown:
+            new_status, note = "uploaded", "thumbnail verified on YouTube"
+        else:
+            new_status, note = "uploaded", "thumbnail set again (YouTube showed "
+            note += "another picture)" if shown is False else "it could not be checked)"
+        try:
+            if not shown:
+                channel = get_channel(channel_id)
+                set_thumbnail(video_id, path, attempts=2, client_secret_file=channel.client_secret_path,
+                              token_file=channel.token_path)
+                if not thumbnail_upload_allowed(channel_id):
+                    enable_thumbnail_upload(channel_id)  # the channel was verified since
+        except Exception as exc:
+            # The error is kept: a day's thumbnail limit is retried tomorrow
+            # (_thumbnail_rate_limited_today), from the run's kept files.
+            from .db import mark_thumbnail_pending
+
+            mark_thumbnail_pending(row_id, url, str(exc))
+            new_status, note = "thumbnail_pending", f"thumbnail FAILED: {str(exc)[:160]}"
+        if new_status != status:
+            conn = sqlite3.connect(settings.db_path, timeout=30)
+            try:
+                conn.execute("UPDATE videos SET status = ? WHERE id = ?", (new_status, row_id))
+                conn.commit()
+            finally:
+                conn.close()
+        messages.append(f"[{channel_id}] {video_id}: {note}")
+    return messages
+
+
 def enable_thumbnail_upload(channel_id: str) -> None:
     """Turn custom thumbnails back on after verifying the channel on YouTube.
 
@@ -431,7 +545,7 @@ def thumbnail_upload_allowed(channel_id: str) -> bool:
     if str(channel_id) in _thumbnail_disabled_channels():
         return False
     since = _thumbnail_reenabled_at(channel_id)
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         needle = "%doesn't have permissions to upload and set custom video thumbnails%"
         if since:
@@ -455,12 +569,12 @@ def thumbnail_upload_allowed(channel_id: str) -> bool:
 
 def _mark_files_lost(video_id: int) -> None:
     """Take a video whose files are gone for good out of the upload queue."""
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         conn.execute(
             "UPDATE videos SET status = 'files_lost', error = ?, upload_progress = 0 WHERE id = ?",
             ("The video was built but could not be uploaded at the time, and its files were "
-             "only kept for a week.", video_id),
+             "only kept for two days.", video_id),
         )
         conn.commit()
     finally:
@@ -475,7 +589,7 @@ def _never_written(video_id: int) -> bool:
     ("Create a factual, neutral ... explainer about ..."). Those must not reach
     YouTube now that left-over videos can be fetched back and uploaded.
     """
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         found = conn.execute("SELECT title FROM videos WHERE id = ?", (video_id,)).fetchone()
         # Only a title that opens with the instruction: "How to Create a
@@ -490,6 +604,92 @@ def _never_written(video_id: int) -> bool:
         return True
     finally:
         conn.close()
+
+
+def _set_error(video_id: int, error: str, publish_at: str | None = None) -> None:
+    """Record why a video is waiting, without changing its status."""
+    conn = sqlite3.connect(settings.db_path, timeout=30)
+    try:
+        if publish_at:
+            conn.execute("UPDATE videos SET error = ?, publish_at = ? WHERE id = ?", (error, publish_at, video_id))
+        else:
+            conn.execute("UPDATE videos SET error = ? WHERE id = ?", (error, video_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _hold(video_id: int, row, error: str) -> None:
+    """Put a video that may not upload yet back to waiting (never left at 'uploading')."""
+    status = "daily_upload_pending" if bool(row["is_daily"]) else "rendered"
+    conn = sqlite3.connect(settings.db_path, timeout=30)
+    try:
+        conn.execute("UPDATE videos SET status = ?, error = ?, upload_progress = 0 "
+                     "WHERE id = ? AND video_url IS NULL", (status, error, video_id))
+        conn.execute("UPDATE videos SET error = ? WHERE id = ? AND video_url IS NOT NULL", (error, video_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def remake_thumbnail_file(row, channel=None) -> Path:
+    """Build a fresh thumbnail for a saved video, in place of its old file."""
+    from .thumbnails import create_thumbnail
+
+    channel = channel or _row_channel(row)
+    path = Path(row["thumbnail_path"]) if row["thumbnail_path"] else Path(row["video_path"]).with_name("thumbnail.jpg")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lesson = load_lesson_for(channel, row["topic"])
+    return Path(create_thumbnail(lesson, None, path, channel, str(row["content_type"] or "short")))
+
+
+def _qa_gate(video_id: int, row, lesson, channel, video_path: Path, metadata: dict) -> str | None:
+    """None when the video may upload; otherwise why not (its status is set)."""
+    from .video_qa import link_video, run_qa, save, summary_line
+
+    conn = sqlite3.connect(settings.db_path, timeout=30)
+    try:
+        conn.execute("""CREATE TABLE IF NOT EXISTS video_qa (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT, video_id INTEGER, channel TEXT,
+            topic TEXT, title TEXT, content_type TEXT, verdict TEXT, critical INTEGER, review INTEGER,
+            major INTEGER, minor INTEGER, report TEXT, created_at TEXT,
+            decision TEXT, decided_by TEXT, decided_at TEXT, note TEXT)""")
+        done = conn.execute(
+            "SELECT verdict, decision FROM video_qa WHERE video_id = ? ORDER BY id DESC LIMIT 1", (video_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if done and (done[0] == "pass" or done[1] == "approve"):
+        return None
+    if done and done[1] == "reject":
+        return f"{video_id}: rejected in QA review; not uploaded"
+    if done is None:
+        srt = video_path.parent / "subtitles.srt"
+        qa = run_qa(lesson, channel, str(row["content_type"] or "short"), video_path, video_path.parent,
+                    metadata, srt if srt.exists() else None)
+        qa_id = save(qa, video_path.parent.name)
+        link_video(qa_id, video_id)
+        verdict, line = qa.verdict, summary_line(qa)
+        if verdict == "pass":
+            return None
+    else:
+        verdict, line = done[0], f"QA {done[0]} (see the Video QA tab)"
+    status = "quality_failed" if verdict == "blocked" else "awaiting_approval"
+    if done is None:
+        try:
+            from .notifier import video_event
+
+            video_event(channel.name, str(row["title"] or row["topic"]), status, qa=qa, qa_id=qa_id)
+        except Exception as exc:
+            print(f"[notify] skipped: {exc}")
+    conn = sqlite3.connect(settings.db_path, timeout=30)
+    try:
+        conn.execute("UPDATE videos SET status = ?, error = ?, upload_progress = 0 WHERE id = ? AND video_url IS NULL",
+                     (status, line[:900], video_id))
+        conn.commit()
+    finally:
+        conn.close()
+    return f"{video_id}: {'blocked by' if verdict == 'blocked' else 'waiting for review after'} Video QA; {line[:200]}"
 
 
 def studio_manual_ids(channel_id: str | None = None) -> set[int]:
@@ -512,8 +712,8 @@ def _process_row(row: sqlite3.Row, *, bypass_safety_cap: bool = False) -> str:
     video_id = int(row["id"])
     if video_id in studio_manual_ids():
         # The owner uploads this one in YouTube Studio; uploading it here too
-        # would put it on the channel twice (copied from the Chronovanta bot).
-        with sqlite3.connect(settings.db_path) as conn:
+        # would put it on the channel twice.
+        with sqlite3.connect(settings.db_path, timeout=30) as conn:
             conn.execute("UPDATE videos SET status = 'studio_manual', error = ? WHERE id = ?",
                          ("Handed to the owner for a YouTube Studio upload; the bot does not upload it.", video_id))
         return f"{video_id}: handed to YouTube Studio (owner uploads it), skipped"
@@ -530,23 +730,33 @@ def _process_row(row: sqlite3.Row, *, bypass_safety_cap: bool = False) -> str:
         return (f"{video_id}: skipped — '{channel.id}' not authorized. Create its own "
                 f"YouTube channel, then run: authorize --channel {channel.id}")
 
-    if row["video_url"] and thumbnail_permission_denied(row["error"]):
-        # Kept private until the channel may set thumbnails (owner's rule:
-        # never public without one); "Thumbnails Are Verified" re-enables it.
-        disable_thumbnail_upload(channel.id)
+    if row["video_url"] and thumbnail_permission_denied(row["error"]) and thumbnail_required():
+        # Held private on YouTube until the channel may set its thumbnail.
         if not thumbnail_upload_allowed(channel.id):
-            return f"{video_id}: held private; this channel may not set thumbnails yet (youtube.com/verify)"
+            return (f"{video_id}: kept private until '{channel.id}' is verified for custom "
+                    f"thumbnails (youtube.com/verify, then 'Thumbnails Are Verified')")
+    elif row["video_url"] and thumbnail_permission_denied(row["error"]):
+        disable_thumbnail_upload(channel.id)
+        if row["publish_at"]:
+            mark_scheduled(video_id, row["video_url"], row["publish_at"])
+        else:
+            mark_uploaded(video_id, row["video_url"])
+        return f"{video_id}: custom thumbnail skipped; video is already on YouTube"
     backoff = active_upload_backoff(channel.id)
     if backoff:
         reason, retry_after = backoff
         return f"{video_id}: upload paused until {retry_after}: {reason}"
 
+    publish_at = None
     try:
         if row["status"] == "thumbnail_pending" and _thumbnail_rate_limited_today(row):
             return f"{video_id}: thumbnail rate-limited today, will retry later"
         if not row["video_url"] and _never_written(video_id):
             return f"{video_id}: skipped for good; its script was never written (the title is the instruction)"
-        if not row["video_url"] and not (thumbnail_path.exists() and video_path.exists()):
+        # A video already on YouTube only needs its thumbnail back.
+        missing = (not thumbnail_path.exists()) if row["video_url"] else not (
+            thumbnail_path.exists() and video_path.exists())
+        if missing:
             # On GitHub every run starts with an empty disk, so a video left
             # over from an earlier run has to come back from that run's kept
             # artifact. If the artifact has expired too, the video can never be
@@ -558,72 +768,57 @@ def _process_row(row: sqlite3.Row, *, bypass_safety_cap: bool = False) -> str:
                     restored = github_artifacts.restore_run_files(video_path.parent)
                 except Exception as exc:
                     return f"{video_id}: could not fetch the kept video from GitHub ({exc}); will retry"
-                if not (thumbnail_path.exists() and video_path.exists()):
+                # Only a missing VIDEO is final. A missing thumbnail is remade
+                # below (ensure_ready); marking the video lost for it threw away
+                # long videos whose card had failed only because the image
+                # services were out of quota, minutes after they were built.
+                if not (row["video_url"] or video_path.exists()):
                     _mark_files_lost(video_id)
                     return f"{video_id}: video files are no longer kept; marked as not uploadable"
-                print(f"[retry] {video_id}: restored {', '.join(restored)} from the kept artifacts")
-        if not thumbnail_path.exists():
-            raise FileNotFoundError(f"Thumbnail missing: {thumbnail_path}")
+                if restored:
+                    print(f"[retry] {video_id}: restored {', '.join(restored)} from the kept artifacts")
+                if not thumbnail_path.exists():
+                    print(f"[retry] {video_id}: the video is here but its thumbnail is not; making it again")
+        if thumbnail_required():
+            try:
+                thumbnail_path = ensure_ready(
+                    thumbnail_path, regenerate=lambda: remake_thumbnail_file(row, channel), channel=channel,
+                )
+            except ThumbnailNotReady as exc:
+                _hold(video_id, row, f"Held: thumbnail not ready ({exc}). Press 'Remake thumbnail'.")
+                return f"{video_id}: held, thumbnail not ready: {exc}"
+            if not row["video_url"] and not thumbnail_upload_allowed(channel.id):
+                # Known before any upload: do not mark it 'uploading' or spend quota.
+                _hold(video_id, row, "Held: YouTube does not allow custom thumbnails on this channel yet. "
+                                     "Verify it at youtube.com/verify, then press 'Thumbnails Are Verified'.")
+                return f"{video_id}: held until '{channel.id}' is verified for custom thumbnails"
+        elif not thumbnail_path.exists():
+            thumbnail_path = remake_thumbnail_file(row, channel)
 
         if row["video_url"]:
             youtube_id = _video_id_from_url(row["video_url"])
             set_thumbnail(youtube_id, thumbnail_path,
                           client_secret_file=channel.client_secret_path,
-                          token_file=channel.token_path, channel_id=channel.id)
-            # The thumbnail is on: release the held video. Its booked time if
-            # still ahead, else the channel's next free release time.
-            from .youtube_upload import set_release
+                          token_file=channel.token_path)
+            from .youtube_upload import can_manage
 
-            when = None
-            if row["publish_at"]:
-                booked = datetime.fromisoformat(str(row["publish_at"]))
-                booked = booked if booked.tzinfo else booked.replace(tzinfo=timezone.utc)
-                if booked > datetime.now(timezone.utc) + timedelta(minutes=15):
-                    when = booked
-            if when is None:
-                cancel_publish_at(reservation_key)
-                when = next_publish_at(channel.id, reservation_key=reservation_key,
-                                       content_type=row["content_type"] or "short")
-            from .youtube_upload import HoldNotAllowed
+            if thumbnail_required() and can_manage(channel.token_path):
+                from .youtube_upload import release_video
 
-            try:
-                if when is None:
-                    # No scheduling: public now.
-                    youtube_upload_public(youtube_id, channel)
-                    mark_uploaded(video_id, row["video_url"])
-                    return f"{video_id}: thumbnail set; video made public"
-                set_release(youtube_id, when, channel.made_for_kids,
-                            client_secret_file=channel.client_secret_path, token_file=channel.token_path)
-            except HoldNotAllowed:
-                # The video was never held (old login), so it keeps the time it
-                # was uploaded with. Never fall through to a fresh upload.
-                if row["publish_at"]:
-                    mark_scheduled(video_id, row["video_url"], str(row["publish_at"]))
-                else:
-                    mark_uploaded(video_id, row["video_url"])
-                return f"{video_id}: thumbnail set (the video kept its own release time)"
-            mark_scheduled(video_id, row["video_url"], when.isoformat())
-            return f"{video_id}: thumbnail set; goes public at {when.isoformat()}"
+                try:
+                    when = release_video(row["video_url"], channel, row["publish_at"])
+                except Exception as exc:
+                    raise ThumbnailUploadError(
+                        row["video_url"], f"thumbnail is set, but releasing the private video failed: {exc}"
+                    ) from exc
+                if when is not None:
+                    mark_scheduled(video_id, row["video_url"], when.isoformat())
+                    return f"{video_id}: thumbnail set; scheduled for {when.isoformat()}"
+            mark_uploaded(video_id, row["video_url"])
+            return f"{video_id}: thumbnail fixed, uploaded status restored"
 
         if not video_path.exists():
             raise FileNotFoundError(f"Video missing: {video_path}")
-
-        # QA gate (video_qa.py): a blocked video is never uploaded, whatever
-        # path asks for it (retry queue, dashboard Upload button). Videos made
-        # before the gate have no report and keep the old behaviour.
-        from .db import connect
-        from .video_qa import blocked_reason
-
-        blocked = blocked_reason(video_id, video_path.parent)
-        if blocked:
-            conn = connect()
-            try:
-                conn.execute("UPDATE videos SET status = 'quality_failed', error = ? WHERE id = ?", (blocked, video_id))
-                conn.commit()
-            finally:
-                conn.close()
-            cancel_publish_at(reservation_key)
-            return f"{video_id}: not uploaded, {blocked}"
 
         duplicate = find_uploaded_duplicate(
             channel.id, str(row["topic"]), str(row["content_type"] or "short"),
@@ -636,48 +831,27 @@ def _process_row(row: sqlite3.Row, *, bypass_safety_cap: bool = False) -> str:
         # is spent, so it never exhausts YouTube's daily quota. The video stays
         # pending and uploads automatically after the quota resets.
         with _UPLOAD_GATE:
-            waiting = thumbnail_wait_reason(channel.id)
-            if waiting:
-                return f"{video_id}: waits so it never goes public without a thumbnail: {waiting}"
-            from .thumbnail_check import ThumbnailNotReady, ensure_ready, thumbnail_required
-
-            if thumbnail_required():
-                try:
-                    thumbnail_path = ensure_ready(thumbnail_path)
-                except ThumbnailNotReady as exc:
-                    return f"{video_id}: waits, thumbnail not ready: {exc}"
-            from .pipeline import style_matched, style_problem
-
-            if style_problem(thumbnail_path, channel):
-                # Draw it again (new pictures) before giving up for this run.
-                from .thumbnails import create_thumbnail
-
-                lesson = load_lesson_for(channel, row["topic"])
-                kind = row["content_type"] or "short"
-                thumbnail_path = Path(style_matched(
-                    thumbnail_path,
-                    lambda name: create_thumbnail(lesson, None, thumbnail_path.parent / name, channel, kind),
-                    thumbnail_path.parent, channel))
-                waiting = style_problem(thumbnail_path, channel)
-                if waiting:
-                    return f"{video_id}: waits, {waiting}"
             if not bypass_safety_cap and daily_upload_cap_reached(channel.id, channel.account):
                 return (f"{video_id}: {channel.name} app upload cap reached "
                         f"({upload_limit_for_channel(channel.id, channel.account)}/day "
                         "for this YouTube account) "
                         "— resumes after the YouTube quota day resets")
 
-            # Exactly the metadata the QA gate checked (credits, source link,
-            # real chapters). Rebuilding it here used to drop the image credits
-            # and the Wikipedia source of every video uploaded from the queue.
-            # Videos made before the gate are rebuilt as before.
-            from .video_qa import load_timings, saved_metadata
-
-            metadata = saved_metadata(video_path.parent) or build_metadata(
-                load_lesson_for(channel, row["topic"]), channel,
-                content_type=row["content_type"] or "short",
-                timings=load_timings(video_path.parent),
+            lesson = load_lesson_for(channel, row["topic"])
+            metadata = build_metadata(
+                lesson, channel, content_type=row["content_type"] or "short", run_dir=video_path.parent,
             )
+            # A video made before Video QA existed is checked now, before it
+            # may publish (video_qa.py); one that fails waits or is blocked.
+            blocked = _qa_gate(video_id, row, lesson, channel, video_path, metadata)
+            if blocked:
+                return blocked
+            from .youtube_upload import find_youtube_title_duplicate
+
+            on_channel = find_youtube_title_duplicate(channel, str(metadata["title"]))
+            if on_channel:
+                mark_duplicate_blocked(video_id, (0, on_channel, "same title already on the YouTube channel"))
+                return f"{video_id}: duplicate upload blocked; already on YouTube: {on_channel}"
             publish_at = next_publish_at(channel.id, reservation_key=reservation_key,
                                          content_type=row["content_type"] or "short")
             if publish_at is not None and publish_at < datetime.now(timezone.utc) + timedelta(minutes=15):
@@ -705,21 +879,19 @@ def _process_row(row: sqlite3.Row, *, bypass_safety_cap: bool = False) -> str:
             return f"{video_id}: scheduled for {publish_at.isoformat()} {video_url}"
         mark_uploaded(video_id, video_url)
         return f"{video_id}: uploaded {video_url}"
-    except DuplicateTitle as exc:
-        # Not retried: the channel already has this title (growth guard 12).
+    except ThumbnailNotReady as exc:
+        # Raised before anything reached YouTube; other uploads carry on.
         cancel_publish_at(reservation_key)
-        from .db import connect
-
-        conn = connect()
-        try:
-            conn.execute("UPDATE videos SET status = 'duplicate_blocked', error = ? WHERE id = ?", (str(exc), video_id))
-            conn.commit()
-        finally:
-            conn.close()
-        return f"{video_id}: not uploaded, {exc}"
+        _hold(video_id, row, f"Held: {exc}")
+        return f"{video_id}: held, {exc}"
     except ThumbnailUploadError as exc:
-        apply_upload_error_backoff(channel.id, str(exc))
+        if thumbnail_permission_denied(str(exc)):
+            disable_thumbnail_upload(channel.id)
+        else:
+            apply_upload_error_backoff(channel.id, str(exc))
         mark_thumbnail_pending(video_id, exc.video_url, str(exc))
+        if publish_at is not None and not row["publish_at"]:
+            _set_error(video_id, str(exc), publish_at.isoformat())
         return f"{video_id}: video uploaded but thumbnail failed: {exc.video_url}"
     except Exception as exc:
         cancel_publish_at(reservation_key)
@@ -731,18 +903,36 @@ def _process_row(row: sqlite3.Row, *, bypass_safety_cap: bool = False) -> str:
         return f"{video_id}: failed {exc}"
 
 
-def youtube_upload_public(youtube_id: str, channel) -> None:
-    from .youtube_upload import _youtube
+def recover_stuck_uploads(minutes: int = 30) -> int:
+    """Put videos left at 'uploading' (a killed run, or a hold before the fix) back in the queue.
 
-    _youtube(channel.client_secret_path, channel.token_path).videos().update(
-        part="status", body={"id": youtube_id, "status": {
-            "privacyStatus": "public", "selfDeclaredMadeForKids": bool(channel.made_for_kids)}},
-    ).execute()
+    On GitHub every run starts fresh, so an 'uploading' row in the saved state
+    can never finish by itself; without this it was never tried again."""
+    if not settings.db_path.exists():
+        return 0
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+    conn = sqlite3.connect(settings.db_path, timeout=30)
+    try:
+        moved = conn.execute(
+            """UPDATE videos
+               SET status = CASE WHEN COALESCE(is_daily, 0) = 1 THEN 'daily_upload_pending' ELSE 'rendered' END,
+                   upload_progress = 0, upload_started_at = NULL
+               WHERE status = 'uploading' AND video_url IS NULL
+                 AND (upload_started_at IS NULL OR upload_started_at < ?)""",
+            (cutoff,),
+        ).rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    if moved:
+        print(f"[retry] {moved} video(s) were stuck at 'uploading'; back in the upload queue")
+    return moved
 
 
 def retry_pending_uploads(
     limit: int = 20, channel_id: str | None = None, content_type: str | None = None,
 ) -> list[str]:
+    recover_stuck_uploads()
     return [
         _process_row(row)
         for row in pending_rows(limit, channel_id=channel_id, content_type=content_type)
@@ -752,7 +942,7 @@ def retry_pending_uploads(
 def daily_pending_rows(limit: int = 20) -> list[sqlite3.Row]:
     if not settings.db_path.exists():
         return []
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         return conn.execute(
@@ -775,13 +965,14 @@ def has_daily_pending() -> bool:
 
 
 def retry_daily_uploads(limit: int = 20) -> list[str]:
+    recover_stuck_uploads()
     return [_process_row(row) for row in daily_pending_rows(limit=limit)]
 
 
 def _row_by_id(video_id: int) -> sqlite3.Row | None:
     if not settings.db_path.exists():
         return None
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         return conn.execute(
@@ -798,7 +989,7 @@ def _row_by_id(video_id: int) -> sqlite3.Row | None:
 def _published_rows(limit: int, channel_id: str | None = None) -> list[sqlite3.Row]:
     if not settings.db_path.exists():
         return []
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         where = ["video_url IS NOT NULL", "video_url <> ''", "hidden_at IS NULL"]
@@ -854,7 +1045,7 @@ def refresh_thumbnails(limit: int = 20, channel_id: str | None = None,
             set_thumbnail(
                 _video_id_from_url(row["video_url"]), thumbnail_path,
                 client_secret_file=channel.client_secret_path,
-                token_file=channel.token_path, channel_id=channel.id,
+                token_file=channel.token_path,
             )
             messages.append(f"{video_id}: thumbnail updated — {row['video_url']}")
         except Exception as exc:
@@ -875,3 +1066,111 @@ def upload_one(video_id: int, *, bypass_safety_cap: bool = False) -> str:
     if row is None:
         return f"{video_id}: not found"
     return _process_row(row, bypass_safety_cap=bypass_safety_cap)
+
+
+KEEP_STATUSES = ("rendered", "daily_upload_pending", "upload_failed", "thumbnail_pending",
+                 "awaiting_approval", "uploading", "queued_for_upload")
+
+
+def keep_pending_files(dest: Path) -> list[str]:
+    """Copy the files of videos that still need YouTube into dest/<job id>/.
+
+    The daily run keeps only these as its artifact. It used to keep every video
+    of every run (400-1200 MB each, ten runs a day), which filled GitHub's
+    artifact storage in two days; then the videos that really needed a later
+    upload were lost."""
+    import shutil
+
+    if not settings.db_path.exists():
+        return []
+    conn = sqlite3.connect(settings.db_path, timeout=30)
+    try:
+        marks = ",".join("?" for _ in KEEP_STATUSES)
+        rows = conn.execute(
+            f"SELECT video_path, thumbnail_path, status, video_url FROM videos "
+            f"WHERE status IN ({marks}) AND hidden_at IS NULL", KEEP_STATUSES).fetchall()
+    finally:
+        conn.close()
+    kept: list[str] = []
+    for video_path, thumbnail_path, status, video_url in rows:
+        files = [Path(str(thumbnail_path or ""))]
+        if not video_url:
+            files.append(Path(str(video_path or "")))  # a video already on YouTube only needs its card
+            files.append(Path(str(video_path or "")).with_name("scene_timings.json"))  # its real chapters
+            files.append(Path(str(video_path or "")).with_name("synthetic_media.txt"))  # AI anchor marker
+        for source in files:
+            from .github_artifacts import KEPT_FILES
+
+            if source.is_file() and source.name in KEPT_FILES:
+                target = dest / source.parent.name / source.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+                kept.append(f"{source.parent.name}/{source.name}")
+    return kept
+
+
+# ------------------------------------------------------------ on YouTube
+# This channel's own recent uploads by title, for topic_similarity.recent_titles
+# (channels with avoid_covered_subjects): a run that is cancelled never saves
+# the database, and the next one did not know what it had uploaded.
+_ON_YOUTUBE: dict[str, dict[str, str]] = {}  # channel id -> normalized title -> video URL
+_LONG_ON_YOUTUBE: dict[str, set[str]] = {}  # channel id -> normalized titles of its long videos
+_LONG_SECONDS = 180
+
+
+def _title_key(title: object) -> str:
+    """A title reduced to what makes it the same video: the "| Channel" suffix,
+    hashtags, emoji and punctuation are dropped, and word order does not count
+    ("Mars Has Ice | Quasorynth #space" == "ice has mars")."""
+    text = str(title or "").split(" | ")[0].lower()
+    text = re.sub(r"#\w+", " ", text)
+    return " ".join(sorted(re.sub(r"[^\w]+", " ", text).split()))
+
+
+def _iso_seconds(value: object) -> int:
+    """'PT1M23S' -> 83."""
+    match = re.fullmatch(r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", str(value or ""))
+    if not match:
+        return 0
+    days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+
+
+def youtube_titles(channel) -> dict[str, str]:
+    """This channel's recent uploads (any privacy) by title; read once per run, {} on any error."""
+    if channel.id in _ON_YOUTUBE:
+        return _ON_YOUTUBE[channel.id]
+    found: dict[str, str] = {}
+    try:
+        from .youtube_upload import _youtube
+
+        youtube = _youtube(channel.client_secret_path, channel.token_path)
+        uploads = youtube.channels().list(part="contentDetails", mine=True).execute()["items"][0][
+            "contentDetails"]["relatedPlaylists"]["uploads"]
+        token = None
+        long_titles: set[str] = set()
+        for _ in range(4):  # the newest 200 uploads, 8 quota units with their lengths
+            page = youtube.playlistItems().list(part="snippet", playlistId=uploads, maxResults=50,
+                                                pageToken=token).execute()
+            titles_by_id: dict[str, str] = {}
+            for item in page.get("items", []):
+                snippet = item.get("snippet") or {}
+                video_id = (snippet.get("resourceId") or {}).get("videoId")
+                if video_id:
+                    key = _title_key(snippet.get("title"))
+                    found.setdefault(key, f"https://www.youtube.com/watch?v={video_id}")
+                    titles_by_id[video_id] = key
+            if titles_by_id:
+                details = youtube.videos().list(part="contentDetails", id=",".join(titles_by_id)).execute()
+                for video in details.get("items", []):
+                    if _iso_seconds((video.get("contentDetails") or {}).get("duration")) > _LONG_SECONDS:
+                        long_titles.add(titles_by_id.get(video.get("id"), ""))
+            token = page.get("nextPageToken")
+            if not token:
+                break
+        _LONG_ON_YOUTUBE[channel.id] = long_titles
+    except Exception as exc:
+        print(f"[duplicates] {channel.id}: could not read the channel's uploads ({exc})")
+        return {}
+    _ON_YOUTUBE[channel.id] = found
+    return found

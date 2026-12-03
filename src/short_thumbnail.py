@@ -5,7 +5,7 @@ both sides: on 3 Nov 2026 "MICHAEL JORDAN" showed as "EL N" and its text looked
 huge. A Short now gets an upright card with the channel's badge at the top, its
 picture filling the card, and the headline in the channel's colours and fonts,
 small enough to fit whole (the owner's request). The words are the ones the
-16:9 layout uses (story_thumbnail.name_and_fact, crime_thumbnail.split_headline,
+16:9 layout uses (history_poster_thumbnail.name_and_fact, crime_thumbnail.split_headline,
 motivation_thumbnail.slogan, ain_thumbnail.headline_parts, ...), so the facts
 rules stay the same. The same empty space is kept at the top and the bottom.
 """
@@ -34,7 +34,7 @@ BLACK = FONTS / "ArchivoBlack-Regular.ttf"
 def style_of(channel) -> str | None:
     for flag, name in (("story_thumbnail", "story"), ("crime_thumbnail", "crime"),
                        ("motivation_thumbnail", "motivation"), ("trend_thumbnail", "trend"),
-                       ("news_thumbnail", "ain"), ("sleep_thumbnail", "sleep")):
+                       ("ain_thumbnail", "ain"), ("sleep_thumbnail", "sleep")):
         if getattr(channel, flag, False):
             return name
     return None
@@ -76,7 +76,7 @@ def _rows_for(style: str, lesson: Lesson, run_dir: Path, channel=None) -> tuple[
     """The headline rows and the card's look (badge, frame, where the text sits)."""
     if style == "story":
         # The poster of the wide card, upright: same words, fonts and colours.
-        from .story_thumbnail import HEADING, LABEL, TITLE, colours, poster_words
+        from .history_poster_thumbnail import HEADING, LABEL, TITLE, colours, poster_words
 
         c = colours(channel)
         lead, big, fact, theme_list = poster_words(lesson, run_dir)

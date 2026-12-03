@@ -293,83 +293,41 @@ def _kids_short_title(lesson: Lesson, labels: list[str]) -> str:
     return f"{challenge} | {tail}"[:100]
 
 
-def build_metadata(lesson: Lesson, channel=None, content_type: str = "short",
-                   timings: list | None = None) -> dict[str, object]:
-    """`timings`: the rendered video's scene_timings.json rows; a long video's
-    chapters are built from them, and without them it has no chapters."""
-    metadata = _build_metadata(lesson, channel, content_type, timings)
+def real_chapters(lesson: Lesson, run_dir) -> list[str]:
+    """Chapters at the real scene times written by the render (scene_timings.json)."""
+    if not run_dir:
+        return []
+    import json as _json
+    from pathlib import Path as _Path
+
+    try:
+        data = _json.loads((_Path(run_dir) / "scene_timings.json").read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    from .video_qa import chapters_from_timings
+
+    starts = data.get("starts") or []
+    if len(starts) < len(lesson.scenes):
+        return []
+    return chapters_from_timings(lesson, starts[: len(lesson.scenes)], sum(data.get("lengths") or []) or None)
+
+
+_CHAPTERS: list[str] = []
+
+
+def build_metadata(lesson: Lesson, channel=None, content_type: str = "short", run_dir=None) -> dict[str, object]:
+    global _CHAPTERS
+    _CHAPTERS = real_chapters(lesson, run_dir) if content_type == "long" else []
+    metadata = _build_metadata(lesson, channel, content_type)
     from .language import channel_language
 
     metadata["language"] = channel_language(channel) if channel is not None else "en"
-    if channel is not None:
-        # Real YouTube search phrases about the subject (youtube_insights.py),
-        # after the strongest tags so they never push those out.
-        from .youtube_insights import search_tags
-
-        found = search_tags(channel, lesson.title)
-        if found:
-            tags = list(metadata["tags"])
-            metadata["tags"] = _pack_tags(tags[:6] + found + tags[6:])
-    block = watch_next_block(channel, lesson)
-    if block:
-        # Under the first paragraph, where it shows before "...more" is opened.
-        first, _, rest = str(metadata["description"]).partition("\n\n")
-        metadata["description"] = "\n\n".join(part for part in (first, block, rest) if part)
     return metadata
 
 
-def watch_next_block(channel, lesson: Lesson, count: int = 3) -> str:
-    """'WATCH NEXT' links to this channel's latest public videos (owner's rule, 2026-11-03).
-
-    Only videos already public (published, or past their publishAt) and never
-    this video's own topic, so no link opens a private or scheduled video.
-    Empty when the channel has none yet or the database is not there.
-    """
-    if channel is None:
-        return ""
-    import sqlite3
-    from datetime import datetime, timezone
-
-    from .config import settings
-
-    if not settings.db_path.exists():
-        return ""
-    now = datetime.now(timezone.utc)
-    conn = sqlite3.connect(settings.db_path)
-    try:
-        rows = conn.execute(
-            """SELECT title, video_url, COALESCE(publish_at, upload_date) FROM videos
-               WHERE channel = ? AND COALESCE(account, 'main') = ? AND video_url IS NOT NULL
-                 AND status IN ('uploaded', 'scheduled') AND hidden_at IS NULL AND topic != ?
-               ORDER BY COALESCE(publish_at, upload_date) DESC LIMIT 30""",
-            (channel.id, str(getattr(channel, "account", "main") or "main"), lesson.topic_key),
-        ).fetchall()
-    except sqlite3.Error:
-        return ""
-    finally:
-        conn.close()
-    lines: list[str] = []
-    seen: set[str] = set()
-    for title, url, when in rows:
-        try:
-            moment = datetime.fromisoformat(str(when))
-            moment = moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-        name = re.split(r"\s*\|\s*", str(title or ""))[0].strip()
-        if moment > now or not name or name.lower() in seen:
-            continue
-        seen.add(name.lower())
-        lines.append(f"▶ {name}\n{url}")
-        if len(lines) == count:
-            break
-    return "WATCH NEXT\n" + "\n".join(lines) if lines else ""
-
-
-def _build_metadata(lesson: Lesson, channel=None, content_type: str = "short",
-                    timings: list | None = None) -> dict[str, object]:
+def _build_metadata(lesson: Lesson, channel=None, content_type: str = "short") -> dict[str, object]:
     if content_type == "long":
-        return _long_metadata(lesson, channel, timings)
+        return _long_metadata(lesson, channel)
     # Non-kids genre channels get their own SEO; kids keeps the original output.
     if channel is not None and not getattr(channel, "builtin", False):
         return _genre_metadata(lesson, channel)
@@ -407,7 +365,7 @@ def _build_metadata(lesson: Lesson, channel=None, content_type: str = "short",
     return {"title": title[:TITLE_LIMIT], "description": description, "tags": tags}
 
 
-def _long_metadata(lesson: Lesson, channel=None, timings: list | None = None) -> dict[str, object]:
+def _long_metadata(lesson: Lesson, channel=None) -> dict[str, object]:
     genre = getattr(channel, "genre", "kids")
     if genre == "trending":
         return _news_metadata(lesson, channel, "long")
@@ -419,17 +377,14 @@ def _long_metadata(lesson: Lesson, channel=None, timings: list | None = None) ->
     core = _with_urdu(channel, list(getattr(channel, "keywords", ()) or ()) or _GENRE_KEYWORDS.get(genre, [genre]))
     title = _seo_title(clean_title, f"| {suffix or genre.title() + ' Video'}", _title_keywords(channel, core))
 
-    # Chapters at the real scene starts (video_qa.chapter_points). They used to
-    # be fixed 10 s steps whatever the scene lengths, so a 15-minute video had
-    # 65 chapters in its first 11 minutes, none at the right place (2026-12-02).
-    # No timings (an old video rebuilt later): no chapters.
-    from .video_qa import chapters_text
-
-    chapters = chapters_text(timings or [])
+    # Real scene times only (build_metadata's run_dir). The old fixed 300/n
+    # second steps pointed chapters at the wrong scenes, so without timings
+    # there are no chapters at all.
+    chapters = list(_CHAPTERS)
     description = _assemble_description([
         lesson.intro or f"Enjoy this complete {genre} video: {clean_title}.",
         (STORY_MARKER, _story_body(lesson, skip_intro=True)),
-        ("Chapters:\n" + chapters) if chapters else "",
+        ("Chapters:\n" + "\n".join(chapters)) if chapters else "",
         "In this video:\n" + "\n".join(f"- {label}" for label in labels[:20]),
         _keyword_line(core[:5] + keywords[:5]),
         f"Subscribe for a full-length {genre} video every week.",
@@ -451,9 +406,8 @@ def _news_metadata(lesson: Lesson, channel, content_type: str) -> dict[str, obje
     keywords = _keyword_phrases(lesson)
     core = _GENRE_KEYWORDS["trending"]
     subject = clean_title.lower()
-    # No suffix (World Trending, the owner's choice 2026-12-02: "| Trending World
-    # News Explained" wasted the title): nothing else is tacked on either; the
-    # news keyword belongs at the front, where the writer puts it.
+    # A news channel with no seo_suffix (the kids/stories bot's World Trending,
+    # its owner's choice 2026-12-02) gets nothing tacked on either.
     title = _seo_title(clean_title, channel.seo_suffix, core[:2] if channel.seo_suffix else [])
 
     description = _assemble_description([

@@ -36,13 +36,20 @@ COOLDOWN_DAYS = 30
 
 
 def _on(name: str) -> bool:
-    return os.getenv(name, "on").strip().lower() not in ("off", "false", "0", "no")
+    return (os.getenv(name) or "on").strip().lower() not in ("off", "false", "0", "no")
 
 
 def enabled(channel) -> dict:
+    """Which parts run on this channel.
+
+    AUTOPILOT unset / empty / on / all = everything (as before); off = nothing;
+    "seo" or "thumbnails" = only that part (the studio bot's opt-in values).
+    """
     skip = {c.strip() for c in os.getenv("AUTOPILOT_SKIP", "").split(",") if c.strip()}
+    mode = (os.getenv("AUTOPILOT") or "on").strip().lower()
     base = _on("AUTOPILOT") and channel.id not in skip
-    return {"seo": base and _on("AUTOPILOT_SEO"), "thumbnails": base and _on("AUTOPILOT_THUMBNAILS")}
+    return {"seo": base and mode != "thumbnails" and _on("AUTOPILOT_SEO"),
+            "thumbnails": base and mode != "seo" and _on("AUTOPILOT_THUMBNAILS")}
 
 
 def _conn() -> sqlite3.Connection:
@@ -87,9 +94,9 @@ def recent_log(channel_id: str, limit: int = 30) -> list[dict]:
 def _recently_changed(channel_id: str, field: str) -> set[str]:
     from .seo_data import changes
 
-    since = (datetime.now(timezone.utc) - timedelta(days=COOLDOWN_DAYS)).isoformat()
     # Any change counts, not only one of the same kind: a new thumbnail the
     # day after a new title (it happened) leaves neither one measurable.
+    since = (datetime.now(timezone.utc) - timedelta(days=COOLDOWN_DAYS)).isoformat()
     return {c["video_id"] for c in changes(channel_id, 500) if c["applied_at"] >= since}
 
 
@@ -166,22 +173,19 @@ def run_channel(channel) -> list[str]:
 
     if switch["seo"]:
         # The SEO Expert picks the topics too: a fresh audit once a week, and its
-        # best unused topic goes into the topic bank every day (no clicking).
+        # best unused topic goes into the line of next videos every day (no
+        # clicking); the next daily run makes it. At most 3 of its picks wait.
         try:
             audits = ai_studio.latest(channel.id, "seo_audit")
-            # Every day (the owner's request, 2026-12-02; it was once a week): the
-            # script writer and the daily SEO report always have today's audit.
-            stale = not audits or str(audits[0]["created_at"])[:10] != datetime.now(timezone.utc).date().isoformat()
+            stale = not audits or (datetime.now(timezone.utc) - datetime.fromisoformat(
+                audits[0]["created_at"])).days >= 7
             if stale:
                 ai_studio.seo_audit(channel)
                 audits = ai_studio.latest(channel.id, "seo_audit")
                 notes.append(f"[autopilot] {channel.id}: weekly SEO audit done")
             from . import topic_queue
 
-            # The SEO Expert puts its best unused topic in the line of next
-            # videos (the owner's prompt 19, 2026-12-02); at most 3 of its picks
-            # wait. Not on a news channel: its videos are today's news.
-            if audits and _done_today(channel.id, "topic") == 0                     and getattr(channel, "genre", "") != "trending"                     and topic_queue.waiting_count(channel.id, "seo") < 3:
+            if audits and _done_today(channel.id, "topic") == 0 and topic_queue.waiting_count(channel.id, "seo") < 3:
                 used = {r["title"] for r in recent_log(channel.id, 500) if r["kind"] == "topic"}
                 topic = next((t for t in audits[0]["result"].get("topics") or [] if t.get("title") not in used), None)
                 if topic:
@@ -197,10 +201,7 @@ def run_channel(channel) -> list[str]:
 
         # First the health check: a frame, a Shorts-shelf frame or someone
         # else's card on a video is fixed before anything is redesigned.
-        # The health fixes are thumbnail_audit's job in Story Bot Studio (its own
-        # daily step, 3 a channel); doing them here too would spend the same
-        # per-channel thumbnail limit twice.
-        if thumbnail_upload_allowed(channel.id) and os.getenv("AUTOPILOT_THUMB_HEALTH", "off") == "on":
+        if thumbnail_upload_allowed(channel.id):
             try:
                 counts = ai_studio.check_thumbnails(channel)
                 fixed = ai_studio.fix_all_thumbnails(channel, limit=3)
@@ -238,36 +239,10 @@ def run_all() -> list[str]:
         if not channel.token_path.exists():
             continue
         notes += run_channel(channel)
-    try:
+    changed = [n.replace("[autopilot] ", "• ") for n in notes
+               if ("->" in n or "new thumbnail" in n or "cleared of filler" in n or "measured" in n)]
+    if changed:
         from .notifier import notify
 
-        notify(daily_report(notes))
-    except Exception as exc:
-        print(f"[autopilot] daily SEO report not sent ({exc})")
+        notify("🤖 Autopilot today\n" + "\n".join(changed)[:3500])
     return notes
-
-
-def daily_report(notes: list[str]) -> str:
-    """The SEO Expert's report of the day (the owner's request, 2026-12-02): per
-    channel the audit score, the two biggest reasons views are low with their fix,
-    the topic put in the line and what was changed on YouTube today."""
-    from . import ai_studio
-    from .channels import load_channels
-
-    parts = ["🔎 SEO Expert: aaj ki report"]
-    for channel in load_channels():
-        if not channel.token_path.exists():
-            continue
-        audit = (ai_studio.latest(channel.id, "seo_audit") or [{}])[0]
-        result = audit.get("result") or {}
-        mine = [n.split(": ", 1)[-1] for n in notes if n.startswith(f"[autopilot] {channel.id}:")]
-        lines = [f"\n{channel.name}: score {result.get('score', '?')}/100"]
-        for p in [p for p in result.get("problems") or [] if isinstance(p, dict)][:2]:
-            lines.append(f"• Masla: {str(p.get('issue', ''))[:140]}\n  Hal: {str(p.get('fix', ''))[:160]}")
-        done = [m for m in mine if "nothing to do" not in m and "off" != m]
-        lines += [f"✔ {m[:160]}" for m in done[:4]]
-        if not result:
-            lines.append("• Aaj audit nahi ho saka (AI ya YouTube ne jawab nahi diya).")
-        parts.append("\n".join(lines))
-    parts.append("\nYeh audit har channel ki agli script ko bhi diya jata hai (title, hook, pehle seconds).")
-    return "\n".join(parts)[:3900]

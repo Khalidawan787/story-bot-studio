@@ -7,7 +7,7 @@ artifacts, writes the exact title / description / tags the bot would have used
 and a suggested schedule time. The videos are listed in data/studio_manual.json,
 which makes the bot skip them (pending_uploads.studio_manual_ids).
 
-    python scripts/studio_export.py --channel crime --out studio
+    python scripts/studio_export.py --channel pondermals --out studio
 """
 from __future__ import annotations
 
@@ -29,26 +29,20 @@ from src.github_artifacts import KEPT_FILES, github, restore_run_files  # noqa: 
 from src.lessons import load_lesson_for  # noqa: E402
 from src.seo import build_metadata  # noqa: E402
 
-def _between(times: tuple[str, ...]) -> list[str]:
-    """Halfway between the channel's own release times (US Eastern), so a Studio
-    video never lands on the same minute as one the bot releases."""
-    minutes = sorted(int(t[:2]) * 60 + int(t[3:]) for t in times)
-    middle = [(a + b) // 2 for a, b in zip(minutes, minutes[1:])] or [(minutes[0] + 150) % 1440]
-    return [f"{m // 60:02d}:{m % 60:02d}" for m in middle]
+# Between the bot's own release times (13:00 / 18:00 / 23:00 UTC for
+# Pondermals), so a Studio video never lands on the same minute as a bot one.
+STUDIO_TIMES_UTC = ("15:30", "20:30")
+PK = ZoneInfo("Asia/Karachi")
 
 
-def _slots(channel_id: str, count: int):
-    from src.schedule import RELEASE_TZ, release_times
-
-    zone = ZoneInfo(RELEASE_TZ) if isinstance(RELEASE_TZ, str) else RELEASE_TZ
-    times = _between(release_times(channel_id, "short"))
-    day = datetime.now(zone).date() + timedelta(days=1)
+def _slots(count: int):
+    day = datetime.now(timezone.utc).date() + timedelta(days=1)
     while count > 0:
-        for hhmm in times:
+        for hhmm in STUDIO_TIMES_UTC:
             if count <= 0:
                 break
             h, m = map(int, hhmm.split(":"))
-            yield datetime(day.year, day.month, day.day, h, m, tzinfo=zone)
+            yield datetime(day.year, day.month, day.day, h, m, tzinfo=timezone.utc)
             count -= 1
         day += timedelta(days=1)
 
@@ -87,7 +81,7 @@ def main() -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     from src.pending_uploads import studio_manual_ids
 
@@ -97,10 +91,7 @@ def main() -> int:
     print(f"{channel.id}: {len(rows)} video(s) for Studio")
     _restore({Path(str(row["video_path"])).parent.name for row in rows})
     exported = []
-    slots = _slots(channel.id, len(rows))
-    from src.slots import display_timezone
-
-    owner_zone = ZoneInfo(display_timezone())
+    slots = _slots(len(rows))
     for row in rows:
         video_path = Path(str(row["video_path"]))
         run_dir = settings.root / "runs" / video_path.parent.name
@@ -110,13 +101,8 @@ def main() -> int:
         if not video_path.exists():
             print(f"#{row['id']}: files not found in the kept artifacts; left for the bot")
             continue
-        # Exactly what the bot would upload: the metadata the QA gate checked,
-        # else built again with the run's real chapters.
-        from src.video_qa import load_timings, saved_metadata
-
-        meta = saved_metadata(run_dir) or build_metadata(
-            load_lesson_for(channel, row["topic"]), channel,
-            content_type=row["content_type"] or "short", timings=load_timings(run_dir))
+        lesson = load_lesson_for(channel, row["topic"])
+        meta = build_metadata(lesson, channel, content_type=row["content_type"] or "short", run_dir=run_dir)
         when = next(slots)
         folder = out / f"{len(exported) + 1:02d}_video_{row['id']}"
         folder.mkdir(parents=True, exist_ok=True)
@@ -125,17 +111,16 @@ def main() -> int:
         if thumb.exists():
             shutil.copy2(thumb, folder / "thumbnail.jpg")
         tags = [str(t) for t in meta.get("tags") or []]
-        local = when.astimezone(owner_zone)
-        kids = "Yes" if getattr(channel, "made_for_kids", False) else "No"
+        local = when.astimezone(PK)
         (folder / "UPLOAD_INFO.txt").write_text(
-            f"SCHEDULE ({local.tzname()}): {local:%d %B %Y, %I:%M %p}\n"
-            f"Visibility: Schedule  |  Made for kids: {kids}  |  Thumbnail: thumbnail.jpg in this folder\n\n"
+            f"SCHEDULE (Pakistan time): {local:%d %B %Y, %I:%M %p}\n"
+            "Visibility: Schedule  |  Made for kids: No  |  Thumbnail: thumbnail.jpg in this folder\n\n"
             f"TITLE:\n{meta['title']}\n\n"
             f"DESCRIPTION:\n{meta['description']}\n\n"
             f"TAGS (paste in 'Tags', comma separated):\n{', '.join(tags)}\n",
             encoding="utf-8")
         exported.append(folder.name)
-        print(f"#{row['id']}: {folder.name} -> {local:%d %b %I:%M %p} {local.tzname()}  {meta['title']}")
+        print(f"#{row['id']}: {folder.name} -> {local:%d %b %I:%M %p} PKT  {meta['title']}")
     conn.close()
     (out / "list.json").write_text(json.dumps(exported), encoding="utf-8")
     print(f"exported {len(exported)}")

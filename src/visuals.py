@@ -279,8 +279,14 @@ def resolve_scene_image(
     channel=None,
     require_real_image: bool = True,
     landscape: bool = False,
+    scene_number: int | None = None,
 ) -> Path:
-    """Generate and atomically claim image bytes that no earlier video used."""
+    """Generate and atomically claim image bytes that no earlier video used.
+
+    When every AI provider fails, other REAL sources are tried for this one
+    scene (scene_fallback.py: stock photos, CC images, a frame of another
+    clip, a neighbour's picture re-cropped) before the video is stopped.
+    `scene_number` (1-based) lets a scene borrow a neighbour's picture."""
     channel_id = getattr(channel, "id", "kids") if channel is not None else "kids"
     errors: list[str] = []
     base_name = Path(scene.image).name or "scene.jpg"
@@ -308,6 +314,7 @@ def resolve_scene_image(
                     landscape=landscape,
                 )
             if claim_unique_image(generated, channel_id, scene.label):
+                _record_scene_picture(scene, run_dir, channel, scene_number, generated)
                 return generated
             errors.append(f"attempt {attempt}: duplicate image rejected")
             for extra in (
@@ -323,6 +330,24 @@ def resolve_scene_image(
             errors.append(f"online providers: {exc}")
             break  # every configured real-image provider has already been tried
 
+    # One provider failing must not cost the video while another REAL source
+    # can fill this scene. A counting scene is skipped: only its composed
+    # picture shows the right number of objects.
+    if not wanted_count:
+        from .scene_fallback import fallback_scene_image
+
+        try:
+            picked = fallback_scene_image(
+                scene, run_dir, channel, landscape, errors,
+                claim=lambda path: claim_unique_image(path, channel_id, scene.label),
+                scene_number=scene_number,
+            )
+        except Exception as exc:
+            errors.append(f"fallbacks: {exc}")
+            picked = None
+        if picked is not None:
+            return picked
+
     # Never substitute cards, geometric art, or placeholders for a real image.
     # Keeping the failed render out of the upload queue is safer than publishing
     # a visibly broken video.
@@ -331,6 +356,20 @@ def resolve_scene_image(
         f"Real image unavailable for scene '{scene.label}'. Video stopped to prevent "
         f"placeholder artwork from being published. {detail}"
     )
+
+
+def _record_scene_picture(scene: Scene, run_dir: Path, channel, scene_number: int | None,
+                          path: Path) -> None:
+    """Note the scene's real picture, so a later scene can borrow it if it must."""
+    if not scene_number:
+        return
+    try:
+        from .scene_fallback import record_picture
+        from .stock_video import is_fun_scene
+
+        record_picture(run_dir, scene_number, path, is_fun_scene(scene, run_dir))
+    except Exception as exc:
+        print(f"[visuals] scene {scene_number}: picture not recorded ({exc})")
 
 
 def create_thumbnail(lesson: Lesson, image_path: Path | None, output_path: Path,

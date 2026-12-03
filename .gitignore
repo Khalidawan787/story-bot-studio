@@ -93,3 +93,11 @@ data/ci_bot_state.sqlite3
 remotion/node_modules/
 remotion/out/
 data/ci_bot_state.part
+# Added by scripts/sync_bots.py
+data/welcome_runs.json
+data/brand/*/youtube.json
+data/github_identity.json
+data/api_keys.json
+data/connected_bots.json
+data/telegram_offset.json
+data/map_reference/*.mp4

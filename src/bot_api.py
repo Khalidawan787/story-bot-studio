@@ -382,7 +382,7 @@ def blueprint(start_job, jobs: dict) -> Blueprint:
         params.append(limit)
         if not settings.db_path.exists():
             return jsonify(videos=[])
-        conn = sqlite3.connect(settings.db_path)
+        conn = sqlite3.connect(settings.db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             rows = [dict(r) for r in conn.execute(sql, params)]

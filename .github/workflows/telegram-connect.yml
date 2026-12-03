@@ -1,0 +1,27 @@
+name: Telegram connect
+
+# For a PC whose network blocks Telegram: the runner reaches Telegram, finds the
+# owner's chat (after Start was pressed on the bot) and sends a test message
+# that carries the chat ID. The ID is masked in this public log.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  connect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Restore private files
+        env:
+          BOT_SECRETS_B64: ${{ secrets.BOT_SECRETS_B64 }}
+        run: python scripts/ci_secrets.py unpack > /dev/null
+      - name: Find the chat and send a test message
+        run: python scripts/telegram_connect.py

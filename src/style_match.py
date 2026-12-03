@@ -1,36 +1,24 @@
-"""Does a thumbnail look like the channel's own examples (data/brand/<channel>/examples)?
+"""Check and balance for designed thumbnails: does a card really look like the
+channel's own hand-made examples (data/brand/<channel>/examples/)?
 
-Adapted from the Chronovanta bot (2026-11-05). That one measured one design
-(an orange bar); this bot has a different layout per channel, so the card is
-measured on what every layout has:
+The technical check (thumbnail_check.py) only knows sizes and files. This one
+measures the design itself, on the card and on every example of the same
+shape (16:9 or 9:16), and compares:
 
-    layout      where the light, dark and coloured parts sit (an 8x4 grid in
-                Lab colour; a 9:16 card on a 4x8 grid)
-    colours     the spread of hues, weighted by how strong they are
-    brightness  how light or dark the card is
-    saturation  how vivid it is
-    headline    how much of the card is bright, near-white lettering
+    bar height / width   the orange highlight bar, as a share of the card
+    headline weight      how much of the headline area is ivory text: a smaller
+                         or thinner headline covers less of it
 
-and compared with the average of the examples. A Short (9:16) compared with
-wide examples uses the colours and brightness only. The score is 0-100; under
-PASS the card fails, with the reasons in plain words, and the pipeline draws
-it again with a new picture and keeps the best one (pipeline.style_matched).
+A card more than ~25% off the examples on any of them fails, with the reason
+in plain words. The composer then redraws with the sizes corrected toward the
+examples (future_thumbnail.compose_for_lesson), and the dashboard shows the
+score next to the samples.
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
-PASS = 50
-
-
-def required() -> bool:
-    """REQUIRE_STYLE_MATCH=true makes a video whose thumbnail does not look like
-    the channel's examples wait. Off by default (the owner's decision,
-    2026-11-05): a video never waits; it goes up with the closest of the draws."""
-    import os
-
-    return os.getenv("REQUIRE_STYLE_MATCH", "false").strip().lower() in {"1", "true", "yes", "on"}
+TOLERANCE = 0.25
 
 
 def _load(path: Path):
@@ -41,103 +29,133 @@ def _load(path: Path):
     if image is None:
         raise ValueError(f"not an image: {path.name}")
     tall = image.shape[0] > image.shape[1]
-    return cv2.resize(image, (180, 320) if tall else (320, 180), interpolation=cv2.INTER_AREA), tall
+    size = (180, 320) if tall else (320, 180)
+    return cv2.resize(image, size, interpolation=cv2.INTER_AREA), tall
 
 
 def measure(path: str | Path) -> dict:
+    """Design numbers of one card (all shares of the card, 0..1)."""
     import cv2
     import numpy as np
 
     image, tall = _load(Path(path))
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV).astype(float)
-    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1] / 255.0, hsv[:, :, 2] / 255.0
-    weight = (sat * val).ravel()
-    hist, _ = np.histogram(hue.ravel(), bins=36, range=(0, 180), weights=weight)
-    grid = cv2.cvtColor(cv2.resize(image, (4, 8) if tall else (8, 4), interpolation=cv2.INTER_AREA),
-                        cv2.COLOR_BGR2LAB).astype(float)
-    total = float(hist.sum()) or 1.0
-    white = (val > 0.82) & (sat < 0.18)
-    return {
-        "tall": bool(tall),
-        "hues": [float(x) / total for x in hist],
-        "grid": grid.tolist(),
-        "brightness": float(val.mean()),
-        "saturation": float(sat.mean()),
-        "headline": float(white.mean()),
-    }
+    h, w = image.shape[:2]
+    b, g, r = (image[:, :, i].astype(int) for i in range(3))
+    # Orange by hue, so a bar with a light-to-deep gradient still counts as one.
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    orange = ((hue >= 4) & (hue <= 24) & (sat > 150) & (val > 170)).astype(np.uint8)
+    # Close the gaps the dark letters cut into the bar.
+    orange = cv2.morphologyEx(orange, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    # The bar is the biggest orange area in the headline part of the card.
+    zone = np.zeros_like(orange)
+    if tall:
+        zone[: int(h * 0.65), :] = 1  # the bar sits inside the crop-safe middle
+    else:
+        zone[:, : int(w * 0.62)] = 1
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(orange * zone, connectivity=8)
+    bar_h = bar_w = 0.0
+    bar_top = None
+    off_edge = False
+    if count > 1:
+        biggest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        blob = labels == biggest
+        # Only the solid rows are the bar: orange lights in the picture behind
+        # can join the blob, but they never fill half a row like the bar does.
+        per_row = blob.sum(axis=1)
+        solid = np.where(per_row >= 0.5 * per_row.max())[0]
+        lefts = [int(np.argmax(blob[row])) for row in solid]
+        rights = [w - 1 - int(np.argmax(blob[row][::-1])) for row in solid]
+        left, right = int(np.median(lefts)), int(np.median(rights))
+        bar_w = (right - left + 1) / w
+        bar_h = len(solid) / h
+        bar_top = int(solid.min())
+        # A bar cut by the card's edge looks like a mistake (the examples keep a margin).
+        right_cut = right >= w - 1
+        # A long card's bar may bleed off the left side (the examples do); never off the right.
+        off_edge = (left <= 0 or right_cut) if tall else right_cut
+    ivory = ((r > 205) & (g > 205) & (b > 195) & (abs(r - b) < 40)).astype(np.uint8)
+    if tall:
+        # Everything above the orange bar: logo and headline, wherever they sit.
+        # The picture below the bar (a white robot in an example) is not text.
+        top = bar_top if bar_top else int(h * 0.45)
+        area = ivory[:top, :]
+        area = area if area.size else ivory[: int(h * 0.45), :]
+    else:
+        area = ivory[int(h * 0.18): int(h * 0.5), : int(w * 0.5)]
+    # Headline letters touching the side edges.
+    edge_text = bool(ivory[int(h * 0.1): int(h * 0.3), :2].any() or ivory[int(h * 0.1): int(h * 0.3), -2:].any())         if tall else bool(ivory[int(h * 0.18): int(h * 0.5), :2].any())
+    # YouTube shows a Short's 9:16 thumbnail cropped to about 2:3 in its lists:
+    # roughly the top and bottom 13% are cut, so no logo or headline may sit there.
+    in_crop = bool(tall and ivory[: int(h * 0.12), :].mean() > 0.002)
+    return {"tall": tall, "bar_h": round(float(bar_h), 3), "bar_w": round(float(bar_w), 3),
+            "headline": round(float(area.sum()) / float(h * w), 4), "off_edge": bool(off_edge), "edge_text": edge_text,
+            "in_crop": in_crop}
 
 
 def reference(channel_id: str, tall: bool) -> dict | None:
-    """The average of the channel's examples; the same shape first, else all of them."""
+    """The average numbers of the channel's examples of this shape."""
     from .brand import examples
 
-    measured = []
+    rows = []
     for path in examples(channel_id):
         try:
-            measured.append(measure(path))
+            m = measure(path)
         except Exception:
             continue
-    if not measured:
+        if m["tall"] == tall and m["bar_h"] > 0:
+            rows.append(m)
+    if not rows:
         return None
-    same = [m for m in measured if m["tall"] == tall]
-    pool = same or measured
-    avg = {key: sum(m[key] for m in pool) / len(pool) for key in ("brightness", "saturation", "headline")}
-    avg["hues"] = [sum(m["hues"][i] for m in pool) / len(pool) for i in range(36)]
-    if same:
-        import numpy as np
-
-        avg["grid"] = np.mean([m["grid"] for m in same], axis=0).tolist()
-    avg["same_shape"] = bool(same)
-    avg["count"] = len(pool)
-    return avg
+    return {key: sum(r[key] for r in rows) / len(rows) for key in ("bar_h", "bar_w", "headline")} | {
+        "count": len(rows)}
 
 
-def compare(path: str | Path, channel_id: str) -> dict | None:
-    """{score, ok, issues} against the examples; None when the channel has none."""
+_WORDS = {
+    "bar_h": "orange bar height",
+    "bar_w": "orange bar width",
+    "headline": "headline size/weight",
+}
+
+
+def compare(path: str | Path, channel_id: str) -> dict:
+    """{'ok', 'score' (0-100), 'issues', 'ratios'}; ok when there are no examples to compare with."""
     card = measure(path)
     ref = reference(channel_id, card["tall"])
-    if ref is None:
-        return None
-    colours = sum(min(a, b) for a, b in zip(card["hues"], ref["hues"]))  # 0..1
-    parts = [(0.45, colours)]
-    issues = []
-    if colours < 0.4:
-        issues.append("the colours are not the ones in your examples")
-    if ref["same_shape"]:
-        import numpy as np
-
-        distance = float(np.sqrt(((np.array(card["grid"]) - np.array(ref["grid"])) ** 2).sum(axis=2)).mean())
-        parts.append((0.35, max(0.0, 1 - distance / 90)))
-        if distance > 60:
-            issues.append("the light and dark parts sit in other places than in your examples")
-    for key, weight, words in (("brightness", 0.1, ("darker", "lighter")),
-                               ("saturation", 0.1, ("duller", "more vivid"))):
-        diff = card[key] - ref[key]
-        parts.append((weight, max(0.0, 1 - abs(diff) / max(ref[key], 0.15))))
-        if abs(diff) > max(ref[key], 0.15) * 0.35:
-            issues.append(f"{words[0] if diff < 0 else words[1]} than your examples")
-    if ref["same_shape"]:
-        diff = card["headline"] - ref["headline"]
-        parts.append((0.1, max(0.0, 1 - abs(diff) / max(ref["headline"], 0.03))))
-        if abs(diff) > max(ref["headline"], 0.03) * 0.5:
-            issues.append("a smaller headline than your examples" if diff < 0 else "a bigger headline than your examples")
-    score = round(100 * sum(w * v for w, v in parts) / sum(w for w, _ in parts))
-    return {"score": score, "ok": score >= PASS, "issues": issues, "examples": ref["count"]}
-
-
-def save_check(path: str | Path, result: dict | None) -> None:
-    if result is not None:
-        Path(path).with_suffix(".style.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-
-
-def load_check(path: str | Path) -> dict | None:
-    try:
-        return json.loads(Path(path).with_suffix(".style.json").read_text(encoding="utf-8"))
-    except Exception:
-        return None
+    if not ref:
+        return {"ok": True, "score": None, "issues": [], "ratios": {},
+                "note": "no example of this shape to compare with"}
+    ratios, issues = {}, []
+    devs = {}
+    for key in ("bar_h", "bar_w", "headline"):
+        ratio = card[key] / ref[key] if ref[key] else 1.0
+        ratios[key] = round(ratio, 2)
+        # A headline smaller or thinner than the examples is the real fault; a
+        # bigger one (two big lines instead of one) only fails when far off.
+        devs[key] = (ratio - 1) / 3 if key == "headline" and ratio > 1 else abs(ratio - 1)
+        if devs[key] > TOLERANCE:
+            more = "bigger" if ratio > 1 else "smaller"
+            issues.append(f"{_WORDS[key]} is {abs(ratio - 1):.0%} {more} than your examples")
+    if card.get("off_edge"):
+        issues.append("orange bar runs off the edge of the card")
+        ratios["edge"] = 1
+    if card.get("edge_text"):
+        issues.append("headline letters touch the edge of the card")
+        ratios["edge"] = 1
+    if card.get("in_crop"):
+        issues.append("logo or headline sits in the top strip YouTube cuts off Shorts thumbnails")
+        ratios["edge"] = 1
+    worst = max(devs.values())
+    if "edge" in ratios:
+        worst = max(worst, 0.3)
+    score = max(0, round(100 * (1 - worst)))
+    if "edge" in ratios:
+        score = min(score, 30)  # a cut-off bar or headline is never acceptable, whatever the sizes
+    return {"ok": not issues, "score": score, "issues": issues, "ratios": ratios,
+            "examples": ref["count"]}
 
 
-# ---- copied from the Chronovanta bot (2026-12-02)
+# Channels whose thumbnails are drawn in a designed look of their own.
 DESIGNED_STYLES = {"future"}
 PASS_SCORE = 60
 

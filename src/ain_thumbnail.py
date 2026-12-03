@@ -11,7 +11,7 @@ AMERICANS").
 The headline words come from the video's title only (news stays factual), and
 a crime headline drops the people the script names: the anchor must never
 stand next to a suspect's name (news_thumbnail._without_names). Used for
-channels with "news_thumbnail": true; the older framed layout is the fallback.
+channels with "ain_thumbnail": true; the older framed layout is the fallback.
 """
 from __future__ import annotations
 

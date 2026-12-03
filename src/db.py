@@ -9,27 +9,9 @@ from zoneinfo import ZoneInfo
 from .config import settings
 
 
-# Database files whose tables and migrations are already in place in this
-# process. connect() used to run every CREATE/ALTER and an UPDATE on each call,
-# so every dashboard page took the write lock and failed with "database is
-# locked" while a job was writing (growth guard 12, 2026-12-02).
-_READY: set[str] = set()
-
-
 def connect() -> sqlite3.Connection:
     settings.db_path.parent.mkdir(parents=True, exist_ok=True)
-    # Wait up to 30 s for a writer instead of failing at once.
     conn = sqlite3.connect(settings.db_path, timeout=30)
-    conn.execute("PRAGMA busy_timeout = 30000")
-    key = str(Path(settings.db_path).resolve())
-    if key in _READY:
-        return conn
-    _migrate(conn)
-    _READY.add(key)
-    return conn
-
-
-def _migrate(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS videos (
@@ -72,12 +54,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE videos ADD COLUMN upload_started_at TEXT")
     if "is_daily" not in cols:
         conn.execute("ALTER TABLE videos ADD COLUMN is_daily INTEGER NOT NULL DEFAULT 0")
-    if conn.execute("SELECT 1 FROM videos WHERE topic LIKE 'long_%' "
-                    "AND COALESCE(content_type, 'short') != 'long' LIMIT 1").fetchone():
-        conn.execute(
-            "UPDATE videos SET content_type = 'long' "
-            "WHERE topic LIKE 'long_%' AND COALESCE(content_type, 'short') != 'long'"
-        )
+    conn.execute(
+        "UPDATE videos SET content_type = 'long' "
+        "WHERE topic LIKE 'long_%' AND COALESCE(content_type, 'short') != 'long'"
+    )
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS publish_slots (
@@ -167,6 +147,95 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "scheduled_for" not in social_cols:
         conn.execute("ALTER TABLE social_uploads ADD COLUMN scheduled_for TEXT")
     conn.commit()
+    migrate_other_bot_tables(conn)
+    return conn
+
+
+# Database files this process has already brought up to date (by path).
+_MIGRATED: set[str] = set()
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> list[str]:
+    return [row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+
+
+def migrate_other_bot_tables(conn: sqlite3.Connection, force: bool = False) -> list[str]:
+    """Bring tables written by the older studio / kids bots to this bot's layout.
+
+    Idempotent and additive: nothing is dropped. A table this bot cannot use
+    as it stands is renamed to <name>_legacy and this bot creates a fresh one
+    (rows the new layout can hold are copied in). Runs once per database per
+    process; returns what it changed (empty when nothing needed doing).
+
+    - guardian_findings with K's "watcher" / "resolved_at" columns: adds
+      area (copied from watcher), video_id and status (resolved when
+      resolved_at is set).
+    - guardian_actions with K's "key" / "title" columns (status has no
+      'pending' default there): renamed to guardian_actions_legacy; the rows
+      are copied with summary = title, and K's still-pending ones become
+      "expired" so an old payload is never run by this bot's Guardian.
+    - seo_changes in the studio bot's layout ("parts", "before_json" ...):
+      renamed to seo_changes_legacy; seo_data creates this bot's table.
+    """
+    try:
+        key = str(Path(conn.execute("PRAGMA database_list").fetchone()[2] or ":memory:").resolve())
+    except Exception:
+        key = ""
+    if key and key in _MIGRATED and not force:
+        return []
+    done: list[str] = []
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+    if "guardian_findings" in tables:
+        cols = _columns(conn, "guardian_findings")
+        if "watcher" in cols or "resolved_at" in cols:
+            if "area" not in cols:
+                conn.execute("ALTER TABLE guardian_findings ADD COLUMN area TEXT")
+                if "watcher" in cols:
+                    conn.execute("UPDATE guardian_findings SET area = watcher WHERE area IS NULL")
+                done.append("guardian_findings.area")
+            if "video_id" not in cols:
+                conn.execute("ALTER TABLE guardian_findings ADD COLUMN video_id TEXT")
+                done.append("guardian_findings.video_id")
+            if "status" not in cols:
+                conn.execute("ALTER TABLE guardian_findings ADD COLUMN status TEXT DEFAULT 'open'")
+                if "resolved_at" in cols:
+                    conn.execute("UPDATE guardian_findings SET status = CASE WHEN resolved_at IS NULL "
+                                 "OR resolved_at = '' THEN 'open' ELSE 'resolved' END")
+                done.append("guardian_findings.status")
+
+    if "guardian_actions" in tables:
+        cols = _columns(conn, "guardian_actions")
+        if "summary" not in cols and ("title" in cols or "key" in cols):
+            legacy = "guardian_actions_legacy"
+            if legacy in tables:
+                legacy = f"guardian_actions_legacy_{datetime.now(timezone.utc):%Y%m%d%H%M%S}"
+            conn.execute(f"ALTER TABLE guardian_actions RENAME TO {legacy}")
+            conn.execute("""CREATE TABLE guardian_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT, kind TEXT, payload TEXT, summary TEXT,
+                status TEXT DEFAULT 'pending', created_at TEXT, decided_at TEXT, result TEXT)""")
+            title = "title" if "title" in cols else "kind"
+            conn.execute(f"""INSERT INTO guardian_actions
+                (id, channel, kind, payload, summary, status, created_at, decided_at, result)
+                SELECT id, channel, kind, payload, {title},
+                       CASE WHEN status IS NULL OR status = 'pending' THEN 'expired' ELSE status END,
+                       created_at, decided_at, result FROM {legacy}""")
+            done.append(f"guardian_actions -> {legacy}")
+
+    if "seo_changes" in tables:
+        cols = _columns(conn, "seo_changes")
+        if "fields" not in cols and ("parts" in cols or "before_json" in cols):
+            legacy = "seo_changes_legacy"
+            if legacy in tables:
+                legacy = f"seo_changes_legacy_{datetime.now(timezone.utc):%Y%m%d%H%M%S}"
+            conn.execute(f"ALTER TABLE seo_changes RENAME TO {legacy}")
+            done.append(f"seo_changes -> {legacy}")
+
+    if done:
+        conn.commit()
+    if key:
+        _MIGRATED.add(key)
+    return done
 
 
 def save_video(
@@ -505,6 +574,23 @@ def reserve_publish_slot(
             ).fetchall()
             if value
         ]
+        # Every OTHER channel's releases too: two channels never go live within
+        # 25 minutes of each other (the owner's rule: one channel at a time).
+        others = [
+            _as_utc(str(value))
+            for (value,) in conn.execute(
+                """
+                SELECT publish_at FROM (
+                    SELECT publish_at FROM videos
+                     WHERE publish_at IS NOT NULL AND channel != ?
+                    UNION ALL
+                    SELECT publish_at FROM publish_slots WHERE channel != ?
+                ) WHERE publish_at >= ?
+                """,
+                (channel, channel, (now - timedelta(hours=1)).isoformat()),
+            ).fetchall()
+            if value
+        ]
         if fixed_times and fixed_tz is not None:
             # The channel's own daily release times (schedule.RELEASE_TIMES):
             # the first one at least 45 minutes ahead that no other video of
@@ -521,6 +607,8 @@ def reserve_publish_slot(
                     if moment < soonest:
                         continue
                     if any(abs((moment - slot).total_seconds()) < 30 * 60 for slot in taken):
+                        continue
+                    if any(abs((moment - slot).total_seconds()) < 25 * 60 for slot in others):
                         continue
                     candidate = moment
                     break

@@ -49,7 +49,7 @@ def _parse(value: str | None) -> datetime | None:
 
 
 def last_global_upload() -> datetime | None:
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         row = conn.execute(
             "SELECT MAX(upload_date) FROM videos WHERE video_url IS NOT NULL AND upload_date IS NOT NULL"
@@ -65,7 +65,7 @@ def next_allowed_upload() -> datetime:
 
 
 def _pending_rows() -> list[sqlite3.Row]:
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         placeholders = ",".join("?" for _ in PENDING_STATUSES)
@@ -81,7 +81,7 @@ def _pending_rows() -> list[sqlite3.Row]:
 
 
 def queue_snapshot(channel_id: str) -> dict[str, object]:
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         placeholders = ",".join("?" for _ in PENDING_STATUSES)
         total = conn.execute(

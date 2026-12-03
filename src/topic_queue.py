@@ -138,7 +138,8 @@ def take(channel, kind: str) -> dict | None:
     """The first waiting topic of this kind for the channel. It counts as used once
     its script is written (record_used); a script that fails leaves it in line."""
     done = used()
-    for item in load():
+    # Fresh news (breaking.py) goes first: it is worth most in its first hours.
+    for item in sorted(load(), key=lambda i: i.get("source") not in ("breaking", "anniversary")):
         if item.get("channel") != channel.id or item["id"] in done or item["id"] in _TAKEN:
             continue
         if item.get("kind", "any") not in ("any", kind):
@@ -170,6 +171,21 @@ def brief(item: dict) -> str:
         from .competitors import inspiration_brief
 
         return inspiration_brief({"title": item["from_title"], "ratio": float(item.get("ratio") or 1)})
+    if item.get("source") == "breaking":
+        return (f"\nMAKE THIS SHORT ABOUT TODAY'S NEWS: {item['title']}.\n"
+                f"The news, as reported: {item.get('from_title', '')}\n"
+                "State only what the news says plus well-established background facts; never invent numbers, "
+                "names, quotes or details. Say it is new (\"scientists just...\", \"this week...\").\n")
+    if item.get("source") == "repurpose":
+        return (f"\nMAKE THIS SHORT ({item['title']}) from one part of our long video "
+                f"\"{item.get('from_title', '')}\". The part and its hook: {item.get('hook', '')}\n"
+                "Use only the facts in that part. The Short must make sense on its own: give the context in the "
+                "first line, tell the whole part with its payoff, and in the last line say the full story is in "
+                "the long video on the channel.\n")
+    if item.get("source") == "anniversary":
+        return (f"\nMAKE THIS SHORT ABOUT A HISTORICAL EVENT WHOSE ANNIVERSARY IS IN A FEW DAYS: {item['title']}.\n"
+                f"{item.get('hook', '')}\n"
+                "Mention the date and how many years ago it was in the opening. Only well-established facts.\n")
     who = "the channel's SEO analysis chose it" if item.get("source") == "seo" else "the channel owner chose it"
     text = f"\nMAKE THIS VIDEO ABOUT ({who}): {item['title']}.\n"
     if item.get("hook"):
@@ -187,17 +203,8 @@ def _repo() -> str:
 
 
 def _gh(args: list[str], stdin: str | None = None) -> str:
-    # Story Bot Studio: gh on this PC is also signed in to another bot's account,
-    # so every call goes as this bot's own account, Khalidawan787 (CLAUDE.md).
-    import os
-
-    env = dict(os.environ)
-    token = subprocess.run(["gh", "auth", "token", "--user", "Khalidawan787"], capture_output=True,
-                           text=True, timeout=30).stdout.strip()
-    if token:
-        env["GH_TOKEN"] = token
     out = subprocess.run(["gh", *args], cwd=settings.root, input=stdin, capture_output=True,
-                         text=True, encoding="utf-8", timeout=60, env=env)
+                         text=True, encoding="utf-8", timeout=60)
     if out.returncode != 0:
         raise RuntimeError((out.stderr or out.stdout).strip()[:300])
     return out.stdout
@@ -220,13 +227,7 @@ def _save_everywhere(items: list[dict], message: str, skip: list[str] | None = N
         body["sha"] = sha
     _gh(["api", "-X", "PUT", f"repos/{repo}/contents/{REPO_PATH}", "--input", "-"], json.dumps(body))
     # Keep the local checkout in step so a later git pull/commit does not clash.
-    # The file written above is the one GitHub now has, so it is put back to
-    # the committed copy first: a changed file made every pull fail (Story Bot
-    # Studio, 2026-12-02), and the pull then brings GitHub's new commit.
-    subprocess.run(["git", "checkout", "--", REPO_PATH], cwd=settings.root, capture_output=True)
     subprocess.run(["git", "pull", "-q", "--ff-only"], cwd=settings.root, capture_output=True)
-    if QUEUE_FILE.read_text(encoding="utf-8") != text:
-        QUEUE_FILE.write_text(text, encoding="utf-8")  # the pull failed: keep the new line here anyway
     return repo
 
 

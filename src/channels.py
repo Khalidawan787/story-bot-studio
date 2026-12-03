@@ -37,6 +37,10 @@ class Channel:
     tone: str = ""
     keywords: tuple = ()
     visuals: str = ""
+    # Picture style for the lines no camera can film (a joke, "if your dog could
+    # talk"): those scenes are drawn in this style instead of stock footage, on
+    # a real-footage channel (stock_video.fun_scenes). Empty = never.
+    fun_style: str = ""
     ideas: tuple = ()
     topic: str = ""
     created_by: str = ""
@@ -57,47 +61,99 @@ class Channel:
     presenter: bool = False
     # The framed news thumbnail, with the anchor on long videos (news_thumbnail.py).
     news_thumbnail: bool = False
-    # The biography thumbnail: the hero's photo, a short name and one fact
-    # (story_thumbnail.py).
-    story_thumbnail: bool = False
-    # The World Trending thumbnail: framed picture, slanted badge, navy band
-    # (trend_thumbnail.py).
-    trend_thumbnail: bool = False
-    # The Crime Chronicles thumbnail: the case's own photo, red backdrop,
-    # the name on a yellow stripe (crime_thumbnail.py).
-    crime_thumbnail: bool = False
-    # The Daily Motivation thumbnail: gold frame, glowing slogan
-    # (motivation_thumbnail.py).
-    motivation_thumbnail: bool = False
-    # The SnuggleMoon thumbnail: a cosy painted scene and a glowing
-    # storybook title (sleep_thumbnail.py).
-    sleep_thumbnail: bool = False
-    # The lip-synced news anchor on a few scenes of each long video, made on
-    # Kaggle (anchor_lipsync.py).
-    anchor_lipsync: bool = False
+    # The name shown as the logo on true-story thumbnails ("LegendraScope");
+    # empty uses the channel name (story_thumbnail.py).
+    brand: str = ""
     # A news channel's audience: ("US", "EU") reads American, then European
     # sources (trending._REGION_FEEDS). Empty keeps the world mix.
     news_regions: tuple = ()
-    # Copied from the Chronovanta bot (2026-12-02): where this channel's clips
-    # come from, in order: "pexels", "pixabay", "nasa", "commons", "coverr",
-    # "nps", "smithsonian" (clip_sources.py); empty = Pexels then Pixabay.
-    clip_sources: tuple = ()
-    # Stock clips with no people in them (a fact channel always: no stranger
-    # next to a real name).
-    clips_without_people: bool = False
-    # A short subscribe line at the end of scene 2 (about 10-15 seconds in), as
-    # well as the closing call (World Valor, the owner's choice 2026-12-02,
-    # from the SEO audit: few views became subscribers).
-    early_subscribe_call: bool = False
     # Long videos only on these weekdays ("Mon", "Wed", "Fri"); empty = every
     # day. long_scenes sets their length (55 scenes ~ 14-16 minutes); 0 keeps
     # the daily run's default (~5 minutes).
     long_days: tuple = ()
     long_scenes: int = 0
+    # Scripts told as a documentary story: a hook, then the question the video
+    # answers, the clues, and the answer near the end (language.script_rules).
+    # On for every channel but the preschool one; "story_arc": false turns it off.
+    story_arc: bool = True
+    # The look of a topic channel's thumbnail: "space" (space_thumbnail.py) or
+    # "earth" (earth_thumbnail.py); empty keeps the ordinary one.
+    thumbnail_style: str = ""
+    # Where scene clips come from, in order: "nasa", "commons", "pexels",
+    # "pixabay" (clip_sources.py); empty = Pexels then Pixabay.
+    clip_sources: tuple = ()
+    # No clip with people in it: on a prehistory channel any passer-by on
+    # screen reads as the Neanderthal the narrator is talking about.
+    clips_without_people: bool = False
+    # What every clip must look like it belongs to ("space and astronomy"): the
+    # frame check rejects footage of an unrelated setting even when it shares a
+    # word with the line ("spectra" brought an operating room into a quasar
+    # Short). Empty = no subject check (clip_sources.clip_guard).
+    clip_subject: str = ""
+    # Settings never shown, matched against a clip's title and tags before download.
+    clip_off_topic: tuple = ()
+    # Generic stock (Pexels, Pixabay, Coverr) only after the frame check said
+    # yes; when Gemini cannot check, the scene shows its own picture instead.
+    clip_check_required: bool = False
+    # Last-resort NASA searches when nothing fits a line ("spiral galaxy").
+    clip_fallback_queries: tuple = ()
+    # Days a clip this channel used stays out of its other videos (used_clips
+    # table; the studio bot uses 30). 0 = only within one video, as before.
+    clip_memory_days: int = 0
+    # The studio bot's stricter clip matching: a NASA clip's title itself must
+    # name the thing, more "talk" titles skipped, people words matched in the
+    # plural too (surgeons, astronauts ...), the frame check refuses another
+    # thing of the same kind (Mars for a galaxy) and asks every Gemini key and
+    # model before giving up. Off = the matching this bot always had.
+    strict_clip_match: bool = False
+    # The studio bot's subject supply: a subject already in one of the
+    # channel's recent titles (database and YouTube, topic_similarity.py) is not
+    # picked or written again, subjects with no usable article are remembered
+    # for 30 days (data/unusable_subjects.json), and the model suggesting new
+    # subjects sees the recent titles. Off = the subject choice as before.
+    avoid_covered_subjects: bool = False
+    # The music's mood (music_moods.MOODS: "ambient", "calm", "epic" ...);
+    # empty = chosen from the genre, tone and script as before.
+    music_mood: str = ""
+    # Boolean thumbnail looks from the kids/stories bot, dispatched before
+    # thumbnail_style (they are NOT topic-channel styles): the biography poster
+    # (history_poster_thumbnail.py), World Trending, Crime Chronicles, Daily
+    # Motivation and the SnuggleMoon bedtime look (thumbnails.kids_bot_style). All off = unchanged.
+    story_thumbnail: bool = False
+    trend_thumbnail: bool = False
+    crime_thumbnail: bool = False
+    motivation_thumbnail: bool = False
+    sleep_thumbnail: bool = False
+    # The kids/stories bot's "Ain The Explainer" news card (anchor + 3 bars,
+    # ain_thumbnail.py); with news_thumbnail too, the framed one is its fallback.
+    ain_thumbnail: bool = False
+    # The lip-synced news anchor on a few scenes of each long video, made on
+    # Kaggle (anchor_lipsync.py).
+    anchor_lipsync: bool = False
+    # A short subscribe line at the end of scene 2 (about 10-15 seconds in), as
+    # well as the closing call.
+    early_subscribe_call: bool = False
+    # This channel's own daily release times ("HH:MM", US Eastern). Set, they
+    # win over schedule.RELEASE_BY_CHANNEL and the genre table; empty keeps those.
+    release_shorts: tuple = ()
+    release_long: tuple = ()
+    # The growth jobs (comment replies, repurposing, winners, community
+    # drafts ...; growth.py) act on this channel. The GROWTH=off setting turns
+    # them off for every channel.
+    growth: bool = True
+    # Added at the end of every video description ("Educational content only...").
+    description_footer: str = ""
+    # Music level for this channel (0 = BACKGROUND_MUSIC_VOLUME). A louder one
+    # is ducked harder under the voice, so it fills the gaps without covering
+    # the narrator.
+    music_volume: float = 0.0
     # Competitor YouTube channels (URLs or @handles). Their best-performing
     # recent topics become this channel's next video ideas, written as our
     # own original videos (competitors.py).
     competitors: tuple = ()
+    # Free animated scenes (animation.py): "space" (3D space shots as a scene's
+    # footage) and/or "animals" (doodle animal stickers over a scene). Empty = off.
+    animation: tuple = ()
 
     @property
     def client_secret_path(self) -> Path:

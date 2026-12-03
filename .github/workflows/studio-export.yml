@@ -11,7 +11,7 @@ on:
     inputs:
       channel:
         description: "Channel id"
-        default: "crime"
+        default: "pondermals"
 
 permissions:
   contents: read
@@ -27,14 +27,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Restore the bot's state
         run: |
-          for try in 1 2 3; do
-            git fetch --depth=1 origin +bot-state:refs/remotes/origin/bot-state && break
-            [ "$try" = 3 ] && exit 1
-            sleep 15
-          done
+          git fetch --depth=1 origin bot-state
           git archive origin/bot-state | tar -x -C .
-          git checkout HEAD -- data/verified_subjects.json
-          git checkout HEAD -- data/topic_queue.json data/studio_manual.json 2>/dev/null || true
+          git checkout HEAD -- data/verified_subjects.json data/studio_manual.json data/topic_queue.json 2>/dev/null || git checkout HEAD -- data/verified_subjects.json data/studio_manual.json
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

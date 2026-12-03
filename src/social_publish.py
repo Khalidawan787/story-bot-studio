@@ -171,6 +171,7 @@ def verify_facebook(channel_id: str) -> str:
             f"https://graph.facebook.com/{FB_API_VERSION}/debug_token?"
             + urlencode({"input_token": token, "access_token": token})
         ).get("data") or {}
+        _remember_owner(channel_id, debug)
         if str(debug.get("type", "")).upper() != "PAGE":
             raise RuntimeError(
                 f"This is the personal account '{data.get('name', '')}', not a Page: its USER token "
@@ -185,21 +186,99 @@ def verify_facebook(channel_id: str) -> str:
     return name
 
 
+def _remember_owner(channel_id: str, debug: dict, user_token: str = "") -> None:
+    """Save which Facebook account made this Page's token, and through which Meta app.
+
+    The dashboard shows them so it is clear whose account the connection hangs
+    on. The account's name is only readable with that person's own token, so a
+    Page token pasted by hand keeps just the ID. Never fails a connect."""
+    from .social_accounts import save_account
+
+    values: dict[str, str] = {}
+    if debug.get("user_id"):
+        values["owner_id"] = str(debug["user_id"])
+    if debug.get("app_id"):
+        values["app_id"] = str(debug["app_id"])
+    if debug.get("application"):
+        values["app_name"] = str(debug["application"])
+    if user_token:
+        try:
+            me = _request_json(f"https://graph.facebook.com/{FB_API_VERSION}/me?"
+                               + urlencode({"fields": "id,name", "access_token": user_token}))
+            values["owner_id"] = str(me.get("id") or values.get("owner_id", ""))
+            values["owner_name"] = str(me.get("name") or "")
+        except Exception:
+            pass
+    if values.get("owner_id") and "owner_name" not in values             and values["owner_id"] != account(channel_id, "facebook").get("owner_id"):
+        values["owner_name"] = "-"  # a different person now: their name is not known
+    if values:
+        try:
+            save_account(channel_id, "facebook", values)
+        except Exception:
+            pass
+
+
+def _plain(text: object) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+
+
+def _page_named_for(channel_id: str, pages: list[dict]) -> dict | None:
+    """The one Page whose name is the channel's name or brand ("Legendra Scope" for
+    LegendraScope), so nobody has to copy a Page ID; None when none or several match."""
+    from .channels import get_channel
+
+    try:
+        channel = get_channel(channel_id)
+    except Exception:
+        return None
+    names = {_plain(getattr(channel, "brand", "")), _plain(channel.name), _plain(channel.id)} - {""}
+    hits = [page for page in pages
+            if any(name == _plain(page.get("name")) or (len(name) >= 6 and name in _plain(page.get("name")))
+                   or (len(_plain(page.get("name"))) >= 6 and _plain(page.get("name")) in name)
+                   for name in names)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _user_pages(user_token: str) -> list[dict]:
+    query = urlencode({"fields": "id,name,access_token", "access_token": user_token.strip(), "limit": "100"})
+    return _request_json(f"https://graph.facebook.com/{FB_API_VERSION}/me/accounts?{query}").get("data") or []
+
+
+def facebook_connect_all(user_token: str) -> list[str]:
+    """Connect every channel to the Page named like it, from one Graph API Explorer token."""
+    from .channels import load_channels
+
+    pages = _user_pages(user_token)
+    if not pages:
+        raise RuntimeError("This token sees no Pages. When Facebook asks, tick all your Pages.")
+    messages = []
+    for channel in load_channels():
+        page = _page_named_for(channel.id, pages)
+        if page is None:
+            messages.append(f"{channel.name}: no Page with its name")
+            continue
+        try:
+            messages.append(f"{channel.name}: {facebook_from_user_token(channel.id, user_token, page['id'])}")
+        except Exception as exc:
+            messages.append(f"{channel.name}: {str(exc)[:160]}")
+    return messages
+
+
 def facebook_from_user_token(channel_id: str, user_token: str, page_id: str = "") -> str:
     """Save a Page's ID and token found through the user's own token.
 
     Spares the me/accounts step in the Graph API Explorer: the person pastes
-    the user token the Explorer gave them and picks nothing else, unless they
-    manage several Pages (then the Page ID field picks one). Returns a message
-    for the dashboard; warns when the token will expire.
+    the user token the Explorer gave them and picks nothing else: with
+    several Pages, the one named like the channel is taken (a Page ID typed in
+    still wins). Returns a message for the dashboard; warns when the token will
+    expire.
     """
     from .social_accounts import save_account
 
     user_token = user_token.strip()
     if not user_token:
         raise RuntimeError("Paste the token from the Graph API Explorer first.")
-    query = urlencode({"fields": "id,name,access_token", "access_token": user_token, "limit": "100"})
-    pages = _request_json(f"https://graph.facebook.com/{FB_API_VERSION}/me/accounts?{query}").get("data") or []
+    pages = _user_pages(user_token)
     if not pages:
         raise RuntimeError(
             "This token sees no Pages. In the Explorer, tick the Page when Facebook asks, "
@@ -212,10 +291,21 @@ def facebook_from_user_token(channel_id: str, user_token: str, page_id: str = ""
     if page is None and len(pages) == 1:
         page = pages[0]
     if page is None:
+        page = _page_named_for(channel_id, pages)
+    if page is None:
         listing = "; ".join(f"{p.get('name')} = {p.get('id')}" for p in pages)
-        raise RuntimeError(f"This account manages several Pages. Put the right one's ID in Facebook Page ID and press again: {listing}")
+        raise RuntimeError("No Page is named like this channel. Type the right Page's ID in "
+                           f"'Page ID (only if asked)' and press again: {listing}")
     save_account(channel_id, "facebook", {"page_id": page["id"], "page_access_token": page["access_token"]})
     name = verify_facebook(channel_id)
+    try:
+        user_debug = _request_json(
+            f"https://graph.facebook.com/{FB_API_VERSION}/debug_token?"
+            + urlencode({"input_token": user_token, "access_token": page["access_token"]})
+        ).get("data") or {}
+    except Exception:
+        user_debug = {}
+    _remember_owner(channel_id, user_debug, user_token)
     debug = _request_json(
         f"https://graph.facebook.com/{FB_API_VERSION}/debug_token?"
         + urlencode({"input_token": page["access_token"], "access_token": page["access_token"]})
@@ -223,7 +313,9 @@ def facebook_from_user_token(channel_id: str, user_token: str, page_id: str = ""
     if int(debug.get("expires_at") or 0):
         return (f"Saved {name}, but this Page token expires soon because the pasted token was short-lived. "
                 "Extend the user token in the Access Token Debugger and paste the long one here again.")
-    return f"Saved and verified: {name}. The Page token does not expire."
+    from .page_posts import welcome_after_connect
+
+    return f"Saved and verified: {name}. The Page token does not expire." + welcome_after_connect(channel_id)
 
 
 def _tag(text: object) -> str:
@@ -595,6 +687,28 @@ def _zernio_tiktok_account(channel_id: str) -> tuple[str, str]:
     return str(chosen.get("_id", "")), str(chosen.get("username") or chosen.get("displayName") or "TikTok")
 
 
+def _zernio_instagram_account(channel_id: str) -> str:
+    """This channel's Instagram account in Zernio ('' = none: Reels are skipped).
+
+    Instagram Reels go out in the same Zernio post as TikTok. Connect the
+    channel's Instagram (business or creator) account in Zernio; with several,
+    the one whose username is saved as zernio_instagram_username is used.
+    Saving zernio_instagram = "off" turns it off for the channel.
+    """
+    cfg = account(channel_id, "tiktok")
+    if str(cfg.get("zernio_instagram", "")).lower() == "off":
+        return ""
+    try:
+        data = _request_json(f"{ZERNIO_API}/accounts", headers=_zernio_headers(channel_id))
+    except Exception:
+        return ""
+    grams = [a for a in data.get("accounts", []) if a.get("platform") == "instagram" and a.get("isActive", True)]
+    wanted = str(cfg.get("zernio_instagram_username", "")).strip().lstrip("@").lower()
+    if wanted:
+        grams = [a for a in grams if str(a.get("username", "")).lstrip("@").lower() == wanted]
+    return str(grams[0].get("_id", "")) if len(grams) == 1 else ""
+
+
 def verify_zernio(channel_id: str) -> str:
     _, username = _zernio_tiktok_account(channel_id)
     return f"{username} (via Zernio)"
@@ -675,6 +789,9 @@ def upload_tiktok_zernio(channel_id: str, video: Path, caption: str,
         "filename": video.name, "contentType": "video/mp4", "size": video.stat().st_size,
     })
     upload_url, public_url = presign.get("uploadUrl"), presign.get("publicUrl")
+    # The same video as an Instagram Reel, when the channel's Instagram is connected in Zernio.
+    instagram_id = _zernio_instagram_account(channel_id)
+    instagram = [{"platform": "instagram", "accountId": instagram_id}] if instagram_id else []
     if not (upload_url and public_url):
         raise RuntimeError("Zernio did not return an upload address.")
     # Goes to storage, not the API: no Authorization header.
@@ -682,7 +799,7 @@ def upload_tiktok_zernio(channel_id: str, video: Path, caption: str,
     result = _request_json(f"{ZERNIO_API}/posts", method="POST", headers=headers, timeout=300, payload={
         "content": caption,
         "mediaItems": [{"type": "video", "url": public_url}],
-        "platforms": [{"platform": "tiktok", "accountId": account_id}],
+        "platforms": [{"platform": "tiktok", "accountId": account_id}] + instagram,
         "tiktokSettings": {
             "privacy_level": "PUBLIC_TO_EVERYONE",
             "allow_comment": True, "allow_duet": True, "allow_stitch": True,
@@ -702,6 +819,8 @@ def upload_tiktok_zernio(channel_id: str, video: Path, caption: str,
             url = entry.get("platformPostUrl") or url
             if entry.get("status") == "failed":
                 raise RuntimeError(f"Zernio: TikTok rejected the post: {entry.get('errorMessage') or entry}")
+        elif entry.get("platform") == "instagram" and entry.get("status") == "failed":
+            print(f"[instagram] Reel not posted: {entry.get('errorMessage') or entry}")
     return post_id, url, slot
 
 
@@ -740,13 +859,6 @@ def publish_video(video_id: int, platform: str, channel_id: str | None = None,
         row = {**dict(row), "video_path": str(video_override or row["video_path"]),
                "title": title_override or row["title"]}
     path = Path(row["video_path"])
-    # QA gate (video_qa.py): every cross-post goes through here, and a blocked
-    # video is never posted anywhere.
-    from .video_qa import blocked_reason
-
-    blocked = blocked_reason(video_id, Path(str(row["video_path"])).parent)
-    if blocked:
-        raise RuntimeError(f"Not posted: {blocked}")
     if not path.exists():
         raise RuntimeError("Local video file is missing; restore it from Drive first.")
     platform = platform.lower()
@@ -825,7 +937,7 @@ def auto_publish_video(video_id: int, channel_id: str,
     from .social_accounts import facebook_elsewhere_reason, facebook_posts_here
 
     if fb.get("auto_upload") and fb.get("page_id") and fb.get("page_access_token") and not facebook_posts_here():
-        messages.append(f"Facebook not posted: {facebook_elsewhere_reason()}")
+        messages.append(f"Facebook left to the other machine: {facebook_elsewhere_reason()}")
     elif fb.get("auto_upload") and fb.get("page_id") and fb.get("page_access_token"):
         try:
             messages.append(publish_video(

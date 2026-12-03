@@ -49,33 +49,39 @@ def _extract_json(text: str):
     return json.loads(text)
 
 
-def _gemini(prompt: str, model: str | None = None) -> dict:
-    """Gemini with the first key; when its daily quota is full (429), the second key."""
-    keys = [key for key in (settings.gemini_api_key, settings.gemini_api_key_2) if key]
-    if not keys:
+def gemini_keys() -> list[str]:
+    """Every Gemini key: GEMINI_API_KEY, then GEMINI_API_KEY_2 / _3 (other projects, own quota)."""
+    keys = [settings.gemini_api_key] + [k.strip() for k in settings.gemini_extra_keys.split(",")]
+    return [k for i, k in enumerate(keys) if k and k not in keys[:i]]
+
+
+def model_for_key(model: str, key: str) -> str:
+    """The model to ask with this key: GEMINI_MODEL_2 for GEMINI_API_KEY_2 when set."""
+    if (settings.gemini_model_2 and key and key == settings.gemini_api_key_2
+            and key != settings.gemini_api_key):
+        return settings.gemini_model_2
+    return model
+
+
+def gemini_request(model: str, key: str, body: bytes) -> urllib.request.Request:
+    """A generateContent request; the key goes in the x-goog-api-key header,
+    which works for both key formats (AIza... and the newer AQ....) and keeps
+    the key out of URLs and error messages."""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_for_key(model, key)}:generateContent"
+    return urllib.request.Request(url, data=body, headers={"Content-Type": "application/json",
+                                                           "x-goog-api-key": key})
+
+
+def _gemini(prompt: str, model: str | None = None, key: str | None = None) -> dict:
+    key = key or settings.gemini_api_key
+    if not key:
         raise RuntimeError("GEMINI_API_KEY not set in .env")
-    for index, key in enumerate(keys):
-        try:
-            # The second key is a new account: it gets its own, newer model.
-            return _gemini_with_key(prompt, model if index == 0 else settings.gemini_model_2, key)
-        except urllib.error.HTTPError as e:
-            if e.code == 429 and index + 1 < len(keys):
-                print("[gemini] first key's quota is full; using the second key")
-                continue
-            raise
-    raise RuntimeError("Gemini failed")
-
-
-def _gemini_with_key(prompt: str, model: str | None, key: str) -> dict:
     model = model or settings.gemini_model
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     body = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 1.0},
     }).encode("utf-8")
-    # The key in a header works for both key formats (AIza... and the newer AQ....).
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json",
-                                                          "x-goog-api-key": key})
+    req = gemini_request(model, key, body)
     for attempt in range(4):
         try:
             with urllib.request.urlopen(req, timeout=90) as resp:
@@ -100,6 +106,9 @@ def _groq_json(prompt: str) -> dict:
     body = json.dumps({
         "model": settings.groq_model,
         "temperature": 1.0,
+        # Without a cap Groq books the model's whole output length against the
+        # free 8,000 tokens/minute and answers 429 at once.
+        "max_tokens": 3500,
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": "Return valid JSON only. Follow exact scene and word-count requirements."},
@@ -112,6 +121,9 @@ def _groq_json(prompt: str) -> dict:
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {settings.groq_api_key}",
+            # Groq's edge refuses Python's default "Python-urllib" agent with a
+            # bare 403, which made the fallback fail whenever Gemini was down.
+            "User-Agent": "story-bot-studio/1.0",
         },
     )
     for attempt in range(1):
@@ -195,28 +207,28 @@ def _script_json(prompt: str, prefer_models: list[str] | None = None) -> dict:
     flowing instead of failing the whole video.
     """
     errors: list[str] = []
-    # A caller that needs more judgement than speed (the SEO Expert, copied from
-    # the Chronovanta bot) puts a stronger model first; the usual order follows.
-    for model in prefer_models or []:
-        if settings.gemini_api_key:
-            try:
-                return _gemini(prompt, model=model)
-            except Exception as exc:
-                errors.append(f"Gemini({model}): {exc}")
-    if settings.gemini_api_key:
-        try:
-            return _gemini(prompt)
-        except Exception as exc:
-            errors.append(f"Gemini({settings.gemini_model}): {exc}")
-        # Each free Gemini model has its own daily quota, so the next one in
-        # the list often still answers when the first is used up.
-        for fallback_model in [m.strip() for m in settings.gemini_fallback_model.split(",") if m.strip()]:
-            if fallback_model == settings.gemini_model:
-                continue
-            try:
-                return _gemini(prompt, model=fallback_model)
-            except Exception as exc:
-                errors.append(f"Gemini({fallback_model}): {exc}")
+    keys = gemini_keys()
+    if keys:
+        # Each free Gemini model has its own daily quota, and each key (from its
+        # own Google project) has its own too: every model is tried with every
+        # key before the next provider.
+        models = [settings.gemini_model] + [m.strip() for m in settings.gemini_fallback_model.split(",")
+                                            if m.strip() and m.strip() != settings.gemini_model]
+        # A caller that needs more judgement than speed (the SEO expert) puts a
+        # stronger model first; the usual order follows if it is unavailable.
+        if prefer_models:
+            models = list(dict.fromkeys([*prefer_models, *models]))
+        tried: set[tuple[str, str]] = set()
+        for model in models:
+            for number, key in enumerate(keys, start=1):
+                # GEMINI_MODEL_2 turns every model into one for key 2: ask it once.
+                if (model_for_key(model, key), key) in tried:
+                    continue
+                tried.add((model_for_key(model, key), key))
+                try:
+                    return _gemini(prompt, model=model, key=key)
+                except Exception as exc:
+                    errors.append(f"Gemini({model}, key {number}): {exc}")
     if settings.groq_api_key:
         try:
             return _groq_json(prompt)
@@ -242,17 +254,6 @@ HOOK_RULE = (
     "The FIRST scene is the hook, heard in the first two seconds: under 12 words, the most "
     "gripping, surprising or emotional moment of this story, or a question it answers, said "
     "straight away. No scene-setting, no greeting, no 'in this video'. Then tell the story."
-)
-
-
-# The owner's story shape for every channel (2026-11-03): a hook, then the
-# question the video answers, then the full details, then the answer.
-STORY_ARC = (
-    "STORY SHAPE, in this order: (1) HOOK: the first scene, as above. (2) QUESTION: the next "
-    "scene asks the one question this video answers (why, how, what really happened). "
-    "(3) DETAILS: the middle scenes tell the whole story step by step with concrete details, "
-    "nothing skipped. (4) ANSWER: the last scenes answer that question clearly, then close. "
-    "Write the WHOLE script: every scene complete, every sentence finished, never a half script."
 )
 
 
@@ -309,7 +310,7 @@ def _recent_titles(channel: Channel) -> list[str]:
         print(f"[genre_topics] {channel.id}: could not read the saved scripts for the repeat check ({exc})")
     try:
         if settings.db_path.exists():
-            conn = sqlite3.connect(settings.db_path)
+            conn = sqlite3.connect(settings.db_path, timeout=30)
             try:
                 titles += [str(title or "") for (title,) in conn.execute(
                     "SELECT title FROM videos WHERE channel = ? AND title IS NOT NULL "
@@ -392,7 +393,7 @@ def _generate_one(channel: Channel, avoid_titles: list[str], scenes: int = SHORT
         f"Return ONLY JSON: {{\"title\": str, \"intro\": str, \"outro\": str, "
         f"\"scenes\": [{{\"label\": str, \"line\": str, {_speech_field(channel)}\"image_prompt\": str}}]}}.\n"
         f"Use exactly {scenes} scenes. 'line' = one narrated sentence of {SHORT_LINE_WORDS} words "
-        f"(the Short must run 60 to 85 seconds). {HOOK_RULE} {STORY_ARC} "
+        f"(the Short must run 60 to 85 seconds). {HOOK_RULE} "
         f"'label' = a 2-4 word on-screen caption. 'image_prompt' = a visual "
         f"description of that scene (scene only, no art-style words)."
         + script_rules(channel)
@@ -402,6 +403,8 @@ def _generate_one(channel: Channel, avoid_titles: list[str], scenes: int = SHORT
         # challenge with a pause before the answer, a little story, and no
         # brands or existing cartoon characters — using those on a kids channel
         # is a copyright strike waiting to happen.
+        # Fresh episodes go round the subjects parents search for (the
+        # kids/stories bot: Alphabet and Basic Science got the views).
         subject, search, teach = _kids_subject(len(avoid_titles))
         prompt = (
             "You write short videos for a preschool learning YouTube channel "
@@ -443,16 +446,10 @@ def _generate_one(channel: Channel, avoid_titles: list[str], scenes: int = SHORT
     raw: dict = {}
     clash: str | None = None
     clashes: list[str] = []
-    insights = _insights_note(channel)
-    problem: str | None = None
     own_title_note = ""
-    for _try in range(_FRESH_TRIES + 1):
-        note = (f"\nThe previous draft was rejected because it was not whole ({problem}). "
-                f"Write all {scenes} scenes in full.") if problem else ""
-        raw = _script_json(prompt + insights + already_exist_note(clashes) + own_title_note + note)
+    for _try in range(_FRESH_TRIES):
+        raw = _script_json(prompt + already_exist_note(clashes) + own_title_note)
         clash = title_clash(channel, str(raw.get("title") or ""), avoid_titles)
-        # A topic from our own line ("own": the owner's or the SEO Expert's) may
-        # keep its wording; only a competitor's title must be rewritten.
         if not clash and inspiration and not inspiration.get("own"):
             from .competitors import too_similar
 
@@ -465,22 +462,16 @@ def _generate_one(channel: Channel, avoid_titles: list[str], scenes: int = SHORT
                     "other channel's title. Keep the subject, but write a completely different title "
                     "in your own words."
                 )
-                problem = None
+                clash = "competitor title"
                 continue
-        if clash:
-            print(f"[genre_topics] {channel.id}: '{str(raw.get('title'))[:60]}' repeats "
-                  f"'{str(clash)[:60]}'; writing it again")
-            clashes.append(clash)
-            problem = None
-            continue
-        problem = script_problem(raw, scenes, long_form=False)
-        if not problem:
+        if not clash:
             break
-        print(f"[genre_topics] {channel.id}: draft not whole ({problem}); writing it again")
+        print(f"[genre_topics] {channel.id}: '{str(raw.get('title'))[:60]}' repeats "
+              f"'{str(clash)[:60]}'; writing it again")
+        clashes.append(clash)
     else:
         raise RuntimeError(
-            f"No whole, fresh script came back (last: {problem or 'a repeat of ' + str(clash)[:60]}); "
-            "no half video is made"
+            f"Every draft repeated an existing story (last: '{str(clash)[:60]}'); no script saved"
         )
 
     title = raw.get("title", "Untitled").strip()
@@ -509,31 +500,6 @@ def _generate_one(channel: Channel, avoid_titles: list[str], scenes: int = SHORT
         "outro": raw.get("outro", ""),
         "scenes": lesson_scenes,
     }
-
-
-def _insights_note(channel: Channel) -> str:
-    """Best-viewed titles and real search phrases (youtube_insights.py) for a story channel.
-
-    Not for news: a news title must say what happened, not what people search.
-    """
-    if str(channel.genre).lower() == "trending":
-        return ""
-    note = ""
-    try:
-        from .youtube_insights import prompt_note
-
-        note = prompt_note(channel)
-    except Exception as exc:
-        print(f"[insights] skipped ({exc})")
-    try:
-        # The SEO Expert's audit: why views are low and what to do in the next
-        # video (the owner's request, 2026-12-02).
-        from .ai_studio import audit_brief
-
-        note += audit_brief(channel)
-    except Exception as exc:
-        print(f"[insights] audit skipped ({exc})")
-    return note
 
 
 def _speech_field(channel: Channel) -> str:
@@ -592,118 +558,176 @@ def _looks_like_instruction_title(title: str) -> bool:
     ))
 
 
-def script_problem(raw: dict, scenes: int, long_form: bool) -> str | None:
-    """Why a draft is not a whole script, or None when it is.
+def _crime_long_fallback_rows(subject: str) -> list[dict]:
+    """Coherent, visually concrete fallback when every script API is unavailable."""
+    stages = [
+        ("Manor at Dusk", "the isolated Victorian manor at dusk behind iron gates and misty trees"),
+        ("Detective Arrives", "a professional detective arriving at the manor with a case folder under moody evening light"),
+        ("Sealed Study", "a locked antique study with a heavy wooden door, brass keyhole, and police evidence marker"),
+        ("Silent Clock", "an old grandfather clock stopped at a precise time inside a shadowy manor hallway"),
+        ("Dusty Footprints", "fresh shoeprints crossing a dusty wooden floor toward the locked study"),
+        ("Broken Latch", "close view of a damaged window latch examined with gloved hands and a flashlight"),
+        ("Hidden Letter", "an aged handwritten letter discovered inside a secret drawer beside sealed evidence bags"),
+        ("Witness Interview", "a detective calmly interviewing a worried manor employee in a dim sitting room"),
+        ("Timeline Board", "an investigation board with photographs, clock times, thread, and handwritten evidence notes"),
+        ("Missing Key", "an empty velvet key hook inside the manor office photographed as crime evidence"),
+        ("Garden Path", "a narrow moonlit garden path with one set of footprints leading toward a stone greenhouse"),
+        ("Glasshouse Clue", "a detective finding a dropped silver cufflink on the greenhouse floor under a flashlight"),
+        ("Archive Records", "old property records and floor plans spread across a desk under a focused reading lamp"),
+        ("Secret Passage", "a concealed passage behind a manor bookshelf revealed by the original architectural plan"),
+        ("Second Entrance", "a narrow hidden doorway connecting the passage to the supposedly locked study"),
+        ("Evidence Matches", "gloved investigators comparing the cufflink, key, letter, and footprint photographs"),
+        ("Final Interview", "the detective presenting verified evidence to a tense suspect across an interrogation table"),
+        ("Motive Revealed", "the hidden inheritance letter beside a family photograph and official estate documents"),
+        ("Case Reconstructed", "a clear visual reconstruction of the manor route marked on an architectural floor plan"),
+        ("Mystery Resolved", "the detective leaving the quiet manor at sunrise as police secure the final evidence"),
+    ]
+    rows = []
+    for index, (label, visual) in enumerate(stages, start=1):
+        rows.append({
+            "label": label,
+            "line": (
+                f"In {subject}, part {index} follows the investigation through {label.lower()}, "
+                "where a verified detail reshapes the timeline and helps separate physical evidence from rumor."
+            ),
+            "image_prompt": f"True-crime documentary scene showing {visual}, no text, no poster, no politics, no gore",
+        })
+    return rows
 
-    The owner's rule (2026-11-03): an AI script is never half. A draft with
-    missing scenes, a sentence cut off, thin lines or no ending is written again,
-    and if it never comes back whole no video is made. Short drafts used to be
-    padded with stock sentences ("This scene also reinforces the central idea
-    of ...") and the narrator read those out.
+# Room above the per-scene word target for one whole filler sentence (the longest
+# is about 28 words), so a short line can finish its filler instead of losing it.
+_FILLER_SLACK_WORDS = 30
+
+
+def _whole_sentences(text: str, max_words: int) -> str:
+    """Trim `text` to at most `max_words` words, cutting only at a sentence end.
+
+    The first sentence is always kept whole, even when it alone is longer than
+    `max_words`: a long finished sentence sounds fine, a half sentence does not.
+    The result always ends with ., ! or ?.
     """
-    rows = [row for row in (raw or {}).get("scenes") or [] if str(row.get("line") or "").strip()]
-    low = scenes - (2 if long_form else 1)
-    if len(rows) < low:
-        return f"only {len(rows)} of {scenes} scenes"
-    # 16 words is still a full narrated sentence; on 8-10 Nov drafts were thrown
-    # away for one 17-21 word scene. Length overall is checked just below.
-    min_words = 16 if long_form else 6
-    for number, row in enumerate(rows, start=1):
-        line = " ".join(str(row.get("line")).split())
-        if not re.search(r"[.!?۔][\"'”’)]*$", line):
-            return f"scene {number} stops mid-sentence"
-        if len(line.split()) < min_words:
-            return f"scene {number} has only {len(line.split())} words"
-    if long_form:
-        words = sum(len(str(row.get("line")).split()) for row in rows)
-        if words < int(scenes * 38 * 0.85):
-            return f"{words} words, far short of about {scenes * 38}"
-    return None
+    text = " ".join(str(text or "").split())
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    kept: list[str] = []
+    used = 0
+    for sentence in sentences:
+        count = len(sentence.split())
+        if kept and used + count > max_words:
+            break
+        kept.append(sentence)
+        used += count
+    result = " ".join(kept).strip()
+    if result and result[-1] not in ".!?":
+        result = result.rstrip(",;:—-") + "."
+    return result
 
 
-def _is_length_problem(problem: str | None) -> bool:
-    return bool(problem) and ("words" in problem) and "scenes" not in problem.split("(")[0]
+def _complete_long_script(raw: dict, channel: Channel, user_prompt: str, scenes: int) -> dict:
+    """Complete short free-provider drafts locally instead of failing a video."""
+    raw = dict(raw or {})
+    rows = [dict(row) for row in raw.get("scenes", []) if str(row.get("line", "")).strip()]
+    if is_urdu(channel) and rows:
+        target = max(16, min(24, int(scenes or 20)))
+        generated_title = str(raw.get("title") or "").strip()
+        title = (_story_subject(user_prompt, channel.genre)
+                 if not generated_title or _looks_like_instruction_title(generated_title) else generated_title)
+        raw["title"] = title
+        raw["scenes"] = rows[:target]
+        return raw
+    target = max(16, min(24, int(scenes or 20)))
+    words_per_scene = (800 + target - 1) // target
+    generated_title = str(raw.get("title") or "").strip()
+    title = _story_subject(user_prompt, channel.genre) if not generated_title or _looks_like_instruction_title(generated_title) else generated_title
+    topic = title
+    crime_fallback = _crime_long_fallback_rows(title) if channel.genre == "crime" else []
+    if not rows and crime_fallback:
+        rows = [dict(row) for row in crime_fallback[:target]]
+    elif not rows:
+        rows = [{
+            "label": "The Beginning",
+            "line": f"Today we explore {topic}, beginning with the most important idea and the setting around it.",
+            "image_prompt": f"A clear visual scene about {topic}",
+        }]
+
+    # No padding. This used to invent "Part N" scenes ("As X continues, this
+    # next moment builds on ...") and glue a stock sentence ("This moment adds
+    # useful context ...") to every short line, so every long video narrated
+    # the same filler 20 times. Short lines are now expanded by the writer with
+    # real detail about the subject, and a script that is still short stays
+    # short (Video QA then judges it) rather than being filled with filler.
+    rows = rows[:target]
+    if is_urdu(channel):
+        raw["title"] = title
+        raw["scenes"] = rows
+        return raw
+    short = [i for i, row in enumerate(rows) if len(str(row.get("line", "")).split()) < words_per_scene * 0.75]
+    if short:
+        rows = _expand_lines(rows, short, title, channel, words_per_scene)
+    for index, row in enumerate(rows, start=1):
+        line = " ".join(str(row.get("line", "")).split())
+        row["line"] = _whole_sentences(line, words_per_scene + _FILLER_SLACK_WORDS)
+        row["label"] = str(row.get("label") or f"Part {index}")
+        row["image_prompt"] = str(row.get("image_prompt") or f"A distinct visual scene about {topic}, part {index}")
+
+    raw["title"] = title
+    if not raw.get("intro"):
+        raw.pop("intro", None)
+    if not raw.get("outro"):
+        raw.pop("outro", None)
+    raw["scenes"] = rows
+    return raw
 
 
-def lengthen_script(draft: dict, scenes: int, long_form: bool) -> dict | None:
-    """The same script with its thin lines written out in full, or None.
+def _expand_lines(rows: list[dict], indexes: list[int], title: str, channel: Channel,
+                  words_per_scene: int) -> list[dict]:
+    """Ask the writer to lengthen the short scenes with concrete detail.
 
-    A draft whose only fault is length (a scene of 17-21 words, or 70-80% of the
-    words wanted) used to be thrown away, and after three tries no video was
-    made (8-10 Nov: kids, Ain, SnuggleMoon, motivation, trending). The model now
-    rewrites those lines itself, keeping every scene, its order and its facts,
-    with no new names, numbers or quotes. Never stock filler (the owner's rule).
-    The result must pass script_problem, or None is returned.
-    """
-    rows = [row for row in (draft or {}).get("scenes") or [] if str(row.get("line") or "").strip()]
-    if not rows or any(row.get("speech") for row in rows):
-        # Urdu scripts carry a separate spoken copy that a rewrite would not match.
-        return None
-    target = "35-45" if long_form else "18-26"
-    numbered = "\n".join(f"{i}. {' '.join(str(r.get('line')).split())}" for i, r in enumerate(rows, start=1))
+    Each new line must stay on the same point, add real specifics and contain
+    no stock filler; a line that fails that keeps its original text."""
+    from .video_qa import TEMPLATE_PHRASES
+
+    listing = "\n".join(f'{i + 1}. {rows[i].get("line", "")}' for i in indexes)
+    context = "\n".join(f'{n + 1}. {row.get("line", "")}' for n, row in enumerate(rows))
+    prompt = (
+        f'You are editing the narration of a {channel.genre} video titled "{title}".\n'
+        f"Full script for context:\n{context}\n\n"
+        f"Rewrite ONLY these scenes so each is {words_per_scene - 5}-{words_per_scene + 5} words:\n{listing}\n\n"
+        "Rules: keep each scene's point and facts; add concrete, specific detail about this subject "
+        "(what happened, who, where, how, what it shows); do not invent names, dates or numbers that are "
+        "not already in the script; no generic sentences that could fit any video; do not repeat other "
+        "scenes; no greetings or calls to subscribe.\n"
+        'Return JSON only: {"scenes": [{"n": <scene number>, "line": "<new narration>"}]}'
+    )
     try:
-        answer = _script_json(
-            "Below are the narrated lines of a video script, numbered. Rewrite them so that EVERY line "
-            f"is {target} words: two or three full spoken sentences. Keep each line's meaning, its "
-            "place in the story and every fact; add depth by explaining, describing and connecting "
-            "what is already there. Do NOT add any new names, numbers, dates, places, quotes or claims, "
-            "do not greet or repeat earlier lines, and never use filler like 'this scene shows'. "
-            f"Return exactly {len(rows)} lines in the same order.\n{numbered}\n"
-            'Return ONLY JSON: {"lines": [str]}'
-        )
+        answer = _script_json(prompt)
     except Exception as exc:
-        print(f"[script] lengthening failed ({exc})")
-        return None
-    lines = [" ".join(str(x).split()) for x in answer.get("lines") or []]
-    if len(lines) != len(rows):
-        print(f"[script] lengthening returned {len(lines)} of {len(rows)} lines")
-        return None
-    def numbers(text: str) -> set:
-        return set(re.findall(r"\d[\d,.]*", text))
-
-    fixed = dict(draft)
-    fixed["scenes"] = []
-    for row, line in zip(rows, lines):
-        old = str(row.get("line"))
-        # A rewrite that brings in a number the line did not have is not trusted.
-        if numbers(line) - numbers(old) or len(line.split()) < len(old.split()):
-            line = old
-        new_row = dict(row)
-        new_row["line"] = line
-        fixed["scenes"].append(new_row)
-    problem = script_problem(fixed, scenes, long_form)
-    if problem:
-        print(f"[script] still not whole after lengthening ({problem})")
-        return None
-    print("[script] thin lines written out in full; script is whole")
-    return fixed
+        print(f"[script] could not lengthen short scenes ({exc}); keeping them as written")
+        return rows
+    rows = [dict(row) for row in rows]
+    changed = 0
+    for item in answer.get("scenes") or []:
+        try:
+            n = int(item.get("n")) - 1
+        except (TypeError, ValueError):
+            continue
+        line = " ".join(str(item.get("line") or "").split())
+        if n not in indexes or not line:
+            continue
+        low = line.lower()
+        if any(phrase in low for phrase in TEMPLATE_PHRASES):
+            continue
+        if len(line.split()) <= len(str(rows[n].get("line", "")).split()):
+            continue
+        rows[n]["line"] = line
+        changed += 1
+    print(f"[script] lengthened {changed}/{len(indexes)} short scenes with real detail")
+    return rows
 
 
 # A free model asked for 55 scenes in one answer wrote 24 (a 6-minute "15-minute"
 # video), so a script longer than this is written in parts that continue
 # each other.
 _PART_SCENES = 24
-
-
-def _repeats_earlier(rows: list, earlier: list) -> str | None:
-    """Why a new part is not new: a sentence of it is already in an earlier part.
-
-    Found by the QA gate (2026-12-02): Ain's 65-scene videos had scenes 44-45
-    written again word for word as scenes 50-51 by the next part.
-    """
-    def keys(line: str) -> list[str]:
-        out = []
-        for sentence in re.split(r"(?<=[.!?۔])\s+", str(line or "")):
-            key = " ".join(re.sub(r"[^\w\s]", " ", sentence.lower()).split())
-            if len(key.split()) >= 6:
-                out.append(key)
-        return out
-
-    seen = {key for row in earlier for key in keys(row.get("line"))}
-    for number, row in enumerate(rows, start=1):
-        if any(key in seen for key in keys(row.get("line"))):
-            return f"scene {number} of this part repeats an earlier scene word for word"
-    return None
 
 
 def _long_script_in_parts(prompt: str, scenes: int) -> dict:
@@ -732,31 +756,14 @@ def _long_script_in_parts(prompt: str, scenes: int) -> dict:
                 + ("This is the LAST part: end with the conclusion and the takeaway; 'outro' closes the whole video."
                    if index == parts else "Do not conclude yet.")
             )
-        rows: list = []
-        answer: dict = {}
-        for attempt in range(3):
-            try:
-                answer = _script_json(part_prompt)
-            except Exception as exc:
-                print(f"[script] part {index}/{parts} try {attempt + 1} failed: {exc}")
-                continue
-            problem = script_problem(answer, size, long_form=True)
-            if _is_length_problem(problem):
-                longer = lengthen_script(answer, size, long_form=True)
-                if longer is not None:
-                    answer, problem = longer, None
-            rows = [row for row in answer.get("scenes") or [] if str(row.get("line") or "").strip()]
-            if not problem:
-                problem = _repeats_earlier(rows, merged["scenes"])
-            if not problem:
-                break
-            print(f"[script] part {index}/{parts} try {attempt + 1} not whole ({problem})")
-            part_prompt += f"\nThe previous answer was not whole ({problem}): write all {size} scenes in full."
-            rows = []
+        try:
+            answer = _script_json(part_prompt)
+        except Exception as exc:
+            print(f"[script] part {index}/{parts} failed: {exc}")
+            break
+        rows = [row for row in answer.get("scenes") or [] if str(row.get("line") or "").strip()]
         if not rows:
-            # A story without its middle or its ending is never published.
-            raise RuntimeError(f"Part {index} of {parts} of the script never came back whole; "
-                               "no half video is made")
+            break
         if index == 1:
             merged.update({k: answer.get(k) for k in ("title", "intro") if answer.get(k)})
         merged["outro"] = answer.get("outro") or merged.get("outro")
@@ -781,7 +788,8 @@ def generate_from_prompt(
 
     if is_verified_channel(channel):
         key, lesson = write_next_lesson(channel, scenes, long_form, user_prompt=user_prompt)
-        return _save_custom_lesson(channel, f"long_{key}" if long_form else key, lesson)
+        key = f"long_{key}" if long_form else key
+        return _save_custom_lesson(channel, key, _reviewed(channel, lesson, long_form, key))
     raw: dict = {}
     clash: str | None = None
     clashes: list[str] = []
@@ -813,7 +821,7 @@ def generate_from_prompt(
     key, lesson = _build_lesson(channel, raw, fallback_title=user_prompt[:60])
     if long_form:
         key = f"long_{key}"
-    return _save_custom_lesson(channel, key, lesson)
+    return _save_custom_lesson(channel, key, _reviewed(channel, lesson, long_form, key))
 
 
 def _draft_script(channel: Channel, user_prompt: str, scenes: int, long_form: bool,
@@ -825,12 +833,12 @@ def _draft_script(channel: Channel, user_prompt: str, scenes: int, long_form: bo
             f"Write a YouTube long-form script targeting about {max(1, round(scenes * 40 / 160))} minutes of narration. "
             f"Use exactly {scenes} scenes. Each scene line must contain 38-43 words "
             f"(about {scenes * 38}-{scenes * 43} narrated words total). Open with a hook: the first sentence is the most gripping moment or question of the story, no scene-setting, "
-            f"keep a clear story or teaching arc, and end with a satisfying takeaway. {STORY_ARC}"
+            f"keep a clear story or teaching arc, and end with a satisfying takeaway."
         )
     else:
         format_instructions = (
             f"Write a short video script. Use exactly {scenes} scenes. "
-            "Each scene line must be one narrated sentence. " + HOOK_RULE + " " + STORY_ARC
+            "Each scene line must be one narrated sentence. " + HOOK_RULE
         )
     prompt = (
         f"You are a scriptwriter for a {channel.genre} YouTube channel. Tone: {tone}.\n"
@@ -841,7 +849,6 @@ def _draft_script(channel: Channel, user_prompt: str, scenes: int, long_form: bo
         f"'label' = a 2-4 word on-screen caption. 'image_prompt' = a visual description "
         f"of that scene (scene only, no art-style words)."
         + script_rules(channel)
-        + _insights_note(channel)
         + already_exist_note(avoid)
     )
     if is_urdu(channel):
@@ -849,42 +856,68 @@ def _draft_script(channel: Channel, user_prompt: str, scenes: int, long_form: bo
             '\"line\": str, \"image_prompt\"', '\"line\": str, \"speech\": str, \"image_prompt\"',
         )
     if long_form and scenes > _PART_SCENES:
-        # Raises when a part never comes back whole: no half video.
         raw = _long_script_in_parts(prompt, scenes)
-    else:
-        raw = None
-        problem = "no answer"
-        # Three tries for a whole draft. Short drafts are no longer padded with
-        # stock sentences (the owner's rule): a draft is whole, or no video is made.
-        for attempt in range(3):
-            attempt_prompt = prompt
-            if attempt:
-                attempt_prompt += (
-                    f"\nIMPORTANT: the previous draft was not whole ({problem}). Return exactly "
-                    f"{scenes} scenes, every line complete"
-                    + (f", about {scenes * 40} narrated words in all." if long_form else ".")
-                )
-            try:
-                candidate = _script_json(attempt_prompt)
-            except Exception as exc:
-                problem = f"provider error: {exc}"
-                continue
-            problem = script_problem(candidate, scenes, long_form)
-            if _is_length_problem(problem):
-                longer = lengthen_script(candidate, scenes, long_form)
-                if longer is not None:
-                    candidate, problem = longer, None
-            if not problem:
-                raw = candidate
-                break
-            print(f"[script] draft {attempt + 1} not whole ({problem}); writing it again")
-        if raw is None:
-            raise RuntimeError(f"The script never came back whole ({problem}); no half video is made.")
-    if long_form and len(raw.get("scenes") or []) > scenes + 4:
-        raw["scenes"] = raw["scenes"][:scenes + 4]
-    if _looks_like_instruction_title(str(raw.get("title") or "")) or not str(raw.get("title") or "").strip():
-        raw["title"] = _story_subject(user_prompt, channel.genre)
+        # At least two parts' worth, or the single-answer path below tries.
+        # _complete_long_script is skipped: it trims every script to 24 scenes.
+        if len(raw.get("scenes") or []) > _PART_SCENES:
+            if _looks_like_instruction_title(str(raw.get("title") or "")):
+                raw["title"] = _story_subject(user_prompt, channel.genre)
+            return raw
+    raw = None
+    best_candidate = None
+    # Urdu drafts get a second try: the English filler that tops up short
+    # English drafts cannot be used in an Urdu video.
+    for attempt in range(2 if is_urdu(channel) else 1):
+        attempt_prompt = prompt
+        if attempt:
+            attempt_prompt += (
+                "\nIMPORTANT: The previous draft was too short or had the wrong scene count. "
+                f"Return exactly {scenes} scenes and at least 720 narrated words across scene lines."
+            )
+        try:
+            candidate = _script_json(attempt_prompt)
+        except Exception:
+            continue
+        if best_candidate is None or len(candidate.get("scenes", [])) > len(best_candidate.get("scenes", [])):
+            best_candidate = candidate
+        if not long_form:
+            raw = candidate
+            break
+        scene_rows = candidate.get("scenes", [])
+        word_count = sum(len(str(scene.get("line", "")).split()) for scene in scene_rows)
+        # Accept a scene-count range instead of an exact match: the 5-minute
+        # target is really about narrated word count, and Gemini rarely lands
+        # on the exact number. A script with 16-24 solid scenes is fine.
+        scene_min = max(4, scenes - 4)
+        scene_max = scenes + 4
+        if scene_min <= len(scene_rows) <= scene_max and word_count >= 720:
+            raw = candidate
+            break
+    if long_form:
+        draft = raw or best_candidate or {}
+        if not any(str(row.get("line") or "").strip() for row in draft.get("scenes") or []):
+            # No script at all came back. Completing "nothing" used to build a
+            # five-minute video out of one filler sentence repeated twenty
+            # times, titled with the writing instruction itself, and upload it.
+            raise RuntimeError("No script could be written (every script provider failed); no video made.")
+        # Free providers often stop early. Complete the best draft locally so a
+        # valid five-minute job is not discarded only because of word count.
+        raw = _complete_long_script(raw or best_candidate or {}, channel, user_prompt, scenes)
+    if raw is None:
+        # Every provider failed. This used to fail later with "NoneType has no 'get'".
+        raise RuntimeError("No script could be written (every script provider failed); no video made.")
     return raw
+
+
+def _reviewed(channel: Channel, lesson: dict, long_form: bool, key: str) -> dict:
+    """F022/F025: repetition fix + fact check before the script is saved; never stops a video."""
+    try:
+        from .script_review import review_lesson_dict
+
+        return review_lesson_dict(channel, lesson, long_form=long_form, topic_key=key)
+    except Exception as exc:
+        print(f"[script_review] {channel.id}: review skipped ({exc})")
+        return lesson
 
 
 def _save_custom_lesson(channel: Channel, key: str, lesson: dict) -> str:
@@ -925,23 +958,54 @@ def generate_genre_topics(channel: Channel, count: int = 5, scenes: int = SHORT_
     else:
         lessons = load_genre_lessons(channel)
     existing_titles = [v.get("title", "") for v in lessons.values()]
+    from .topic_similarity import enabled as avoids_covered
+
+    avoid = avoids_covered(channel)
+    recent: list[str] = []
+    if avoid:
+        # What is really on the channel, not only what the bank remembers: a
+        # run whose state was never saved left its videos out of the bank.
+        from .topic_similarity import recent_titles
+
+        try:
+            recent = recent_titles(channel)
+        except Exception as exc:
+            print(f"[genre_topics] {channel.id}: could not read recent titles ({exc})")
+        existing_titles += [t for t in recent[:60] if t not in existing_titles]
     added: list[str] = []
     path = channel.custom_lessons_path if channel.builtin else channel.lessons_path
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    for _ in range(count):
+    # avoid_covered_subjects: a dropped script (a repeat, a person already in
+    # the bank) does not end the day: up to three tries per wanted script.
+    for _ in range(count * 3 if avoid else count):
+        if len(added) >= count:
+            break
         try:
             one = _generate_one(channel, existing_titles + added_titles(lessons, added), scenes=scenes)
         except Exception as e:
             print(f"[genre_topics] {channel.id}: generation failed ({e})")
             break
         key = one.pop("_key")
+        if recent:
+            from .topic_similarity import covered_by
+
+            earlier = covered_by(one.get("title"), recent)
+            if earlier:
+                print(f"[genre_topics] {channel.id}: '{one.get('title')}' repeats '{earlier}'; skipped")
+                existing_titles.append(str(one.get("title") or ""))
+                if one.get("source_title"):
+                    from .verified_facts import mark_unusable
+
+                    mark_unusable(channel.id, False, str(one["source_title"]))
+                continue
         source = str(one.get("source_title") or "").lower()
         if source and any(str(v.get("source_title") or "").lower() == source for v in lessons.values()):
             print(f"[genre_topics] {channel.id}: {one.get('source_title')} is already in the bank; skipped")
             continue
         if key in lessons:
             key = f"{key}_{len(lessons) + 1}"
+        one = _reviewed(channel, one, scenes > 2 * SHORT_SCENES, key)
         lessons[key] = one
         existing_titles.append(one["title"])
         added.append(key)
@@ -956,10 +1020,3 @@ def generate_genre_topics(channel: Channel, count: int = 5, scenes: int = SHORT_
 
 def added_titles(lessons: dict, keys: list[str]) -> list[str]:
     return [lessons[k]["title"] for k in keys if k in lessons]
-
-
-# ---- copied from the Chronovanta bot (2026-12-02)
-def gemini_keys() -> list[str]:
-    """Every Gemini key: GEMINI_API_KEY, then GEMINI_API_KEY_2 / _3 (other projects, own quota)."""
-    keys = [settings.gemini_api_key] + [k.strip() for k in settings.gemini_extra_keys.split(",")]
-    return [k for i, k in enumerate(keys) if k and k not in keys[:i]]

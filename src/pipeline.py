@@ -19,10 +19,12 @@ from .visuals import create_thumbnail, resolve_scene_image
 
 def _cleanup_run(run_dir: Path) -> None:
     """Delete big disposable render files; keep the final video, thumbnail, subtitles."""
-    # The QA gate's files stay too: the queued uploader uploads metadata.json
-    # exactly as checked, and the report and timings explain a blocked video.
-    keep = {"video.mp4", "thumbnail.jpg", "subtitles.srt", "metadata.json", "qa_report.json",
-            "scene_timings.json"}
+    # scene_timings.json gives a video uploaded later its real chapters, and the
+    # QA report stays with the video it describes (both a few KB).
+    # video_with_end_screen.mp4 is the file a long video uploads from; deleting it
+    # lost every long video that had to wait for the next day's quota.
+    keep = {"video.mp4", "video_with_end_screen.mp4", "thumbnail.jpg", "subtitles.srt",
+            "scene_timings.json", "qa_report.json"}
     try:
         for f in run_dir.iterdir():
             if f.is_file() and f.name not in keep:
@@ -88,7 +90,7 @@ def _append_image_credits(metadata: dict, run_dir: Path) -> None:
             continue
     if credits:
         base = str(metadata.get("description") or "")
-        block = "\n\nImage credits:\n" + "\n".join(credits)
+        block = "\n\nCredits:\n" + "\n".join(credits)
         metadata["description"] = (base + block)[:5000]
 
 
@@ -146,72 +148,115 @@ def _needs_interactive_rewrite(lesson: Lesson, channel) -> bool:
     return not words or max(words) <= 8
 
 
-def style_matched(thumbnail_path, redraw, run_dir: Path, channel, tries: int = 2):
-    """Compare the card with the channel's own examples; redraw it with a new picture if it is off.
+def _topic_thumbnail(lesson, channel, run_dir: Path, fallback: Path | None,
+                     content_type: str = "long") -> Path | None:
+    """The thumbnail of a topic channel with a look of its own (thumbnail_style).
 
-    The best of up to three draws is kept and its check is saved beside it
-    (style_match.py). A card built on the subject's own photo is only checked:
-    the photo cannot be swapped for another.
+    One AI call turns the title into a short headline with its key words
+    marked and names the Wikipedia article whose free photo shows the subject;
+    the scene picture stands in when there is none. None (the ordinary
+    thumbnail is made) for other channels or when anything fails.
     """
-    if channel is None:
-        return thumbnail_path
+    style = str(getattr(channel, "thumbnail_style", "") or "")
+    if style == "map":
+        from .map_thumbnail import for_lesson
+
+        return for_lesson(lesson, run_dir, content_type, channel)
+    if style not in ("space", "earth", "money", "ocean"):
+        return None
+    # A channel with a design spec of its own (data/brand/<id>/thumbnail_spec.json,
+    # the studio bot's cosmic headline and earth poster); any failure falls
+    # back to the style's usual card below. No spec file = as before.
     try:
-        from .style_match import compare, save_check
-        from .thumbnail_check import check_thumbnail
+        from .cinematic_thumbnail import load_spec
 
-        best_path, best = Path(thumbnail_path), compare(thumbnail_path, channel.id)
-        if best is None:
-            return thumbnail_path
-        if not best["ok"] and not (run_dir / "article_photo.jpg").exists():
-            for number in range(1, tries + 1):
-                print(f"[style] score {best['score']} ({'; '.join(best['issues'])}); drawing it again")
-                # A new picture each time: the stock search would return the same
-                # photo, so the redraws use generated art (random seed).
-                from .config import settings as _settings
+        spec = load_spec(str(getattr(channel, "id", "") or ""))
+        designs = {"cosmic_headline": "cosmic_thumbnail", "earth_poster": "earth_poster_thumbnail"}
+        if spec and spec.get("design") in designs:
+            import importlib
 
-                provider = _settings.thumbnail_provider
-                object.__setattr__(_settings, "thumbnail_provider", ("cloudflare", "pollinations")[(number - 1) % 2])
-                try:
-                    alt = Path(redraw(f"thumbnail_style{number}.jpg"))
-                finally:
-                    object.__setattr__(_settings, "thumbnail_provider", provider)
-                if not check_thumbnail(alt).ok:
-                    continue
-                result = compare(alt, channel.id)
-                if result and result["score"] > best["score"]:
-                    best_path, best = alt, result
-                if best["ok"]:
-                    break
-        print(f"[style] {channel.id}: score {best['score']} against {best['examples']} example(s)")
-        # The winner is always thumbnail.jpg: GitHub keeps only that name for a
-        # later retry (github_artifacts.KEPT_FILES).
-        final = run_dir / "thumbnail.jpg"
-        if best_path.resolve() != final.resolve():
-            final.write_bytes(best_path.read_bytes())
-        save_check(final, best)
-        return final
+            from .thumbnails import manual_thumbnail_for
+
+            if not manual_thumbnail_for(lesson):
+                module = importlib.import_module(f".{designs[spec['design']]}", __package__)
+                return module.compose(lesson.title, run_dir / "thumbnail.jpg", channel,
+                                      vertical=content_type == "short")
     except Exception as exc:
-        print(f"[style] check skipped ({exc})")
-        return thumbnail_path
-
-
-def style_problem(thumbnail_path, channel) -> str:
-    """Why this thumbnail is not approved against the channel's examples, or ""."""
-    if channel is None:
-        return ""
+        print(f"[thumbnail] designed card failed, using the usual {style} card: {exc}")
     try:
-        from .style_match import compare, load_check, required
+        from .genre_topics import _script_json
+        from .page_posts import real_photo
+        from .thumbnails import manual_thumbnail_for
 
-        if not required():
-            return ""
-        result = load_check(thumbnail_path) or compare(thumbnail_path, channel.id)
+        if manual_thumbnail_for(lesson):
+            return None
+        # A money card shows a stock photo of the topic (Wikipedia's finance
+        # pictures are charts); the others the subject's own photo on a backdrop.
+        scene_brief = (
+            "- scene: 2 to 4 words to search a stock photo site for ONE realistic money object or "
+            "scene that shows the topic (e.g. \"glass jar dollar bills\", \"credit card close up\", "
+            "\"calculator and bills\"), no faces.") if style == "money" else (
+            "- scene: 2 or 3 words to search a stock photo site for the water or place behind it "
+            "(e.g. \"deep ocean underwater\", \"underwater light rays\", \"dark cave\"), no animals "
+            "or people.") if style == "ocean" else (
+            "- scene: 2 or 3 words to search a stock photo site for the landscape or sky behind "
+            "it (e.g. \"snowy tundra\", \"purple nebula\", \"jungle river\"), no animals or people.")
+        plan = _script_json(
+            "Write the text for a YouTube documentary thumbnail.\n"
+            f"Video title: {lesson.title}\n"
+            'Return ONLY JSON: {"headline": str, "wikipedia": str, "scene": str}.\n'
+            "- headline: 3 to 7 words, a gripping hook, with the 1 to 3 most striking words "
+            "wrapped in *stars* (e.g. \"Black Holes: *Gates of Time?*\", "
+            "\"When giants *ruled the Ice Age*\"). No claim the title does not make.\n"
+            "- wikipedia: the exact title of the English Wikipedia article about the thing the "
+            "video is about (a planet, an animal, a site), whose photo would show it.\n"
+            + scene_brief
+            + ("\n- kind: \"giants\" when the video is about an animal, else \"dossier\" (a place, "
+               "an expedition, a wreck, an event). For giants the starred words are the one or two "
+               "huge words after a short banner; for dossier the plain words name the subject and "
+               "the starred ones are a 2-3 word stamp under it. Write words for THIS video's subject "
+               "(the animal's name or what makes it strange); never reuse an example's words.\n"
+               'Add "kind" to the JSON.' if style == "ocean" else "")
+        )
+        headline = str(plan.get("headline") or "").strip() or lesson.title
+        scene = str(plan.get("scene") or "").strip()[:40]
+        if style == "money":
+            from .money_thumbnail import compose_money_thumbnail
+
+            return compose_money_thumbnail(headline, fallback, run_dir / "thumbnail.jpg", channel,
+                                           scene=scene, vertical=content_type == "short")
+        photo = fallback
+        wiki = str(plan.get("wikipedia") or "").strip()
+        from .verified_facts import _bank_rows, is_verified_channel
+
+        if is_verified_channel(channel):
+            # The script came from one article; its photo is the right one.
+            wiki = _bank_rows(channel).get(lesson.topic_key, {}).get("source_title") or wiki
+        try:
+            if wiki and real_photo(wiki, run_dir):
+                photo = run_dir / "article_photo.jpg"
+                print(f"[thumbnail] real photo of {wiki}")
+        except Exception as exc:
+            print(f"[thumbnail] no photo of {wiki}, using the scene picture: {exc}")
+        if not photo or not Path(photo).is_file():
+            return None
+        extra = {}
+        if style == "ocean":
+            # Abyssoryn's two styles: Ocean Giants for animals, Expedition Dossier
+            # for places, expeditions and wrecks (ocean_thumbnail.py).
+            from .ocean_thumbnail import compose_ocean_thumbnail as compose
+
+            extra["kind"] = "dossier" if str(plan.get("kind") or "").lower() == "dossier" else "giants"
+        elif style == "space":
+            from .space_thumbnail import compose_space_thumbnail as compose
+        else:
+            from .earth_thumbnail import compose_earth_thumbnail as compose
+        return compose(headline, Path(photo), run_dir / "thumbnail.jpg", channel, **extra,
+                       scene=scene,
+                       vertical=content_type == "short")
     except Exception as exc:
-        print(f"[style] check skipped ({exc})")
-        return ""
-    if result is None or result["ok"]:
-        return ""  # no examples for this channel, or it matches them
-    return (f"thumbnail does not look like the channel's examples yet (style {result['score']}: "
-            + "; ".join(result["issues"]) + ")")
+        print(f"[thumbnail] {style} layout skipped: {exc}")
+        return None
 
 
 def _real_subject_thumbnail(lesson, channel, run_dir: Path, content_type: str) -> Path | None:
@@ -229,6 +274,8 @@ def _real_subject_thumbnail(lesson, channel, run_dir: Path, content_type: str) -
 
         if channel is None or not is_verified_channel(channel) or manual_thumbnail_for(lesson):
             return None
+        if getattr(channel, "thumbnail_style", ""):
+            return None  # a space or prehistory card instead (_topic_thumbnail)
         subject = _bank_rows(channel).get(lesson.topic_key, {}).get("source_title")
         if not subject:
             return None
@@ -239,6 +286,21 @@ def _real_subject_thumbnail(lesson, channel, run_dir: Path, content_type: str) -
             print(f"[thumbnail] no free photo of {subject}; plain title card")
             return compose_thumbnail(lesson, None, run_dir / "thumbnail.jpg", channel, content_type)
         print(f"[thumbnail] real photo of {subject}. {found[1]}")
+        from .thumbnails import kids_bot_style
+
+        if kids_bot_style(channel):
+            # The kids/stories bot's layouts (crime case file, history poster)
+            # take the photo themselves, not this bot's true-story card.
+            return compose_thumbnail(lesson, found[0], run_dir / "thumbnail.jpg", channel, content_type)
+        try:
+            from .story_thumbnail import compose_story_thumbnail
+
+            # The uncropped photo real_photo saved: the story card places it itself.
+            return compose_story_thumbnail(subject, lesson.title, run_dir / "article_photo.jpg",
+                                           run_dir / "thumbnail.jpg", channel,
+                                           vertical=content_type == "short")
+        except Exception as exc:
+            print(f"[thumbnail] story layout failed, using the plain one: {exc}")
         return compose_thumbnail(lesson, found[0], run_dir / "thumbnail.jpg", channel, content_type)
     except Exception as exc:
         print(f"[thumbnail] real photo skipped: {exc}")
@@ -256,8 +318,9 @@ def _connected(channel) -> bool:
 _END_CALL = {
     "en": "If you enjoyed this, hit like, share it with a friend, subscribe for more, "
           "and tell us in the comments what you think.",
-    "sleep": "If this story helped you rest, like it, share it with someone who needs sleep, "
-             "subscribe, and tell us in the comments which story you want next. Sleep well.",
+    "sleep": "If this story helped you rest, like it, share it with someone who needs sleep, subscribe, "
+             "and tell us in the comments "
+             "which story you want next. Sleep well.",
 }
 _END_CALL_UR = (
     "Video achi lagi ho to like karein, share karein, channel subscribe karein, aur comment mein apni raye zaroor batayein.",
@@ -289,16 +352,25 @@ def _with_end_call(lesson: Lesson, channel) -> Lesson:
     return dataclasses.replace(lesson, scenes=scenes)
 
 
+class QualityFailed(RuntimeError):
+    """The finished video failed its checks; it is kept as quality_failed."""
+
+    def __init__(self, message: str, job_id: str, run_dir: Path):
+        super().__init__(message)
+        self.job_id, self.run_dir = job_id, Path(run_dir)
+
+
 EARLY_CALL = "If stories like this move you, subscribe so you never miss one."
 
 
 def _with_early_call(lesson: Lesson, channel) -> Lesson:
     """A short subscribe line at the end of scene 2, about 10-15 seconds in, for a
-    channel with `early_subscribe_call` (World Valor, 2026-12-02). Scene 1, the
-    hook, is left alone; never on made-for-kids channels."""
+    channel with `early_subscribe_call` (the kids/stories bot's World Valor).
+    Scene 1, the hook, is left alone; never on made-for-kids channels."""
     import dataclasses
 
-    if not getattr(channel, "early_subscribe_call", False) or getattr(channel, "made_for_kids", False)             or len(lesson.scenes) < 3:
+    if (not getattr(channel, "early_subscribe_call", False) or getattr(channel, "made_for_kids", False)
+            or len(lesson.scenes) < 3):
         return lesson
     second = lesson.scenes[1]
     if EARLY_CALL in second.line:
@@ -310,6 +382,85 @@ def _with_early_call(lesson: Lesson, channel) -> Lesson:
 
 
 def run_pipeline(
+    lesson: Lesson, upload: bool = False, channel=None, content_type: str = "short",
+    queue: bool | None = None, resume_run_dir: Path | None = None,
+    is_daily: bool = False, second_chance: bool = True,
+) -> RenderedAssets:
+    """Make (and upload) one video. A video that fails its checks is not just
+    set aside: it is fixed once, the way its failure calls for (_remake_plan),
+    and the fixed copy goes through every check again. The failed copy stays in
+    the library as quality_failed, noting the copy that replaced it."""
+    try:
+        return _run_pipeline_once(lesson, upload, channel, content_type, queue, resume_run_dir, is_daily)
+    except QualityFailed as failed:
+        if not second_chance:
+            raise
+        try:
+            plan = _remake_plan(failed.run_dir, lesson, channel, content_type)
+        except Exception as exc:
+            print(f"[qa] could not plan a fix: {exc}")
+            plan = None
+        if plan is None:
+            raise
+        new_lesson, resume, how = plan
+        print(f"[qa] {failed.job_id} failed its checks; {how} and checking it again")
+        assets = run_pipeline(new_lesson, upload=upload, channel=channel, content_type=content_type,
+                              queue=queue, resume_run_dir=resume, is_daily=is_daily, second_chance=False)
+        try:
+            import sqlite3
+
+            with sqlite3.connect(settings.db_path, timeout=30) as conn:
+                conn.execute("UPDATE videos SET error = COALESCE(error, '') || ? WHERE job_id = ? "
+                             "AND status = 'quality_failed'",
+                             (f" | Fixed automatically ({how}): new copy {assets.job_id}", failed.job_id))
+        except Exception:
+            pass
+        return assets
+
+
+def _remake_plan(run_dir: Path, lesson: Lesson, channel, content_type: str):
+    """(lesson, resume_run_dir or None, what was done) for the second try, or None.
+
+    - only the render failed: the same script is rendered again;
+    - the map channel: its map script is written again from its source;
+    - anything else (script, facts, subtitles, title): a new script on the same
+      subject, told exactly which checks failed.
+    Footage problems never get here: the re-edit inside the run fixes those."""
+    try:
+        report = json.loads((Path(run_dir) / "qa_report.json").read_text(encoding="utf-8"))
+    except Exception:
+        report = {}
+    issues = [i for i in report.get("issues", []) if i.get("severity") in ("critical", "major")]
+    critical = {i.get("check") for i in issues if i.get("severity") == "critical"}
+    notes = "; ".join(f"[{i.get('severity')}] {i.get('message', '')} {i.get('fix', '')}".strip()
+                      for i in issues)[:1500] or "the video did not pass its quality checks"
+    run_dir = Path(run_dir)
+    if critical and critical <= {"render"}:
+        for leftover in run_dir.glob("*.mp4"):
+            leftover.unlink(missing_ok=True)
+        return lesson, run_dir, "rendered the same script again"
+    from .map_video import is_map_channel
+
+    if channel is not None and is_map_channel(channel):
+        (run_dir / "qa_notes.txt").write_text(notes, encoding="utf-8")
+        for name in ("story.json", "voice.wav", "map_silent.mp4", "video.mp4", "props.json", "props_clean.json"):
+            (run_dir / name).unlink(missing_ok=True)
+        for leftover in run_dir.glob("line_*.mp3"):
+            leftover.unlink(missing_ok=True)
+        return lesson, run_dir, "wrote the map script again from its source"
+    if channel is None or getattr(channel, "builtin", False):
+        return None
+    from .genre_topics import generate_from_prompt
+    from .lessons import load_lesson_for
+
+    prompt = (f"{lesson.title}\n\nThe last script on this subject failed the video checks: {notes}\n"
+              "Write it again on the same subject, with a new title, and fix every problem listed.")
+    key = generate_from_prompt(channel, prompt, scenes=max(8, len(lesson.scenes) or 12),
+                               long_form=content_type == "long")
+    return load_lesson_for(channel, key), None, "wrote the script again"
+
+
+def _run_pipeline_once(
     lesson: Lesson, upload: bool = False, channel=None, content_type: str = "short",
     queue: bool | None = None, resume_run_dir: Path | None = None,
     is_daily: bool = False,
@@ -348,76 +499,71 @@ def run_pipeline(
             article = source_url(channel, lesson.topic_key)
             write_subject(run_dir, unquote(article.rsplit("/", 1)[-1]).replace("_", " ") if article else "")
 
-    scene_audio_paths = []
-    scene_marks: list = []
-    for index, scene in enumerate(lesson.scenes, start=1):
-        out = run_dir / f"voice_scene_{index:02}.mp3"
-        completed_clip = run_dir / f"scene_{index:02}.mp4"
-        if out.exists() and completed_clip.exists() and completed_clip.stat().st_size > 100_000:
-            path, marks = out, None
-        elif settings.enable_karaoke_captions:
-            path, marks = generate_voice_with_marks(scene.speech or scene.line, out, voice=voice, **prosody)
-            if scene.speech and scene.speech != scene.line:
-                # The voice read Urdu script; the caption shows Roman Urdu.
-                marks = display_marks(marks, scene.line)
-        else:
-            path, marks = generate_voice(scene.speech or scene.line, out, voice=voice, **prosody), None
-        scene_audio_paths.append(path)
-        scene_marks.append(marks)
-    full_voice = run_dir / "voice.mp3"
-    audio_path = full_voice if full_voice.exists() and full_voice.stat().st_size > 10_000 else generate_voice(lesson.spoken_narration, full_voice, voice=voice, **prosody)
-    from .anchor_lipsync import finish_anchor_job, start_anchor_job
+    from .map_video import build_for_pipeline, is_map_channel
 
-    # Kaggle lip-syncs the anchor while the video renders.
-    anchor_job = start_anchor_job(channel, run_dir, scene_audio_paths, content_type)
+    map_channel = is_map_channel(channel)
+    if map_channel:
+        # The map channel (map_video.py): its own script, map animation, voice
+        # and music; everything after this (thumbnail, SEO, QA, upload) is shared.
+        # A long video is an 8-10 minute 16:9 documentary in chapters (MapStoryWide).
+        lesson, video_path, audio_path, scene_audio_paths = build_for_pipeline(
+            lesson, channel, run_dir, content_type=content_type)
+    else:
+        scene_audio_paths = []
+        scene_marks: list = []
+        for index, scene in enumerate(lesson.scenes, start=1):
+            out = run_dir / f"voice_scene_{index:02}.mp3"
+            completed_clip = run_dir / f"scene_{index:02}.mp4"
+            if out.exists() and completed_clip.exists() and completed_clip.stat().st_size > 100_000:
+                path, marks = out, None
+            elif settings.enable_karaoke_captions:
+                path, marks = generate_voice_with_marks(scene.speech or scene.line, out, voice=voice, **prosody)
+                if scene.speech and scene.speech != scene.line:
+                    # The voice read Urdu script; the caption shows Roman Urdu.
+                    marks = display_marks(marks, scene.line)
+            else:
+                path, marks = generate_voice(scene.speech or scene.line, out, voice=voice, **prosody), None
+            scene_audio_paths.append(path)
+            scene_marks.append(marks)
+        full_voice = run_dir / "voice.mp3"
+        audio_path = full_voice if full_voice.exists() and full_voice.stat().st_size > 10_000 else generate_voice(lesson.spoken_narration, full_voice, voice=voice, **prosody)
+        # A channel with anchor_lipsync (and Kaggle keys): Kaggle lip-syncs the
+        # news anchor while the video renders (anchor_lipsync.py). None otherwise.
+        from .anchor_lipsync import finish_anchor_job, start_anchor_job
 
-    def finish_video(anchor) -> tuple[Path, dict]:
-        """Join the scenes and put every whole-video overlay on. Run again after
-        a QA re-edit, so a remade scene gets the overlays too (prompt 2)."""
-        made = render_video(
+        anchor_job = start_anchor_job(channel, run_dir, scene_audio_paths, content_type)
+        video_path = render_video(
             lesson, audio_path, run_dir / "video.mp4", run_dir,
             scene_audio_paths=scene_audio_paths, channel=channel,
             scene_marks=scene_marks, content_type=content_type,
         )
-        if anchor:
+        if anchor_job:
             try:
-                made = finish_anchor_job(anchor, made, run_dir, lesson, scene_audio_paths)
+                video_path = finish_anchor_job(anchor_job, video_path, run_dir, lesson, scene_audio_paths)
             except Exception as exc:
                 print(f"[anchor] left out of this video: {exc}")
         from .presenter import add_presenter, presenter_enabled
 
         if presenter_enabled(channel):
             try:
-                made = add_presenter(made, run_dir, channel, content_type)
+                video_path = add_presenter(video_path, run_dir, channel, content_type)
             except Exception as exc:
                 print(f"[presenter] left out of this video: {exc}")
-        if content_type != "long":
-            # The last seconds of every Short: LIKE / SHARE / SUBSCRIBE / COMMENT
-            # buttons on screen (the owner's request, 2026-11-12). A long video gets
-            # them on its end screen.
-            from .video import add_cta_overlay
+        if content_type == "long":
+            from .end_screen import add_end_screen
 
-            try:
-                made = add_cta_overlay(made, run_dir, kids=bool(getattr(channel, "made_for_kids", False)))
-            except Exception as exc:
-                print(f"[video] like/share/subscribe buttons left out: {exc}")
-        # No "WATCH NEXT / SUBSCRIBE" end screen any more (the owner's decision,
-        # 2026-11-13): its empty boxes waited for Studio end-screen elements that
-        # were never placed. A long video now ends like a Short, with the narrator's
-        # like / share / subscribe / comment line (_with_end_call).
+            # Before the music, so the music plays under the outro too.
+            video_path = add_end_screen(video_path, run_dir, channel)
         # Hits, whooshes and an ambient bed from the real scene times
-        # (sound_design.py, copied from the Chronovanta bot); the music goes on
-        # top and ducks under the voice.
+        # (sound_design.py); the music goes on top and ducks under the voice.
         from .sound_design import add_sound_design
 
-        made = add_sound_design(made, run_dir, channel)
-        made = add_background_music(
-            made, run_dir, seed_text=lesson.topic_key, channel=channel, lesson=lesson,
+        video_path = add_sound_design(video_path, run_dir, channel)
+        video_path = add_background_music(
+            video_path, run_dir, seed_text=lesson.topic_key, channel=channel, lesson=lesson,
         )
-        validate_rendered_video(made, content_type=content_type)
-        return made, inspect_video(made, content_type)
-
-    video_path, quality_report = finish_video(anchor_job)
+    validate_rendered_video(video_path, content_type=content_type)
+    quality_report = inspect_video(video_path, content_type)
     subtitle_path = generate_subtitles(audio_path, run_dir / "subtitles.srt", lesson.narration)
     first_stem = Path(lesson.scenes[0].image).stem
     generated_first_scene = [
@@ -437,85 +583,121 @@ def run_pipeline(
         except Exception as exc:
             print(f"[thumbnail] no scene image available as fallback: {exc}")
             thumbnail_source = None
-    thumbnail_path = _real_subject_thumbnail(lesson, channel, run_dir, content_type) or create_thumbnail(
-        lesson, thumbnail_source, run_dir / "thumbnail.jpg", channel, content_type,
+    thumbnail_path = (
+        _real_subject_thumbnail(lesson, channel, run_dir, content_type)
+        or _topic_thumbnail(lesson, channel, run_dir, thumbnail_source, content_type)
+        or create_thumbnail(lesson, thumbnail_source, run_dir / "thumbnail.jpg", channel, content_type)
     )
-    # Size, the 2 MB limit, not blank or black (thumbnail_check.py); remade once.
+    # Check the thumbnail now (remaking it once if it fails); a video whose
+    # thumbnail is still not good enough is kept back from upload below.
     from .thumbnail_check import ThumbnailNotReady, ensure_ready, thumbnail_required
 
-    thumbnail_problem = ""
-    if thumbnail_required():
-        try:
-            thumbnail_path = ensure_ready(thumbnail_path, regenerate=lambda: create_thumbnail(
-                lesson, thumbnail_source, run_dir / "thumbnail_remade.jpg", channel, content_type))
-        except ThumbnailNotReady as exc:
-            thumbnail_problem = str(exc)
-            print(f"[thumbnail] not ready, the video waits: {exc}")
-    if not thumbnail_problem:
-        thumbnail_path = style_matched(thumbnail_path, lambda name: create_thumbnail(
-            lesson, thumbnail_source, run_dir / name, channel, content_type), run_dir, channel)
-        # Approved only when it looks like the channel's examples (owner's rule):
-        # otherwise the video waits and the retry queue draws it again.
-        thumbnail_problem = style_problem(thumbnail_path, channel)
-        if thumbnail_problem:
-            print(f"[style] the video waits: {thumbnail_problem}")
-    from . import video_qa
-
-    def checked_metadata() -> dict:
-        built = build_metadata(lesson, channel, content_type=content_type,
-                               timings=video_qa.load_timings(run_dir))
-        _append_image_credits(built, run_dir)
-        if channel is not None:
-            from .verified_facts import source_url
-
-            source = source_url(channel, lesson.topic_key)
-            if source:
-                built["description"] = f"{built['description']}\n\nSource: Wikipedia — {source}"
-        return built
-
-    def gate() -> dict:
-        # Video QA gate (growth prompt 1, 2026-12-02): script, facts, storyboard,
-        # render, subtitles and metadata. Blocked = never published anywhere and
-        # never approvable; review items still go up, with a Telegram warning
-        # (the owner's choice). A gate that crashes is a review item, never a pass.
-        try:
-            return video_qa.run_gate(lesson, channel, content_type, run_dir, video_path, metadata,
-                                     quality_report, subtitle_path)
-        except Exception as exc:
-            return video_qa.crash_report(exc, lesson)
-
-    metadata = checked_metadata()
-    qa_report = gate()
-    print(f"[qa] {video_qa.summary(qa_report)}")
-    # Re-edit instead of discarding (growth prompt 2): blocked ONLY by footage
-    # that does not match its narration, the flagged scenes are remade with a
-    # picture from their own line, the video is joined and finished again, and
-    # checked again. At most 2 re-edits. Not with the Kaggle anchor (its clips
-    # are laid over this exact render).
-    while qa_report["verdict"] == "blocked" and not anchor_job:
-        remade = video_qa.prepare_reedit(run_dir, qa_report)
-        if not remade:
-            break
-        print(f"[qa] re-edit: scenes {remade} get pictures made from their own lines")
-        try:
-            video_path, quality_report = finish_video(None)
-        except Exception as exc:
-            print(f"[qa] re-edit failed ({exc}); the video stays blocked")
-            break
-        metadata = checked_metadata()
-        qa_report = gate()
-        print(f"[qa] after re-edit: {video_qa.summary(qa_report)}")
+    thumbnail_problem = None
     try:
-        # The queued uploader uploads exactly this checked metadata.
-        video_qa.write_files(run_dir, metadata, qa_report)
-    except Exception as exc:
-        print(f"[qa] report not written ({exc})")
-    if qa_report["verdict"] == "blocked":
-        quality_report = {**quality_report, "passed": False,
-                          "issues": [*quality_report["issues"], video_qa.summary(qa_report)]}
-    quality_report["qa_verdict"] = qa_report["verdict"]
+        thumbnail_path = ensure_ready(
+            thumbnail_path,
+            regenerate=lambda: create_thumbnail(
+                lesson, thumbnail_source, run_dir / "thumbnail_remade.jpg", channel, content_type,
+            ),
+            channel=channel,
+        )
+    except ThumbnailNotReady as exc:
+        thumbnail_problem = str(exc)
+        print(f"[thumbnail] not ready: {thumbnail_problem}")
+    ab_variant = None
+    if content_type == "long" and thumbnail_problem is None:
+        # A second card for the thumbnail A/B test (ab_thumbnails.py); never blocks the video.
+        try:
+            from .ab_thumbnails import prepare_variant
 
-    approval_required = upload and quality_report["passed"] and not is_daily and approval_mode_enabled(channel_id)
+            ab_variant = prepare_variant(lesson, channel, run_dir, thumbnail_path, content_type="long")
+        except Exception as exc:
+            print(f"[ab] no B thumbnail: {exc}")
+    metadata = build_metadata(lesson, channel, content_type=content_type, run_dir=run_dir)
+    _append_image_credits(metadata, run_dir)
+    from .end_screen import watch_next_block
+
+    footer = str(getattr(channel, "description_footer", "") or "").strip()
+    metadata["description"] = (str(metadata.get("description") or "") + watch_next_block(channel)
+                               + (f"\n\n{footer}" if footer else ""))[:5000]
+    if channel is not None:
+        from .verified_facts import source_url
+
+        source = source_url(channel, lesson.topic_key)
+        if source:
+            metadata["description"] = f"{metadata['description']}\n\nSource: Wikipedia — {source}"
+
+    # Video QA (video_qa.py): every check on the finished video. A critical
+    # failure blocks publishing; an uncertain claim waits for a person.
+    from .video import _audio_duration
+    from .video_qa import run_qa, save as save_qa, summary_line
+
+    try:
+        narration_seconds = sum(_audio_duration(p) for p in scene_audio_paths) or _audio_duration(audio_path)
+    except Exception:
+        narration_seconds = None
+    qa = run_qa(lesson, channel, content_type, video_path, run_dir, metadata, subtitle_path, narration_seconds)
+    qa_id = save_qa(qa, job_id)
+    # Re-edit instead of giving up: when only the footage failed, those scenes
+    # are made again with their own picture and the video is checked again
+    # (at most video_qa.REEDIT_LIMIT times). Voice and the other scenes are kept.
+    if qa.verdict == "blocked" and not map_channel:
+        from .video_qa import REEDIT_LIMIT, reedit_plan
+
+        scenes = reedit_plan(qa)
+        state_file = run_dir / "reedit.json"
+        try:
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+        except Exception:
+            state = {"attempts": 0, "no_stock": []}
+        if scenes and state["attempts"] < REEDIT_LIMIT:
+            stems = [f"scene_{n:02}" for n in scenes]
+            state["attempts"] += 1
+            state["no_stock"] = sorted(set(state["no_stock"]) | set(stems))
+            state_file.write_text(json.dumps(state), encoding="utf-8")
+            (run_dir / "no_stock_scenes.json").write_text(json.dumps(state["no_stock"]), encoding="utf-8")
+            for stem in stems:
+                for leftover in [run_dir / f"{stem}.mp4", run_dir / "motion" / f"{stem}.done",
+                                 *run_dir.glob(f"clip_{stem}*")]:
+                    leftover.unlink(missing_ok=True)
+            print(f"[qa] re-edit {state['attempts']}/{REEDIT_LIMIT}: scenes {', '.join(map(str, scenes))} "
+                  "get their own pictures instead of unrelated footage")
+            return _run_pipeline_once(lesson, upload=upload, channel=channel, content_type=content_type,
+                                      queue=queue, resume_run_dir=run_dir, is_daily=is_daily)
+    if qa.verdict == "blocked":
+        quality_report = {**quality_report, "passed": False,
+                          "issues": [*quality_report.get("issues", []), summary_line(qa)]}
+
+    try:
+        from .learning import record_visuals
+
+        record_visuals(run_dir, job_id, channel_id)
+    except Exception as exc:
+        print(f"[learning] visuals not recorded: {exc}")
+    # YouTube Partner Program check (policy_check.py): templated or misleading
+    # videos are what gets a channel refused, so the serious cases wait for a person.
+    policy_hold = False
+    if channel is not None:
+        try:
+            from .policy_check import check_video
+
+            policy = check_video(lesson, channel, content_type, run_dir=run_dir, metadata=metadata,
+                                 thumbnail_path=thumbnail_path, narration_seconds=narration_seconds, job_id=job_id)
+            metadata["contains_synthetic_media"] = policy["contains_synthetic_media"]
+            serious = [r for r in policy["reasons"] if r["level"] == "block"
+                       or r["code"] in ("fiction_as_fact", "misleading_title", "similar_script")]
+            print(f"[policy] {policy['verdict']}: "
+                  + "; ".join(r["text"] for r in policy["reasons"] if r["level"] != "note")[:300])
+            if policy["verdict"] == "block":
+                quality_report = {**quality_report, "passed": False, "issues": [
+                    *quality_report.get("issues", []),
+                    "Policy: " + "; ".join(r["text"] for r in policy["reasons"] if r["level"] == "block")]}
+            policy_hold = bool(serious) and policy["verdict"] != "block"
+        except Exception as exc:
+            print(f"[policy] check skipped: {exc}")
+
+    approval_required = upload and quality_report["passed"] and (
+        qa.verdict == "review" or policy_hold or (not is_daily and approval_mode_enabled(channel_id)))
     # There is no timed upload queue: a rendered video uploads straight away,
     # limited only by this channel's own daily budget. YouTube then keeps it
     # private until its scheduled publish time. The `queue` argument is kept so
@@ -546,6 +728,11 @@ def run_pipeline(
             status = "daily_upload_pending" if is_daily else "rendered"
             error = (f"{getattr(channel, 'name', channel_id)} is not connected to YouTube. "
                      f"Connect it in the dashboard, then this video uploads by itself.")
+    elif upload and quality_report["passed"] and not approval_required \
+            and thumbnail_problem and thumbnail_required():
+        status = "daily_upload_pending" if is_daily else "rendered"
+        error = (f"Held: thumbnail not ready ({thumbnail_problem}). Press 'Remake thumbnail' "
+                 f"on the dashboard; the video uploads once its thumbnail passes the check.")
     elif upload and quality_report["passed"] and not approval_required:
         backoff = active_upload_backoff(channel_id)
         if backoff:
@@ -555,34 +742,29 @@ def run_pipeline(
                 status = "daily_upload_pending"
         else:
             try:
-                from .youtube_upload import DuplicateTitle, ThumbnailUploadError, upload_video
+                from .youtube_upload import ThumbnailUploadError, upload_video
                 from .schedule import next_publish_at
                 from .pending_uploads import (
                     _UPLOAD_GATE, daily_upload_cap_reached, upload_limit_for_channel, find_uploaded_duplicate,
                     disable_thumbnail_upload, thumbnail_permission_denied, thumbnail_upload_allowed,
-                    thumbnail_wait_reason,
                 )
 
                 with _UPLOAD_GATE:
                     duplicate = find_uploaded_duplicate(
                         channel_id, lesson.topic_key, content_type, Path(video_path),
                     )
+                    if not duplicate:
+                        from .youtube_upload import find_youtube_title_duplicate
+
+                        on_channel = find_youtube_title_duplicate(channel, str(metadata["title"]))
+                        if on_channel:
+                            duplicate = (0, on_channel, "same title already on the YouTube channel")
                     if duplicate:
                         status = "duplicate_blocked"
                         error = (
                             f"Duplicate upload blocked ({duplicate[2]}); "
                             f"existing video #{duplicate[0]}: {duplicate[1]}"
                         )
-                    elif thumbnail_problem:
-                        # Never uploaded without a good thumbnail; the retry
-                        # queue checks it again.
-                        status = "daily_upload_pending"
-                        error = f"Thumbnail not ready: {thumbnail_problem}"
-                    elif thumbnail_wait_reason(channel_id):
-                        # Uploaded later, when a thumbnail can be set with it.
-                        status = "daily_upload_pending"
-                        error = ("Waiting so the video never goes public without its thumbnail: "
-                                 + thumbnail_wait_reason(channel_id))
                     elif daily_upload_cap_reached(channel_id, account_id):
                         # This channel already used its own daily budget. The
                         # video waits as pending and the worker uploads it as
@@ -600,25 +782,53 @@ def run_pipeline(
                         video_url = upload_video(
                             video_path, thumbnail_path, metadata, channel=channel,
                             publish_at=publish_at,
-                            upload_thumbnail=thumbnail_upload_allowed(channel_id),
+                            # Tried even on a channel marked as unable: one refused
+                            # call costs little, and once the owner verifies the
+                            # channel the first success turns thumbnails back on
+                            # without anyone editing the saved state.
+                            # With REQUIRE_THUMBNAIL the video waits instead: an
+                            # upload that cannot get its thumbnail is not made.
+                            upload_thumbnail=(thumbnail_upload_allowed(channel_id)
+                                              if thumbnail_required() else True),
                         )
                         status = "scheduled" if publish_at else "uploaded"
-            except DuplicateTitle as exc:
-                from .schedule import cancel_publish_at
+                        if content_type == "long" and video_url and "v=" in video_url:
+                            try:
+                                from .ab_thumbnails import start as ab_start
 
-                cancel_publish_at(reservation_key)
-                status, error, publish_at = "duplicate_blocked", str(exc), None
-                print(f"[youtube] {exc}")
+                                print("[ab]", ab_start(video_url.split("v=", 1)[1].split("&", 1)[0], channel_id,
+                                                       thumbnail_path, ab_variant, account_id))
+                            except Exception as exc:
+                                print(f"[ab] test not started: {exc}")
+                        if not thumbnail_upload_allowed(channel_id):
+                            from .pending_uploads import enable_thumbnail_upload
+
+                            enable_thumbnail_upload(channel_id)
+                            print(f"[thumbnail] {channel_id}: thumbnails work again; switched back on")
             except ThumbnailUploadError as exc:
                 video_url = exc.video_url
                 error = str(exc)
-                # Held private until the thumbnail is set (youtube_upload), so a
-                # video never goes public without it (owner's rule, 2026-11-04).
-                status = "thumbnail_pending"
-                if thumbnail_permission_denied(error):
+                if thumbnail_permission_denied(error) and thumbnail_required():
                     disable_thumbnail_upload(channel_id)
+                    status = "thumbnail_pending"
+                    error = ("Video is on YouTube but kept PRIVATE: this channel cannot set custom "
+                             "thumbnails yet. Verify it at youtube.com/verify, then press 'Thumbnails "
+                             "Are Verified'. " + error)
+                elif thumbnail_permission_denied(error):
+                    disable_thumbnail_upload(channel_id)
+                    status = "scheduled" if publish_at else "uploaded"
+                    error = "Video uploaded; custom thumbnail skipped because this channel does not have thumbnail permission."
                 else:
+                    status = "thumbnail_pending"
                     apply_upload_error_backoff(channel_id, error)
+            except ThumbnailNotReady as exc:
+                # Nothing reached YouTube: wait, without pausing the channel's other uploads.
+                from .schedule import cancel_publish_at
+
+                cancel_publish_at(reservation_key)
+                status = "daily_upload_pending" if is_daily else "rendered"
+                error = f"Held: {exc}"
+                publish_at = None
             except Exception as exc:
                 from .schedule import cancel_publish_at
 
@@ -655,23 +865,6 @@ def run_pipeline(
         account=account_id,
         )
 
-    try:
-        video_qa.save_report(video_db_id, job_id, channel_id, qa_report)
-    except Exception as exc:
-        print(f"[qa] report not saved in the database ({exc})")
-
-    if upload:
-        # Phone alert: up (with its link), waiting for approval (with buttons),
-        # blocked or failed (src/telegram_bot.py). Never stops a video.
-        try:
-            from .telegram_bot import video_event
-
-            video_event(video_db_id, channel_id, str(metadata["title"]), status, video_url, error,
-                        publish_at.isoformat() if publish_at else None,
-                        qa_note=video_qa.warning_text(qa_report))
-        except Exception as exc:
-            print(f"[telegram] skipped ({exc})")
-
     # Cross-platform publishing is independent from YouTube. A social failure
     # is recorded per platform and never marks a valid rendered video failed.
     facebook_video = facebook_title = None
@@ -685,6 +878,19 @@ def run_pipeline(
                 print(f"[social] {target} copy for Facebook: {facebook_title}")
         except Exception as exc:
             print(f"[social] second-language copy failed ({exc}); Facebook gets the original")
+    try:
+        from .video_qa import link_video
+
+        link_video(qa_id, int(video_db_id))
+    except Exception as exc:
+        print(f"[qa] report not linked to the video: {exc}")
+    try:
+        from .notifier import video_event
+
+        video_event(getattr(channel, "name", channel_id), str(metadata["title"]), status, video_url,
+                    qa=qa, qa_id=qa_id)
+    except Exception as exc:
+        print(f"[notify] skipped: {exc}")
     # Cross-posting follows the same rule as YouTube: a build-only run, a video
     # held for approval, or one that failed its checks is never posted anywhere.
     if upload and quality_report["passed"] and not approval_required \
@@ -719,9 +925,10 @@ def run_pipeline(
             shutil.rmtree(Path(facebook_video).parent, ignore_errors=True)
 
     if status == "quality_failed":
-        raise RuntimeError(
+        raise QualityFailed(
             f"Quality check failed for {job_id}: {error}. "
-            "The video was kept for review and was not added to the upload queue."
+            "The video was kept for review and was not added to the upload queue.",
+            job_id, run_dir,
         )
 
     return RenderedAssets(
