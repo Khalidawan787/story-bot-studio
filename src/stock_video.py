@@ -48,12 +48,9 @@ def stock_video_wanted(channel=None) -> bool:
         return False
     if getattr(channel, "visuals", "") == "stock" or channel_id in settings.stock_video_channels:
         return True
-    # A cartoon channel draws its own doodle scenes and animates them in layers
-    # (animate.py). With STOCK_VIDEO_CHANNELS=all it got real stock footage
-    # instead (a woman on a phone in a Pondermals crab Short), and the 2.5D
-    # animation never ran. Only naming the channel explicitly brings footage back.
-    if getattr(channel, "visuals", "") == "cartoon":
-        return False
+    # (The master bot turns stock off on "cartoon" channels here; not in Story Bot
+    # Studio: SnuggleMoon is "cartoon" but keeps its calm night-sky stock clips,
+    # the owner's decision of 2026-11-02.)
     kids = channel_id == "kids" or bool(getattr(channel, "made_for_kids", False))
     return "all" in settings.stock_video_channels and not kids
 

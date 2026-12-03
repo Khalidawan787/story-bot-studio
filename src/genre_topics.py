@@ -345,6 +345,19 @@ def title_clash(channel: Channel, title: str, extra_titles=()) -> str | None:
     return None
 
 
+def _audit_note(channel) -> str:
+    """The SEO Expert's newest audit for the script writer (not news: see trending.py)."""
+    if str(getattr(channel, "genre", "")).lower() == "trending":
+        return ""
+    try:
+        from .ai_studio import audit_brief
+
+        return audit_brief(channel)
+    except Exception as exc:
+        print(f"[seo] audit note skipped ({exc})")
+        return ""
+
+
 def already_exist_note(titles: list[str]) -> str:
     """Prompt text that names the stories a rewrite must stay away from."""
     if not titles:
@@ -448,7 +461,7 @@ def _generate_one(channel: Channel, avoid_titles: list[str], scenes: int = SHORT
     clashes: list[str] = []
     own_title_note = ""
     for _try in range(_FRESH_TRIES):
-        raw = _script_json(prompt + already_exist_note(clashes) + own_title_note)
+        raw = _script_json(prompt + _audit_note(channel) + already_exist_note(clashes) + own_title_note)
         clash = title_clash(channel, str(raw.get("title") or ""), avoid_titles)
         if not clash and inspiration and not inspiration.get("own"):
             from .competitors import too_similar
@@ -850,6 +863,7 @@ def _draft_script(channel: Channel, user_prompt: str, scenes: int, long_form: bo
         f"of that scene (scene only, no art-style words)."
         + script_rules(channel)
         + already_exist_note(avoid)
+        + _audit_note(channel)
     )
     if is_urdu(channel):
         prompt = prompt.replace(

@@ -696,8 +696,12 @@ def _run_pipeline_once(
         except Exception as exc:
             print(f"[policy] check skipped: {exc}")
 
+    # A QA "review" item does not hold the video: it goes up and the owner is told
+    # (Story Bot Studio, the owner's decision 2026-12-02). Policy holds stay.
+    if qa.verdict == "review":
+        print("[qa] review items: the video still goes up (owner's rule); see the QA report")
     approval_required = upload and quality_report["passed"] and (
-        qa.verdict == "review" or policy_hold or (not is_daily and approval_mode_enabled(channel_id)))
+        policy_hold or (not is_daily and approval_mode_enabled(channel_id)))
     # There is no timed upload queue: a rendered video uploads straight away,
     # limited only by this channel's own daily budget. YouTube then keeps it
     # private until its scheduled publish time. The `queue` argument is kept so

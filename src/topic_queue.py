@@ -203,8 +203,17 @@ def _repo() -> str:
 
 
 def _gh(args: list[str], stdin: str | None = None) -> str:
+    # Story Bot Studio: gh on this PC is also signed in to another bot's account,
+    # so every call goes as this bot's own account, Khalidawan787 (CLAUDE.md).
+    import os
+
+    env = dict(os.environ)
+    token = subprocess.run(["gh", "auth", "token", "--user", "Khalidawan787"], capture_output=True,
+                           text=True, timeout=30).stdout.strip()
+    if token:
+        env["GH_TOKEN"] = token
     out = subprocess.run(["gh", *args], cwd=settings.root, input=stdin, capture_output=True,
-                         text=True, encoding="utf-8", timeout=60)
+                         text=True, encoding="utf-8", timeout=60, env=env)
     if out.returncode != 0:
         raise RuntimeError((out.stderr or out.stdout).strip()[:300])
     return out.stdout

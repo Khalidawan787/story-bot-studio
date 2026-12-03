@@ -614,6 +614,13 @@ def _prompt(channel: Channel, article: Article, scenes: int, long_form: bool, fe
                  "may only use names and numbers from the SOURCE). Then tell the story in order and "
                  "give the answer in the last scenes.")
     speech = '"speech": str, ' if is_urdu(channel) else ""
+    try:
+        # The SEO Expert's audit: wording, title and opening only; facts stay the SOURCE's.
+        from .ai_studio import audit_brief
+
+        shape += audit_brief(channel, facts_only=True)
+    except Exception:
+        pass
     return (
         f"You write true stories for the video channel '{channel.name}'. Tone: {tone}.\n"
         f"{shape}\n"

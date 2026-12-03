@@ -53,7 +53,18 @@ def enabled() -> bool:
     return os.getenv("ENABLE_SOUND_DESIGN", "true").strip().lower() not in ("false", "0", "off", "no")
 
 
-def palette(channel) -> tuple:
+def palette(channel) -> tuple | None:
+    """Story Bot Studio's channels (2026-12-02): None = no sound design at all."""
+    genre = str(getattr(channel, "genre", "") or "")
+    cid = str(getattr(channel, "id", "") or "")
+    if "snuggle" in cid or "sleep" in genre or "bedtime" in genre:
+        return None  # a sleep story stays calm: no boom, no whoosh
+    if getattr(channel, "made_for_kids", False) or genre == "kids":
+        return PALETTES["doodle"]
+    if genre == "crime":
+        return PALETTES["mystery"]
+    if genre == "motivation":
+        return PALETTES["future"]
     style = str(getattr(channel, "thumbnail_style", "") or "")
     if getattr(channel, "visuals", "") == "cartoon":
         return PALETTES["doodle"]
@@ -77,7 +88,7 @@ def _duration(path: Path) -> float:
 
 def add_sound_design(video_path: Path, run_dir: Path, channel) -> Path:
     """Mix hits, transitions and a bed into the video's audio; returns the video."""
-    if not enabled():
+    if not enabled() or palette(channel) is None:
         return video_path
     run_dir = Path(run_dir)
     try:

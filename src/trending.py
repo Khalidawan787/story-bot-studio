@@ -573,6 +573,14 @@ def _news_prompt(channel: Channel, trend: Trend, scenes: int, long_form: bool) -
             "scenes. Each scene line is one narrated sentence of 12-20 words, so the Short "
             "runs 60 to 85 seconds. Open with the single most surprising fact so nobody scrolls away."
         )
+    try:
+        # The SEO Expert's audit: wording, title and opening only; the facts stay
+        # the headlines' (Story Bot Studio, 2026-12-02).
+        from .ai_studio import audit_brief
+
+        shape += audit_brief(channel, facts_only=True)
+    except Exception:
+        pass
     sport_rule = (
         "   This is a SPORT story. Report only the results, scores, injuries, "
         "transfers and records the headlines state. Do not predict the outcome, "

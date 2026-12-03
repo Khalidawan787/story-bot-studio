@@ -101,3 +101,6 @@ data/api_keys.json
 data/connected_bots.json
 data/telegram_offset.json
 data/map_reference/*.mp4
+# Backups left by the master-bot sync
+*_sync_backups/
+*.before_sync.bak
