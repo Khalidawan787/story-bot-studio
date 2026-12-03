@@ -992,7 +992,9 @@ def generate_genre_topics(channel: Channel, count: int = 5, scenes: int = SHORT_
 
     # avoid_covered_subjects: a dropped script (a repeat, a person already in
     # the bank) does not end the day: up to three tries per wanted script.
-    for _ in range(count * 3 if avoid else count):
+    # Story Bot Studio (2026-12-04): every channel gets the three tries, so one
+    # repeat (a person already in the bank) no longer ends the channel's day.
+    for _ in range(count * 3):
         if len(added) >= count:
             break
         try:

@@ -413,7 +413,10 @@ def generate_pollinations_thumbnail(lesson: Lesson, output_path: Path, channel=N
             "safe": "true",
         })
         key = pollinations_api_key()
-        base_url = "https://gen.pollinations.ai/image" if key else "https://image.pollinations.ai/prompt"
+        if not key:
+            last_error = "no Pollinations key, or its budget is used up (the keyless endpoint is never used)"
+            break
+        base_url = "https://gen.pollinations.ai/image"
         headers = {"User-Agent": "KidsLearningBot/1.0"}
         if key:
             headers["Authorization"] = f"Bearer {key}"

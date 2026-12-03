@@ -36,7 +36,16 @@ _last_request = 0.0
 
 def _busy_error(exc: Exception) -> bool:
     text = str(exc).lower()
-    return any(code in text for code in ("429", "503", "502", "504", "too many", "timed out", "timeout"))
+    return any(code in text for code in ("429", "503", "502", "504", "too many", "timed out", "timeout",
+                                         "no audio"))
+
+
+def _check_audio(path: Path) -> None:
+    """A refused request can leave an empty or cut-off file without an error;
+    ffprobe then failed and the whole video was lost (World Trending, 3 Dec
+    2026). Such a file counts as "no audio" and is asked for again."""
+    if not path.exists() or path.stat().st_size < 1500:
+        raise RuntimeError("no audio received (empty voice file)")
 
 
 def _with_retries(action, label: str):
@@ -91,7 +100,11 @@ async def _speak(text: str, output_path: Path, voice: str, rate: str | None = No
 def generate_voice(text: str, output_path: Path, voice: str | None = None,
                    rate: str | None = None, pitch: str | None = None) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    _with_retries(lambda: asyncio.run(_speak(text, output_path, voice or settings.edge_voice, rate, pitch)), output_path.name)
+    def speak():
+        asyncio.run(_speak(text, output_path, voice or settings.edge_voice, rate, pitch))
+        _check_audio(output_path)
+
+    _with_retries(speak, output_path.name)
     return output_path
 
 
@@ -150,10 +163,12 @@ def generate_voice_with_marks(
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        marks = _with_retries(
-            lambda: asyncio.run(_speak_with_marks(text, output_path, voice or settings.edge_voice, rate, pitch)),
-            output_path.name,
-        )
+        def speak():
+            found = asyncio.run(_speak_with_marks(text, output_path, voice or settings.edge_voice, rate, pitch))
+            _check_audio(output_path)
+            return found
+
+        marks = _with_retries(speak, output_path.name)
     except Exception:
         # Never let caption timing break audio generation — fall back to a plain save.
         generate_voice(text, output_path, voice, rate, pitch)

@@ -379,6 +379,7 @@ def main() -> None:
         # CATCH_UP_LATE_SLOTS=on: an automatic run before the first daytime slot
         # also builds a channel whose late slot's run was lost (slots.missed_late_slot).
         catch_up = _env_on("CATCH_UP_LATE_SLOTS") and str(args.slot).strip().lower() == "auto"
+        tried: list = []
         for channel in overdue_first(load_channels()):
             if slot is not None and channel_slot(channel) not in slot:
                 if not catch_up or not missed_late_slot(channel, hours_since_last_short(channel.id)):
@@ -398,6 +399,21 @@ def main() -> None:
                 print(f"[{channel.id}] SKIPPED today's {n} Short(s) already exist")
                 continue
             print(f"=== Channel: {channel.name} ({missing} of {n} Shorts) ===", flush=True)
+            tried.append((channel, n))
+            if not _isolated_channel_batch(channel.id, missing, str(args.upload)):
+                for topic, status in run_daily_batch(count=missing, upload=_bool(args.upload), channel=channel):
+                    print(f"[{channel.id}] {topic}: {status}")
+        # Story Bot Studio (the owner's rule 2026-12-04: 3 Shorts a day are a
+        # must): a channel still short of its Shorts after its turn (a QA block,
+        # a crash, a busy service) gets one more try while the run has time.
+        for channel, n in tried:
+            missing = n - short_videos_generated_today_count(channel.id)
+            if missing <= 0:
+                continue
+            if out_of_time():
+                print(f"[{channel.id}] second try LEFT for the next run (this run is already long)")
+                continue
+            print(f"=== Second try: {channel.name} ({missing} of {n} Shorts still missing) ===", flush=True)
             if not _isolated_channel_batch(channel.id, missing, str(args.upload)):
                 for topic, status in run_daily_batch(count=missing, upload=_bool(args.upload), channel=channel):
                     print(f"[{channel.id}] {topic}: {status}")

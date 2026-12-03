@@ -450,6 +450,80 @@ def _suggested_subjects(channel: Channel, used: set[str]) -> list[str]:
     return _names_from(raw)
 
 
+_WORK_OF_FICTION = re.compile(
+    r"\b(?:is|was) an? (?:(?!\bwho\b|\bknown\b|\bbest\b)[^.,;]){0,70}?"
+    r"\b(film|movie|novel|book|album|song|single|television series|tv series|miniseries|"
+    r"video game|musical|play|opera|documentary)\b")
+
+
+def _is_work_of_fiction(article: Article) -> bool:
+    """True when the article's first sentence says it is a film, book, song..."""
+    return bool(_WORK_OF_FICTION.search(article.text[:300].lower()))
+
+
+# Wikipedia categories that hold each fact channel's kind of subject. A list
+# (crime) or a country's list (heroic history); {d} is the country's demonym.
+_CATEGORIES = {
+    "crime": ["American outlaws", "Gunslingers of the American Old West", "American gangsters",
+              "American bank robbers", "American confidence tricksters", "American drug traffickers",
+              "American fraudsters"],
+    "heroic history": ["{d} inventors", "{d} abolitionists", "{d} civil rights activists", "{d} aviators",
+                       "{d} explorers", "{d} women's rights activists", "{d} scientists", "{d} nurses",
+                       "United States Army Medal of Honor recipients"],
+}
+_PAST_LIFE = re.compile(r"(1[0-9]|20)[0-9]{2}\s*[–—-]\s*(c\.\s*)?(1[0-9]|20)[0-9]{2}")
+_DEMONYMS = {"usa": "American", "united states": "American", "uk": "British", "united kingdom": "British",
+             "pakistan": "Pakistani", "india": "Indian", "canada": "Canadian", "australia": "Australian",
+             "france": "French", "germany": "German", "japan": "Japanese", "turkey": "Turkish"}
+
+
+def _category_subjects(channel: Channel, used: set[str]) -> list[str]:
+    """Unused people from the channel's Wikipedia categories, best-known first
+    (has a picture, then the longest article). Only real articles, so the
+    script is still written from the article alone."""
+    genre = str(getattr(channel, "genre", "") or "").lower()
+    cats = next((v for k, v in _CATEGORIES.items() if k in genre), [])
+    country = str(current_country(channel) or "").strip()
+    demonym = _DEMONYMS.get(country.lower(), "American" if not country else "")
+    if country and country.lower() not in ("usa", "united states"):
+        cats = [c for c in cats if "{d}" in c]  # the US-only medals are for the USA
+    found: dict[str, tuple[bool, int]] = {}
+    # A category gives 500 names in surname order; each day starts at another
+    # letter, so the whole alphabet is reached over the weeks.
+    import datetime as _dt
+
+    letter = "ABCDEFGHJKLMNOPRSTW"[_dt.date.today().toordinal() % 19]
+    for cat in cats:
+        if "{d}" in cat:
+            if not demonym:
+                continue
+            cat = cat.replace("{d}", demonym)
+        pages: list = []
+        for start in ("", letter):  # from A, and from today's letter
+            try:
+                data = _api({"action": "query", "generator": "categorymembers", "gcmtitle": f"Category:{cat}",
+                             "gcmtype": "page", "gcmnamespace": "0", "gcmlimit": "500",
+                             "gcmstartsortkeyprefix": start,
+                             "prop": "info|pageimages|pageprops", "piprop": "name", "pilimit": "max",
+                             "ppprop": "wikibase-shortdesc"})
+            except Exception as exc:
+                print(f"[verified_facts] {channel.id}: category {cat} unreadable ({exc})")
+                continue
+            pages += (data.get("query") or {}).get("pages") or []
+        for page in pages:
+            title = str(page.get("title") or "")
+            if not title or title.lower().startswith("list of") or title.lower() in used:
+                continue
+            # People of the past only: the short description carries their years
+            # ("American outlaw (1859-1881)"); "born" = living, a topic page has none.
+            desc = str((page.get("pageprops") or {}).get("wikibase-shortdesc") or "").lower()
+            if not _PAST_LIFE.search(desc) or "born" in desc:
+                continue
+            found[title] = (bool(page.get("pageimage")), int(page.get("length") or 0))
+    ranked = sorted(found, key=lambda name: found[name], reverse=True)
+    return [name for name in ranked if found[name][1] >= 8000][:60]
+
+
 def next_article(channel: Channel, long_form: bool = False) -> Article:
     """A real person this channel has not covered yet in this format."""
     used = _used_subjects(channel, long_form)
@@ -467,9 +541,23 @@ def next_article(channel: Channel, long_form: bool = False) -> Article:
                 # SEO picks and news are catchy titles, not article names: search for the subject.
                 article = search_article(queued.get("wiki") or queued["title"], long_form,
                                          _documentary(channel, long_form))
-            topic_queue.record_used(queued["id"], channel.id, kind, article.title)
-            print(f"[topic-queue] {channel.id}: next {kind} from the line: {article.title}")
-            return article
+            # Story Bot Studio (2026-12-04): a line item this channel already made
+            # (Crime's "Bumpy Johnson" stopped the whole day on 3 Dec) or one that
+            # is a film, book or song, not a real person or event (World Valor's
+            # "Buffalo Bill and the Indians" film was told as history), is marked
+            # used with the reason and the channel's own list is used instead.
+            reason = ""
+            if article.title.lower() in used or queued["title"].lower() in used:
+                reason = "already made on this channel"
+            elif _is_work_of_fiction(article):
+                reason = "a film, book or song, not a real story"
+            if reason:
+                topic_queue.record_used(queued["id"], channel.id, kind, f"(skipped: {reason})")
+                print(f"[topic-queue] {channel.id}: '{article.title}' skipped ({reason}); using the channel's own list")
+            else:
+                topic_queue.record_used(queued["id"], channel.id, kind, article.title)
+                print(f"[topic-queue] {channel.id}: next {kind} from the line: {article.title}")
+                return article
         except Exception as exc:
             # Marked so it is not tried on every run; the dashboard shows why.
             topic_queue.record_used(queued["id"], channel.id, kind, "(skipped: no Wikipedia article found)")
@@ -488,14 +576,22 @@ def next_article(channel: Channel, long_form: bool = False) -> Article:
                 and not (avoid and _covered_recently(channel, name, long_form))]
 
     names = fresh(names)
-    for pool in (names, None):
-        if pool is None:
+    for pool in (names, None, "wikipedia"):
+        if pool == "wikipedia":
+            # Story Bot Studio (2026-12-04): the model's names were all used (Crime
+            # and World Valor made nothing on 3 Dec), so real people are taken
+            # from Wikipedia's own categories, best-known first.
+            pool = fresh(_category_subjects(channel, used))
+            print(f"[verified_facts] {channel.id}: {len(pool)} unused subject(s) from Wikipedia categories")
+        elif pool is None:
             try:
                 offered = _suggested_subjects(channel, used)
             except Exception as exc:
-                raise RuntimeError(f"No unused real subject left and none could be suggested ({exc})") from exc
+                # Wikipedia's categories are tried next (2026-12-04).
+                print(f"[verified_facts] {channel.id}: no names could be suggested ({exc})")
+                offered = []
             pool = fresh(offered)
-            if not pool and not avoid and _full_used_list():
+            if not pool and offered and not avoid and _full_used_list():
                 # FULL_DO_NOT_REPEAT: asked twice more, the names it offered excluded too.
                 offered_before = {name.lower() for name in offered}
                 for _attempt in range(2):
@@ -504,7 +600,8 @@ def next_article(channel: Channel, long_form: bool = False) -> Article:
                     try:
                         offered = _suggested_subjects(channel, used | offered_before)
                     except Exception as exc:
-                        raise RuntimeError(f"No unused real subject left and none could be suggested ({exc})") from exc
+                        print(f"[verified_facts] {channel.id}: no names could be suggested ({exc})")
+                        break
                     pool = [name for name in fresh(offered) if name.lower() not in offered_before]
                     if pool:
                         break

@@ -152,7 +152,10 @@ def render_visual(visual: str, out: Path, vertical: bool, style: str = _STYLE,
                                          "enhance": "true", "safe": "true"})
         for attempt in range(4):
             key = pollinations_api_key()
-            base = "https://gen.pollinations.ai/image" if key else "https://image.pollinations.ai/prompt"
+            if not key:
+                print("[future-thumb] no Pollinations key (or its budget is used up); skipped")
+                break
+            base = "https://gen.pollinations.ai/image"
             headers = {"User-Agent": "story-bot-studio"}
             if key:
                 headers["Authorization"] = f"Bearer {key}"

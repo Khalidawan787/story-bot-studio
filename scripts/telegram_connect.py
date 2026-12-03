@@ -23,6 +23,14 @@ def _token() -> str:
         for line in env.read_text(encoding="utf-8").splitlines():
             if line.startswith("TELEGRAM_BOT_TOKEN="):
                 token = line.split("=", 1)[1].strip()
+    if not token:
+        # Story Bot Studio keeps the token in credentials/telegram.json (dashboard
+        # → Connections → Telegram alerts), not in .env.
+        saved = env.parent / "credentials" / "telegram.json"
+        try:
+            token = str(json.loads(saved.read_text(encoding="utf-8")).get("token") or "").strip()
+        except (OSError, ValueError):
+            token = ""
     return token
 
 

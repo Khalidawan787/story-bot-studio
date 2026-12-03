@@ -71,11 +71,13 @@ _POLLINATIONS_KEY_SPENT = False
 
 def pollinations_key_spent(exc=None) -> bool:
     """Remember for this run that the key's budget is gone (HTTP 402): every later
-    Pollinations call then uses the free keyless endpoint instead."""
+    Pollinations call is then skipped. Story Bot Studio never uses the keyless
+    endpoint (the owner's rule, 2026-12-02): it answers 402 or gives blurry,
+    watermarked pictures; the next image source is used instead."""
     global _POLLINATIONS_KEY_SPENT
     if getattr(exc, "code", None) == 402 and not _POLLINATIONS_KEY_SPENT:
         _POLLINATIONS_KEY_SPENT = True
-        print("[pollinations] the key's budget is used up (HTTP 402); using the free keyless endpoint")
+        print("[pollinations] the key's budget is used up (HTTP 402); Pollinations is skipped for this run")
     return _POLLINATIONS_KEY_SPENT
 
 
@@ -1152,6 +1154,9 @@ def _generate_pollinations_scene_image(scene: Scene, output_path: Path, channel=
     last_error = "no attempts"
     for i in range(max(1, attempts)):
         key = pollinations_api_key()
+        if not key:
+            last_error = "no Pollinations key, or its budget is used up (the keyless endpoint is never used)"
+            break
         seed = (base_seed + i * 97) % 1_000_000
         params = urllib.parse.urlencode(
             {
@@ -1176,8 +1181,9 @@ def _generate_pollinations_scene_image(scene: Scene, output_path: Path, channel=
                 content_type = response.headers.get("Content-Type", "")
         except urllib.error.HTTPError as exc:
             last_error = f"HTTP {exc.code}"
-            if pollinations_key_spent(exc) and key:
-                continue  # the next try goes keyless
+            if pollinations_key_spent(exc):
+                last_error = "HTTP 402: the Pollinations key's budget is used up"
+                break
             if exc.code in (429, 503) and i + 1 < max(1, attempts):
                 retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
                 try:
