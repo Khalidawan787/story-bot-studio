@@ -250,6 +250,13 @@ def script_rules(channel) -> str:
             story += learning_note(channel, "short") or ""
         except Exception:
             pass
+        # The SEO Expert's audit: title formulas and fixes (seo_apply.py).
+        try:
+            from .seo_apply import prompt_note as seo_note
+
+            story += seo_note(channel)
+        except Exception:
+            pass
         # What to vary so the channel does not look template-made (policy_check.py, F094).
         try:
             from .policy_check import prompt_note as policy_note

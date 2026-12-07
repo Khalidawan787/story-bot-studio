@@ -375,7 +375,8 @@ def _long_metadata(lesson: Lesson, channel=None) -> dict[str, object]:
     labels = [scene.label for scene in lesson.scenes]
     keywords = _keyword_phrases(lesson)
     core = _with_urdu(channel, list(getattr(channel, "keywords", ()) or ()) or _GENRE_KEYWORDS.get(genre, [genre]))
-    title = _seo_title(clean_title, f"| {suffix or genre.title() + ' Video'}", _title_keywords(channel, core))
+    title = _seo_title(clean_title, f"| {suffix}" if suffix else ("" if getattr(channel, "title_limit", 0) else f"| {genre.title()} Video"),
+                       _title_keywords(channel, core), int(getattr(channel, "title_limit", 0) or 0))
 
     # Real scene times only (build_metadata's run_dir). The old fixed 300/n
     # second steps pointed chapters at the wrong scenes, so without timings
@@ -408,7 +409,8 @@ def _news_metadata(lesson: Lesson, channel, content_type: str) -> dict[str, obje
     subject = clean_title.lower()
     # A news channel with no seo_suffix (the kids/stories bot's World Trending,
     # its owner's choice 2026-12-02) gets nothing tacked on either.
-    title = _seo_title(clean_title, channel.seo_suffix, core[:2] if channel.seo_suffix else [])
+    title = _seo_title(clean_title, channel.seo_suffix, core[:2] if channel.seo_suffix else [],
+                       int(getattr(channel, "title_limit", 0) or 0))
 
     description = _assemble_description([
         lesson.intro or f"What is happening with {subject}, and why it matters.",
@@ -440,17 +442,20 @@ def _title_keywords(channel, core: list[str]) -> list[str]:
     return [] if getattr(channel, "verified_facts", False) else core[:2]
 
 
-def _seo_title(hook: str, suffix: str, keywords: list[str]) -> str:
+def _seo_title(hook: str, suffix: str, keywords: list[str], limit: int = 0) -> str:
     """Hook first, then the genre suffix, then one more searched keyword if it fits."""
+    limit = limit or TITLE_LIMIT
     title = f"{hook} {suffix}".strip() if suffix else hook
-    if len(title) > TITLE_LIMIT:
-        return title[:TITLE_LIMIT].rstrip(" |-,")
+    if suffix and len(title) > limit and len(hook) <= limit:
+        title = hook  # a channel name never pushes the hook past the limit
+    if len(title) > limit:
+        return title[:limit].rsplit(" ", 1)[0].rstrip(" |-,:")
     existing = set(re.findall(r"[a-z]{4,}", title.lower()))
     for keyword in keywords:
         extra = f" | {keyword.title()}"
         words = set(re.findall(r"[a-z]{4,}", keyword.lower()))
         # Skip keywords that only echo words the title already ranks for.
-        if len(title) + len(extra) <= TITLE_LIMIT and words and not (words & existing):
+        if len(title) + len(extra) <= limit and words and not (words & existing):
             return title + extra
     return title
 
@@ -463,7 +468,8 @@ def _genre_metadata(lesson: Lesson, channel) -> dict[str, object]:
     keywords = _keyword_phrases(lesson)
     core = _with_urdu(channel, list(getattr(channel, "keywords", ()) or ()) or _GENRE_KEYWORDS.get(genre, [genre]))
     hook = _clean_publish_title(lesson.title)
-    title = _seo_title(hook, channel.seo_suffix, _title_keywords(channel, core))
+    title = _seo_title(hook, channel.seo_suffix, _title_keywords(channel, core),
+                       int(getattr(channel, "title_limit", 0) or 0))
 
     description = _assemble_description([
         lesson.intro or f"A {genre} story: {hook}.",

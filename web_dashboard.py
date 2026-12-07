@@ -667,6 +667,117 @@ def queue_up():
     return redirect(url_for("home", channel=ch.id, _anchor="upcoming"))
 
 
+def _make_reference_video(ch, item: dict, kind: str) -> str:
+    """Make one Link Studio video on this PC now and upload it."""
+    from src import reference_video
+
+    brief = reference_video.brief(item)
+    if kind == "long":
+        results = run_long_batch(ch, count=1, upload=True, scenes=20, queue=False,
+                                 prompts=[f"Create a complete original {ch.genre} long video." + brief])
+        return _long_job_summary(results)
+    from src.genre_topics import generate_from_prompt
+
+    key = generate_from_prompt(ch, f"An original {ch.genre} Short." + brief)
+    lesson = load_lesson_for(ch, key)
+    assets = run_pipeline(lesson, upload=True, channel=ch, content_type="short")
+    return f"Made {lesson.title} ({assets.job_id})"
+
+
+@app.post("/studio/from-link")
+def studio_from_link():
+    """Link Studio: a link to a video or a whole channel -> analysis -> our own better videos."""
+    from src import ai_studio, reference_video
+
+    ch = current_channel()
+    url = (request.form.get("url") or "").strip()
+    kind = request.form.get("kind", "")
+    now = request.form.get("mode") == "now"
+    try:
+        count = max(1, min(10, int(request.form.get("count") or 5)))
+    except ValueError:
+        count = 5
+    if url.startswith("@"):
+        url = "https://www.youtube.com/" + url
+    if not url.startswith(("http://", "https://")):
+        flash("Paste a full link (https://...) or a channel @handle.", "error")
+        return _back(ch, "linkstudio")
+    whole_channel = reference_video.is_channel_link(url)
+
+    def job():
+        if whole_channel:
+            result = reference_video.analyse_channel(ch, url, count)
+            ai_studio._save(ch.id, "channel_analysis", result, target=url, title=result.get("their_title", ""))
+            head = (f"{result.get('their_title')}: style -> our '{result.get('engine')}' engine; "
+                    f"{len(result['our_videos'])} videos planned")
+            if now:
+                first, rest = result["our_videos"][0], dict(result, our_videos=result["our_videos"][1:])
+                item = reference_video.plan_item(result, first)
+                made = _make_reference_video(ch, item, item["kind"])
+                queued = reference_video.queue_channel_plans(ch, rest) if rest["our_videos"] else ""
+                return f"{head} | {made} | {queued}"
+            return f"{head} | {reference_video.queue_channel_plans(ch, result)}"
+        if not now:
+            result, msg = reference_video.queue_from_link(ch, url, kind)
+            return reference_video.short_summary(result) + " | " + msg
+        result = reference_video.analyse(ch, url)
+        ai_studio._save(ch.id, "reference_analysis", result, target=url, title=result["our_video"]["title"])
+        item = {"title": result["our_video"]["title"], "hook": result["our_video"].get("hook", ""),
+                "ref": reference_video._for_queue(result)}
+        make = kind if kind in ("short", "long") else result.get("format", "short")
+        return reference_video.short_summary(result) + " | " + _make_reference_video(ch, item, make)
+
+    start_job(f"[{ch.id}] Link Studio: {url[:50]}", job)
+    flash(("Analysing the whole channel (its best videos, look, hooks, weak points). " if whole_channel
+           else "Analysing the video (hook, structure, weak points). ")
+          + ("The first video is made on this PC right after; the rest go in the line." if now and whole_channel
+             else "Our video is made on this PC right after." if now
+             else "Our videos then go first in this channel's line; the daily runs make them.")
+          + " Progress is under Jobs; the analysis shows here when done.", "ok")
+    return _back(ch, "linkstudio")
+
+
+@app.post("/studio/link-plan")
+def studio_link_plan():
+    """Make one planned video from a saved channel analysis now."""
+    from src import ai_studio, reference_video
+
+    ch = current_channel()
+    try:
+        row_id, index = int(request.form.get("id", 0)), int(request.form.get("i", 0))
+        conn = ai_studio._conn()
+        try:
+            row = conn.execute("SELECT result FROM ai_studio WHERE id = ? AND channel = ?", (row_id, ch.id)).fetchone()
+        finally:
+            conn.close()
+        result = json.loads(row[0])
+        plan = result["our_videos"][index]
+    except Exception:
+        flash("That plan is not there any more.", "error")
+        return _back(ch, "linkstudio")
+    item = reference_video.plan_item(result, plan)
+    start_job(f"[{ch.id}] Link Studio: {plan['title'][:50]}", lambda: _make_reference_video(ch, item, item["kind"]))
+    flash(f"Making '{plan['title'][:60]}' on this PC now; it uploads when done.", "ok")
+    return _back(ch, "linkstudio")
+
+
+def link_studio_history(channel_id: str, limit: int = 6) -> list:
+    try:
+        from src.ai_studio import latest
+
+        rows = latest(channel_id, "channel_analysis", limit) + latest(channel_id, "reference_analysis", limit)
+        return sorted(rows, key=lambda r: r.get("id", 0), reverse=True)[:limit]
+    except Exception:
+        return []
+
+
+def channels_with_visuals(engine: str) -> list:
+    return [c for c in load_channels() if (c.visuals or "stock") == engine]
+
+
+app.jinja_env.globals.update(link_studio_history=link_studio_history, channels_with_visuals=channels_with_visuals)
+
+
 def _guardian_view() -> dict:
     """This PC's Guardian, and the GitHub runs' Guardian (from the loaded GitHub state)."""
     from src import guardian
@@ -3294,6 +3405,7 @@ PAGE = r"""
     <button type="button" data-section="growth">🚀 Growth</button>
     <button type="button" data-section="thumbs">🖼 Thumbnail Studio</button>
     <button type="button" data-section="rivals">🥊 Competitors</button>
+    <button type="button" data-section="linkstudio">🔗 Link Studio</button>
     <div class="nav-sep"></div>
     <button type="button" data-section="guardian">🛡 Guardian</button>
     <button type="button" data-section="videoqa">✅ Video QA</button>
@@ -4308,6 +4420,11 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
         {% if not studio.analytics_on %}<form method="post" action="/analytics-connect"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">Connect Analytics</button></form>{% endif %}
       </div>
     </div>
+    {% if a.applied and a.applied.applied %}
+    <div style="margin-top:14px"><b>🤖 Applied by the SEO Expert</b> <span class="hint">These settings changed by themselves and every new video uses them. Change one yourself and yours wins.</span></div>
+    <ul style="margin:6px 0 0 18px">{% for line in a.applied.applied %}<li>{{line}}</li>{% endfor %}</ul>
+    {% if a.applied.advice %}<div class="hint" style="margin-top:6px">Only advice (no setting can do these): {{ a.applied.advice|length }} point(s) below.</div>{% endif %}
+    {% endif %}
     {% if a.problems %}
     <div style="margin-top:14px"><b>3 things to do now</b></div>
     <div class="st-steps">{% for p in a.problems[:3] %}
@@ -4567,7 +4684,7 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
     {% for q in c.waiting %}
     <div class="st-row"><span class="st-badge measuring">⏳ {{loop.index}}</span>
       <div style="flex:1;min-width:0"><b>{{q.title}}</b>
-        <div class="muted" style="font-size:12px">{{ {'winner':'🏆 follow-up to a winning Short','breaking':'⚡ today\'s news (goes first)','anniversary':'📅 anniversary in 3 days (goes first)','repurpose':'✂️ part of a long video'}.get(q.source) or ('🤖 picked by SEO Expert' if q.auto else {'owner':'👤 added by you','seo':'🔎 SEO Expert (added by you)','competitor':'🔥 hot competitor topic'}.get(q.source, q.source)) }}{% if q.ratio %} · {{q.ratio}}x{% endif %} · {{ {'any':'Short/Long','short':'Short','long':'Long'}.get(q.kind, q.kind) }} · added {{q.added_at[:10]}}</div></div></div>
+        <div class="muted" style="font-size:12px">{{ {'winner':'🏆 follow-up to a winning Short','breaking':'⚡ today\'s news (goes first)','anniversary':'📅 anniversary in 3 days (goes first)','repurpose':'✂️ part of a long video'}.get(q.source) or ('🤖 picked by SEO Expert' if q.auto else {'owner':'👤 added by you','seo':'🔎 SEO Expert (added by you)','competitor':'🔥 hot competitor topic','reference':'🔗 from Link Studio'}.get(q.source, q.source)) }}{% if q.ratio %} · {{q.ratio}}x{% endif %} · {{ {'any':'Short/Long','short':'Short','long':'Long'}.get(q.kind, q.kind) }} · added {{q.added_at[:10]}}</div></div></div>
     {% else %}<div class="muted" style="font-size:13px">Nothing waiting.</div>{% endfor %}
     {% for q in c.made %}<div class="muted" style="font-size:12px;margin-left:6px">✅ made {{q.used_at[:10]}}: {{q.our_title or q.title}}</div>{% endfor %}
     {% endfor %}
@@ -4590,7 +4707,7 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
     <div class="st-row">
       <span class="st-badge {{ 'better' if q.state == 'used' else 'measuring' }}">{{ '✅ made' if q.state == 'used' else '⏳ number ' ~ loop.index }}</span>
       <div style="flex:1;min-width:0"><b>{{q.title}}</b>
-        <div class="muted" style="font-size:12px">{{ {'winner':'🏆 follow-up to a winning Short','breaking':'⚡ today\'s news (goes first)','anniversary':'📅 anniversary in 3 days (goes first)','repurpose':'✂️ part of a long video'}.get(q.source) or ('🤖 picked by SEO Expert' if q.auto else {'owner':'👤 added by you','seo':'🔎 SEO Expert (added by you)','competitor':'🔥 hot competitor topic'}.get(q.source, q.source)) }}{% if q.ratio %} · {{q.ratio}}x{% endif %} · {{ {'any':'Short/Long','short':'Short','long':'Long'}.get(q.kind, q.kind) }} · {{q.added_at[:10]}}{% if q.hook %} · hook: "{{q.hook[:80]}}"{% endif %}</div>
+        <div class="muted" style="font-size:12px">{{ {'winner':'🏆 follow-up to a winning Short','breaking':'⚡ today\'s news (goes first)','anniversary':'📅 anniversary in 3 days (goes first)','repurpose':'✂️ part of a long video'}.get(q.source) or ('🤖 picked by SEO Expert' if q.auto else {'owner':'👤 added by you','seo':'🔎 SEO Expert (added by you)','competitor':'🔥 hot competitor topic','reference':'🔗 from Link Studio'}.get(q.source, q.source)) }}{% if q.ratio %} · {{q.ratio}}x{% endif %} · {{ {'any':'Short/Long','short':'Short','long':'Long'}.get(q.kind, q.kind) }} · {{q.added_at[:10]}}{% if q.hook %} · hook: "{{q.hook[:80]}}"{% endif %}</div>
         {% if q.state == 'used' %}<div style="font-size:12px;color:var(--ok)">{{q.used_at[:16].replace('T',' ')}} · {{q.our_title or 'video made'}}</div>{% endif %}</div>
       {% if q.state != 'used' %}<div class="row" style="gap:6px">
         {% if not q.auto %}<form method="post" action="/queue/up"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{q.id}}"><button class="ghost sm" type="submit" title="Move up">↑</button></form>{% endif %}
@@ -4670,6 +4787,52 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
     <form method="post" action="/queue/add" class="st-row"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="topic" value="{{o.title}}"><input type="hidden" name="hook" value="{{o.hook}}"><input type="hidden" name="anchor" value="rivals">
       <div style="flex:1"><b>{{o.title}}</b><div class="muted">"{{o.hook}}"</div></div><button class="ghost sm" type="submit">➕ Line</button></form>{% endfor %}
   </details>{% endif %}
+  </section>
+
+  <section class="dash-section" id="section-linkstudio">
+  <div class="section-head"><h2>🔗 Link Studio</h2><div class="muted">Any channel or video link → analysis → our own better videos, posted</div></div>
+  <div class="card" style="margin-bottom:14px;border-color:#3f7a5a">
+    <b>Paste a YouTube channel (or one video)</b>
+    <div class="hint">🤖 The bot reads the channel's videos and <b>watches its best ones</b>: what it is about, its animation look, how its videos open, its titles, and its <b>weak points</b>. Then it plans videos on the subjects that audience wants, made <b>better</b> (stronger hook, no slow parts, real facts), in <b>the same kind of animation</b> using our engine closest to theirs (stick figures, cartoon, real footage ...), and posts them on the channel you choose. Their videos, characters and drawings are never copied or downloaded: copying, even edited, gets claims and no monetization.</div>
+    <form method="post" action="/studio/from-link" class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
+      <input name="url" placeholder="https://www.youtube.com/@channel  or a video / Short link" style="flex:3;min-width:280px" required>
+      <select name="channel" title="Our channel that makes and posts the videos">{% for c in channels %}<option value="{{c.id}}" {{ 'selected' if c.id == ch.id }}>{{c.name}} ({{ c.visuals or 'stock' }})</option>{% endfor %}</select>
+      <select name="count" title="Videos to plan from a channel"><option value="3">3 videos</option><option value="5" selected>5 videos</option><option value="10">10 videos</option></select>
+      <select name="kind" title="For a single video link"><option value="">Short/Long: as theirs</option><option value="short">Short</option><option value="long">Long</option></select>
+      <button class="green sm" type="submit" name="mode" value="line" title="Analyse, then the videos go first in the line (the daily runs make and post them)">🔍 Analyse + ➕ Line</button>
+      <button class="ghost sm" type="submit" name="mode" value="now" title="Analyse and make the first video on this PC now">Make now</button>
+    </form>
+    <div class="jobs-box" data-job-scope="{{ch.id}}" style="margin-top:8px"></div>
+  </div>
+  {% for a in link_studio_history(ch.id) %}{% set r = a.result %}
+  <div class="card" style="margin-bottom:12px">
+    {% if a.kind == 'channel_analysis' %}
+    <div class="row" style="justify-content:space-between;gap:8px"><div><b>📺 {{ r.their_title }}</b> <span class="chip">{{ r.subscribers }} subs</span> <span class="chip">median {{ '{:,}'.format(r.median_views or 0) }} views</span> <span class="chip">{{ '👁 watched' if r.watched else '📄 titles only' }}</span></div><span class="muted" style="font-size:12px">{{ a.created_at[:16].replace('T',' ') }}</span></div>
+    <div style="font-size:13px;margin-top:6px"><b>About:</b> {{ r.niche }}</div>
+    <div style="font-size:13px"><b>Their look:</b> {{ r.visual_style }}</div>
+    <div style="font-size:13px"><b>Our engine:</b> <span class="chip">{{ r.engine }}</span> {{ r.engine_why }}
+      {% if r.engine != (ch.visuals or 'stock') %}<div style="color:var(--err);font-size:12px">⚠ {{ch.name}} makes '{{ ch.visuals or 'stock' }}' videos, not '{{ r.engine }}'.{% set m = channels_with_visuals(r.engine) %}{% if m %} Closer match: {% for c in m %}<a href="/?channel={{c.id}}#linkstudio">{{c.name}}</a>{{ ', ' if not loop.last }}{% endfor %}.{% else %} None of our channels uses '{{ r.engine }}' yet; a new channel in that style can be made from Create Videos.{% endif %}</div>{% endif %}</div>
+    {% if r.hook_patterns %}<div style="font-size:13px"><b>Their hooks:</b> {{ r.hook_patterns|join('; ') }}</div>{% endif %}
+    {% if r.what_works %}<div style="font-size:13px"><b>What works:</b> {{ r.what_works|join('; ') }}</div>{% endif %}
+    {% if r.weak_points %}<div style="font-size:13px;color:var(--warn,#d9a441)"><b>Weak points we beat:</b> {{ r.weak_points|join('; ') }}</div>{% endif %}
+    <div style="margin-top:8px"><b>Our videos</b></div>
+    {% for p in r.our_videos %}
+    <div class="st-row"><span class="st-badge measuring">{{ 'Long' if p.kind == 'long' else 'Short' }}</span>
+      <div style="flex:1;min-width:0"><b>{{ p.title }}</b><div class="muted" style="font-size:12px">hook: "{{ p.hook }}"{% if p.fixes %} · better: {{ p.fixes|join('; ') }}{% endif %}</div></div>
+      <form method="post" action="/studio/link-plan"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{a.id}}"><input type="hidden" name="i" value="{{loop.index0}}"><button class="ghost sm" type="submit" title="Make and post this one on this PC now">Make now</button></form>
+    </div>{% endfor %}
+    <div class="hint">These are in the <a href="#" onclick="document.querySelector('[data-section=upcoming]').click();return false">Upcoming Topics</a> line unless made with "Make now".</div>
+    {% else %}
+    <div class="row" style="justify-content:space-between;gap:8px"><div><b>🎬 {{ (r.their_title or r.subject or '')[:80] }}</b> <span class="chip">{{ '👁 watched' if r.watched else '📄 read' }}</span>{% if r.hook %} <span class="chip">their hook {{ r.hook.strength }}/10</span>{% endif %}</div><span class="muted" style="font-size:12px">{{ a.created_at[:16].replace('T',' ') }}</span></div>
+    {% if r.hook %}<div style="font-size:13px;margin-top:6px"><b>Their hook:</b> {{ r.hook.what_it_does }}{% if r.hook.problem %} <span class="muted">({{ r.hook.problem }})</span>{% endif %}</div>{% endif %}
+    {% if r.structure %}<div style="font-size:13px"><b>Structure:</b> {{ r.structure|join(' → ') }}</div>{% endif %}
+    {% if r.visual_style %}<div style="font-size:13px"><b>Look:</b> {{ r.visual_style }}</div>{% endif %}
+    {% if r.what_works %}<div style="font-size:13px"><b>What works:</b> {{ r.what_works|join('; ') }}</div>{% endif %}
+    {% if r.weak_points %}<div style="font-size:13px;color:var(--warn,#d9a441)"><b>Weak points:</b> {{ r.weak_points|join('; ') }}</div>{% endif %}
+    <div style="font-size:13px;margin-top:4px"><b>Ours:</b> {{ r.our_video.title }} · hook: "{{ r.our_video.hook }}"{% if r.our_video.fixes %} · better: {{ r.our_video.fixes|join('; ') }}{% endif %}</div>
+    {% endif %}
+  </div>
+  {% else %}<div class="muted">No analysis yet. Paste a channel link above.</div>{% endfor %}
   </section>
 
   <section class="dash-section" id="section-guardian">

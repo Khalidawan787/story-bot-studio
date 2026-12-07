@@ -9,6 +9,28 @@ from .config import settings
 
 
 CONFIG_FILE = settings.root / "channels.json"
+# Settings the SEO Expert's audit changed (seo_apply.py), laid over channels.json.
+OVERRIDES_FILE = settings.root / "data" / "seo_overrides.json"
+
+
+def _same(a, b) -> bool:
+    def norm(v):
+        return json.dumps(list(v) if isinstance(v, (list, tuple)) else v, sort_keys=True)
+    return norm(a) == norm(b)
+
+
+def apply_overrides(rows: list[dict]) -> list[dict]:
+    """The SEO Expert's values win until the owner edits that same setting:
+    each override keeps the channels.json value it replaced ("base")."""
+    try:
+        saved = json.loads(OVERRIDES_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return rows
+    for row in rows:
+        for field, rec in (saved.get(row.get("id")) or {}).items():
+            if isinstance(rec, dict) and "value" in rec and _same(row.get(field), rec.get("base")):
+                row[field] = rec["value"]
+    return rows
 
 
 @dataclass(frozen=True)
@@ -72,6 +94,12 @@ class Channel:
     # the daily run's default (~5 minutes).
     long_days: tuple = ()
     long_scenes: int = 0
+    # Longest title the SEO step builds (0 = seo.TITLE_LIMIT, 100). Set to 70
+    # by the SEO Expert's audit when it finds titles too long (seo_apply.py).
+    title_limit: int = 0
+    # Title formulas and fixes from the channel's latest SEO audit, given to
+    # the script writer (seo_apply.prompt_note via language.script_rules).
+    seo_notes: tuple = ()
     # Scripts told as a documentary story: a hook, then the question the video
     # answers, the clues, and the answer near the end (language.script_rules).
     # On for every channel but the preschool one; "story_arc": false turns it off.
@@ -204,7 +232,7 @@ def load_channels() -> list[Channel]:
     # JSON lists become tuples so a Channel stays immutable and hashable.
     return [
         Channel(**{k: tuple(v) if isinstance(v, list) else v for k, v in c.items() if k in fields})
-        for c in data["channels"]
+        for c in apply_overrides(data["channels"])
     ]
 
 

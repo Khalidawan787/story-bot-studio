@@ -8,7 +8,9 @@ records it as used in the bot's database (topic_queue_used), which travels with
 the bot's state, so main never has to change when a topic is used.
 
 Item: {"id", "channel", "title", "hook", "kind": short|long|any,
-       "source": owner|seo|competitor, "from_title", "ratio", "added_at"}
+       "source": owner|seo|competitor|reference, "from_title", "ratio", "added_at"}
+A "reference" item (reference_video.py, a video the owner sent a link to) also
+carries "ref": the analysis and our plan, which go to the script writer.
 """
 from __future__ import annotations
 
@@ -162,7 +164,9 @@ def record_used(item_id: str, channel_id: str, kind: str, our_title: str) -> Non
 def as_idea(item: dict) -> dict:
     """The shape competitors.next_idea returns, so the daily run can use it the same way."""
     return {"video_id": f"queue:{item['id']}", "title": item.get("from_title") or item["title"],
-            "ratio": float(item.get("ratio") or 0), "queue": item, "own": item.get("source") != "competitor"}
+            "ratio": float(item.get("ratio") or 0), "queue": item,
+            # Their title is checked against ours for competitor and reference topics.
+            "own": item.get("source") not in ("competitor", "reference")}
 
 
 def brief(item: dict) -> str:
@@ -171,6 +175,10 @@ def brief(item: dict) -> str:
         from .competitors import inspiration_brief
 
         return inspiration_brief({"title": item["from_title"], "ratio": float(item.get("ratio") or 1)})
+    if item.get("source") == "reference":
+        from .reference_video import brief as reference_brief
+
+        return reference_brief(item)
     if item.get("source") == "breaking":
         return (f"\nMAKE THIS SHORT ABOUT TODAY'S NEWS: {item['title']}.\n"
                 f"The news, as reported: {item.get('from_title', '')}\n"
@@ -256,17 +264,24 @@ def _fresh_from_github() -> list[dict]:
 
 
 def add(channel_id: str, title: str, hook: str = "", kind: str = "any", source: str = "owner",
-        from_title: str = "", ratio: float = 0) -> str:
+        from_title: str = "", ratio: float = 0, extra: dict | None = None, first: bool = False) -> str:
+    """extra: more fields kept on the item (a "reference" topic's analysis, "ref").
+    first: put it ahead of the channel's other waiting topics."""
     title = " ".join(title.split())[:200]
     if not title:
         raise ValueError("A topic needs a title.")
     items = _fresh_from_github()
     if any(i.get("channel") == channel_id and i.get("title", "").lower() == title.lower() for i in items):
         return f"'{title[:60]}' is already in the line."
-    items.append({"id": uuid.uuid4().hex[:10], "channel": channel_id, "title": title,
-                  "hook": " ".join(hook.split())[:300], "kind": kind if kind in ("short", "long") else "any",
-                  "source": source, "from_title": from_title[:200], "ratio": round(float(ratio or 0), 2),
-                  "added_at": _now()})
+    item = {"id": uuid.uuid4().hex[:10], "channel": channel_id, "title": title,
+            "hook": " ".join(hook.split())[:300], "kind": kind if kind in ("short", "long") else "any",
+            "source": source, "from_title": from_title[:200], "ratio": round(float(ratio or 0), 2),
+            "added_at": _now()} | {k: v for k, v in (extra or {}).items() if k not in ("id", "channel", "title")}
+    if first:
+        at = next((n for n, i in enumerate(items) if i.get("channel") == channel_id), len(items))
+        items.insert(at, item)
+    else:
+        items.append(item)
     repo = _save_everywhere(items, f"Next video for {channel_id}: {title[:60]}")
     return f"'{title[:60]}' is in the line on GitHub ({repo}); the next daily run for this channel makes it."
 

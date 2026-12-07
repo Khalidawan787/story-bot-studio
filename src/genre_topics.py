@@ -406,7 +406,7 @@ def _generate_one(channel: Channel, avoid_titles: list[str], scenes: int = SHORT
         f"Return ONLY JSON: {{\"title\": str, \"intro\": str, \"outro\": str, "
         f"\"scenes\": [{{\"label\": str, \"line\": str, {_speech_field(channel)}\"image_prompt\": str}}]}}.\n"
         f"Use exactly {scenes} scenes. 'line' = one narrated sentence of {SHORT_LINE_WORDS} words "
-        f"(the Short must run 60 to 85 seconds). {HOOK_RULE} "
+        f"(the Short must run {'60 to 85' if scenes >= SHORT_SCENES else f'{scenes * 5} to {scenes * 7}'} seconds). {HOOK_RULE} "
         f"'label' = a 2-4 word on-screen caption. 'image_prompt' = a visual "
         f"description of that scene (scene only, no art-style words)."
         + script_rules(channel)

@@ -245,6 +245,13 @@ def seo_audit(channel) -> dict:
     result["videos_seen"] = len(videos)
     result["data_used"] = used
     _save(channel.id, "seo_audit", result)
+    # The fixable points go into the channel's settings (seo_apply.py).
+    try:
+        from .seo_apply import apply_audit
+
+        result["applied"] = apply_audit(channel, result)
+    except Exception as exc:
+        print(f"[seo] audit not applied: {exc}")
     return result
 
 
