@@ -193,12 +193,21 @@ def _thumbnails_allowed(channel_id: str) -> bool:
 
 
 def current_channel():
+    from flask import session
+
     cid = request.args.get("channel") or request.form.get("channel")
     channels = load_channels()
     if cid:
         for c in channels:
             if c.id == cid:
+                # Remembered, so a refresh (or the Hub reopening "/") stays on it.
+                if session.get("channel") != c.id:
+                    session["channel"] = c.id
                 return c
+    remembered = session.get("channel")
+    for c in channels:
+        if c.id == remembered:
+            return c
     if not channels:
         # Fresh install: nothing to show yet, so start on the New channel page.
         abort(redirect(url_for("channel_new")))
