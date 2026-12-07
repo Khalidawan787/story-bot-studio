@@ -5180,7 +5180,7 @@ document.querySelectorAll('.platform-tabs button').forEach(x=>x.addEventListener
 function openPlatform(name){showSection('connections');showPlatform(name);}
 function openSetup(){openPlatform('youtube');const el=document.getElementById('yt-setup');if(el)el.scrollIntoView({behavior:'smooth',block:'start'});}
 showPlatform(localStorage.getItem('storybot-platform')||'youtube');function showSection(name){
-  const valid=['overview','connections','create','analytics','library','system','seo','upcoming','growth','thumbs','rivals','guardian','videoqa','botapi'];
+  const valid=['overview','connections','create','analytics','library','system','seo','upcoming','growth','thumbs','rivals','linkstudio','guardian','videoqa','botapi'];
   if(!valid.includes(name)) name='overview';
   document.querySelectorAll('.dash-section').forEach(x=>x.classList.toggle('active',x.id==='section-'+name));
   document.querySelectorAll('.section-nav button').forEach(x=>x.classList.toggle('active',x.dataset.section===name));
