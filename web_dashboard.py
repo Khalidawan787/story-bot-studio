@@ -41,6 +41,10 @@ from src import drive_storage, youtube_accounts, youtube_analytics, social_accou
 from src.notifier import is_configured as notifications_configured, notify
 
 app = Flask(__name__)
+# A channel with no YouTube login must never open Google's desktop login from
+# inside the dashboard: nobody sees that browser, so the page hangs. The
+# Connect YouTube button is the way to log in here.
+os.environ.setdefault("NO_INTERACTIVE_AUTH", "1")
 app.secret_key = "story-bot-studio"
 
 
