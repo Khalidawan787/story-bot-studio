@@ -693,6 +693,7 @@ def studio_from_link():
     url = (request.form.get("url") or "").strip()
     kind = request.form.get("kind", "")
     now = request.form.get("mode") == "now"
+    new_channel = request.form.get("mode") == "newchannel"
     try:
         count = max(1, min(10, int(request.form.get("count") or 5)))
     except ValueError:
@@ -703,11 +704,19 @@ def studio_from_link():
         flash("Paste a full link (https://...) or a channel @handle.", "error")
         return _back(ch, "linkstudio")
     whole_channel = reference_video.is_channel_link(url)
+    if new_channel and not whole_channel:
+        flash("A new channel is made from a CHANNEL link (youtube.com/@name), not from one video.", "error")
+        return _back(ch, "linkstudio")
 
     def job():
         if whole_channel:
             result = reference_video.analyse_channel(ch, url, count)
             ai_studio._save(ch.id, "channel_analysis", result, target=url, title=result.get("their_title", ""))
+            if new_channel:
+                new_id = reference_video.new_channel_from_analysis(result)
+                return (f"New channel '{get_channel(new_id).name}' ({new_id}) made like {result.get('their_title')}: "
+                        f"'{result.get('engine')}' animation, {len(result['our_videos'])} first topics. "
+                        "Connect its YouTube on the dashboard, then Send to GitHub.")
             head = (f"{result.get('their_title')}: style -> our '{result.get('engine')}' engine; "
                     f"{len(result['our_videos'])} videos planned")
             if now:
@@ -734,6 +743,35 @@ def studio_from_link():
              else "Our video is made on this PC right after." if now
              else "Our videos then go first in this channel's line; the daily runs make them.")
           + " Progress is under Jobs; the analysis shows here when done.", "ok")
+    return _back(ch, "linkstudio")
+
+
+@app.post("/studio/link-newchannel")
+def studio_link_newchannel():
+    """A new channel of ours like an analysed channel (Link Studio)."""
+    from src import ai_studio, reference_video
+
+    ch = current_channel()
+    try:
+        conn = ai_studio._conn()
+        try:
+            row = conn.execute("SELECT result FROM ai_studio WHERE id = ? AND channel = ? AND kind = 'channel_analysis'",
+                               (int(request.form.get("id", 0)), ch.id)).fetchone()
+        finally:
+            conn.close()
+        result = json.loads(row[0])
+    except Exception:
+        flash("That analysis is not there any more.", "error")
+        return _back(ch, "linkstudio")
+
+    def job():
+        new_id = reference_video.new_channel_from_analysis(result)
+        return (f"New channel '{get_channel(new_id).name}' ({new_id}) made. Connect its YouTube on the dashboard, "
+                "then Send to GitHub.")
+
+    start_job(f"[{ch.id}] New channel like {result.get('their_title', '')[:40]}", job)
+    flash("Making a new channel in that niche and animation style (our own name, logo text and topics). "
+          "It shows in the channel list when the job is done.", "ok")
     return _back(ch, "linkstudio")
 
 
@@ -4801,7 +4839,9 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
       <select name="kind" title="For a single video link"><option value="">Short/Long: as theirs</option><option value="short">Short</option><option value="long">Long</option></select>
       <button class="green sm" type="submit" name="mode" value="line" title="Analyse, then the videos go first in the line (the daily runs make and post them)">🔍 Analyse + ➕ Line</button>
       <button class="ghost sm" type="submit" name="mode" value="now" title="Analyse and make the first video on this PC now">Make now</button>
+      <button class="ghost sm" type="submit" name="mode" value="newchannel" title="Analyse the channel and make a NEW channel of ours like it">🆕 New channel like this</button>
     </form>
+    <div class="hint">🆕 <b>New channel like this</b>: paste a channel link; the bot makes a new channel of ours in the same niche and kind of animation, with its own name, its first topics from the analysis, and that channel kept as a competitor. Then connect the new channel's YouTube and press Send to GitHub.</div>
     <div class="jobs-box" data-job-scope="{{ch.id}}" style="margin-top:8px"></div>
   </div>
   {% for a in link_studio_history(ch.id) %}{% set r = a.result %}
@@ -4821,7 +4861,8 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
       <div style="flex:1;min-width:0"><b>{{ p.title }}</b><div class="muted" style="font-size:12px">hook: "{{ p.hook }}"{% if p.fixes %} · better: {{ p.fixes|join('; ') }}{% endif %}</div></div>
       <form method="post" action="/studio/link-plan"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{a.id}}"><input type="hidden" name="i" value="{{loop.index0}}"><button class="ghost sm" type="submit" title="Make and post this one on this PC now">Make now</button></form>
     </div>{% endfor %}
-    <div class="hint">These are in the <a href="#" onclick="document.querySelector('[data-section=upcoming]').click();return false">Upcoming Topics</a> line unless made with "Make now".</div>
+    <div class="row" style="gap:8px;align-items:center;margin-top:6px"><div class="hint" style="flex:1">These are in the <a href="#" onclick="document.querySelector('[data-section=upcoming]').click();return false">Upcoming Topics</a> line unless made with "Make now".</div>
+      <form method="post" action="/studio/link-newchannel"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{a.id}}"><button class="ghost sm" type="submit" title="A new channel of ours in this niche and animation style">🆕 New channel like this</button></form></div>
     {% else %}
     <div class="row" style="justify-content:space-between;gap:8px"><div><b>🎬 {{ (r.their_title or r.subject or '')[:80] }}</b> <span class="chip">{{ '👁 watched' if r.watched else '📄 read' }}</span>{% if r.hook %} <span class="chip">their hook {{ r.hook.strength }}/10</span>{% endif %}</div><span class="muted" style="font-size:12px">{{ a.created_at[:16].replace('T',' ') }}</span></div>
     {% if r.hook %}<div style="font-size:13px;margin-top:6px"><b>Their hook:</b> {{ r.hook.what_it_does }}{% if r.hook.problem %} <span class="muted">({{ r.hook.problem }})</span>{% endif %}</div>{% endif %}

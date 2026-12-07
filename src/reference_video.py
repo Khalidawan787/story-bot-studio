@@ -393,3 +393,38 @@ def queue_channel_plans(channel, result: dict) -> str:
 
 def is_channel_link(url: str) -> bool:
     return not youtube_id(url) and bool(re.search(r"youtube\.com/(@|channel/|c/|user/)|^@", url.strip()))
+
+
+# ------------------------------------------------------------ a new channel like it
+
+def new_channel_from_analysis(result: dict) -> str:
+    """A NEW channel of ours in the analysed channel's niche and kind of animation:
+    our own name and voice, its best subjects as the first topics, and the
+    analysed channel as a competitor to keep learning from. Returns the new id.
+
+    The channel then needs its YouTube account connected on the dashboard (and
+    "Send to GitHub") before the daily runs make its videos."""
+    from .channel_factory import VISUALS, _load_config, _save_config, create_channel, design_channel
+
+    topic = f"{result.get('niche', '')} Look: {result.get('visual_style', '')}"[:200]
+    spec = design_channel(topic)
+    engine = result.get("engine") or ""
+    if engine in VISUALS:
+        spec["visuals"] = engine
+    plans = [p.get("title") for p in result.get("our_videos") or [] if isinstance(p, dict) and p.get("title")]
+    spec["first_topics"] = (plans + spec.get("first_topics", []))[:10]
+    from .competitors import too_similar
+
+    if too_similar(spec["name"], result.get("their_title") or "~"):
+        raise RuntimeError("The planned name is too close to theirs; try again.")
+    channel_id = create_channel(spec)
+    config = _load_config()
+    for row in config.get("channels", []):
+        if row.get("id") == channel_id:
+            if engine == "stick":
+                row["thumbnail_style"] = "stick"
+            row["competitors"] = [result.get("url", "")] if result.get("url") else []
+            row["seo_notes"] = [f"Title formula: {t}" for t in (result.get("title_patterns") or [])[:3]] + \
+                               [f"Beat this weak point: {w}" for w in (result.get("weak_points") or [])[:3]]
+    _save_config(config)
+    return channel_id
