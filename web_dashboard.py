@@ -5146,6 +5146,11 @@ from src.bot_api import blueprint as _bot_api_blueprint  # noqa: E402
 app.register_blueprint(_bot_api_blueprint(start_job, JOBS))
 
 
+from src.hub_embed import install as _hub_embed_install  # noqa: E402
+
+_hub_embed_install(app)  # Bot Hub tab support; no effect unless hub.py started this dashboard
+
+
 if __name__ == "__main__":
     import webbrowser
     # Starting a second copy used to fail in a way that looked like the app had
@@ -5159,7 +5164,8 @@ if __name__ == "__main__":
         raise SystemExit(1)
     print(f"Story Bot STUDIO: http://127.0.0.1:{PORT}  (close this window to stop)")
     _schedule_history_cleanup()
-    threading.Timer(1.5, lambda: webbrowser.open(f"http://127.0.0.1:{PORT}")).start()
+    if os.getenv("DASHBOARD_NO_BROWSER") != "1":  # the Bot Hub shows it in a tab instead
+        threading.Timer(1.5, lambda: webbrowser.open(f"http://127.0.0.1:{PORT}")).start()
     # The timers always run; each tick does nothing while the dashboard's
     # automation switch is off, so the switch works without a restart.
     queue_timer = threading.Timer(8.0, _schedule_auto_upload_queue)
