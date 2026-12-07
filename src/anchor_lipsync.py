@@ -5,6 +5,9 @@ once on Kaggle (kernel "ain-anchor-idles", Wan 2.2); clips 1, 2, 3, 4 and 6 are
 in data/presenter/anchor_idles/. Clip 5 has a hand gesture and is never used:
 the owner wants head, eyes and lips only.
 
+She wears a different outfit in each video (anchor_outfits.py): each outfit has
+its own idle clips in data/presenter/outfits/<n>/; these are outfit 0.
+
 For each long video:
   1. start_anchor_job(), right after the voices are made: five scenes are
      picked, each gets a silent base clip (idle clips joined to the scene's
@@ -109,14 +112,15 @@ def _duration(path: Path) -> float:
     return _audio_duration(path)
 
 
-def _base_clip(seconds: float, out: Path, seed: str) -> None:
-    """Idle clips one after another, 25 fps, silent, cut to `seconds`."""
-    order = list(IDLE_CLIPS)
+def _base_clip(seconds: float, out: Path, seed: str, idles: list[Path] | None = None) -> None:
+    """Idle clips one after another, 25 fps, silent, cut to `seconds`.
+
+    `idles`: this video's outfit's clips (anchor_outfits.py); the original ones by default."""
+    order = list(idles) if idles else [IDLE_DIR / f"idle_{number}.mp4" for number in IDLE_CLIPS]
     random.Random(seed).shuffle(order)
     clips, total = [], 0.0
     while total < seconds + 0.5:
-        number = order[len(clips) % len(order)]
-        clips.append(IDLE_DIR / f"idle_{number}.mp4")
+        clips.append(order[len(clips) % len(order)])
         total += 3.375
     from .visuals import ffmpeg_bin
 
@@ -150,11 +154,16 @@ def _start(run_dir: Path, voices: list[Path]) -> dict:
     shutil.rmtree(job_dir, ignore_errors=True)
     data = job_dir / "data"
     data.mkdir(parents=True)
+    from .anchor_outfits import for_run
+
+    # A different outfit in each video, the same one as on its thumbnail.
+    outfit = for_run(run_dir)
+    idles = list(outfit.idles) if outfit else None
     for number in scenes:
         voice = voices[number - 1]
         _run([ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(voice),
               "-ar", "16000", "-ac", "1", str(data / f"voice_{number:02}.wav")])
-        _base_clip(_duration(voice), data / f"base_{number:02}.mp4", f"{run_dir.name}:{number}")
+        _base_clip(_duration(voice), data / f"base_{number:02}.mp4", f"{run_dir.name}:{number}", idles)
     stamp = re.sub(r"[^0-9]", "", run_dir.name)[:14] or str(int(time.time()))
     dataset = f"{user}/ain-anchor-{stamp}"
     (data / "job.txt").write_text(dataset, encoding="utf-8")

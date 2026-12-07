@@ -128,7 +128,10 @@ def compose_news_thumbnail(lesson: Lesson, art_path: Path | None, output_path: P
             f"scale={_BOX_W}:{_BOX_H},drawbox=x=0:y=0:w={_BOX_W}:h={_BOX_H}:color={colour}:t=6[anchor];"
             f"[bg][anchor]overlay=x={_BOX_X}:y={_BOX_Y},{finish}"
         )
-        inputs += ["-i", str(ANCHOR_IMAGE)]
+        from .anchor_outfits import anchor_image
+
+        # This video's outfit (anchor_outfits.py): the same one she wears in the video.
+        inputs += ["-i", str(anchor_image(output_path.parent, ANCHOR_IMAGE))]
     else:
         graph = f"[0]{picture},{finish}"
     subprocess.run(

@@ -149,7 +149,10 @@ def compose_ain_thumbnail(lesson: Lesson, art_path: Path | None, output_path: Pa
     current = "bg"
     if show_anchor:
         w, h, x, ay = _ANCHOR_CROP
-        inputs += ["-i", str(ANCHOR_IMAGE)]
+        from .anchor_outfits import anchor_image
+
+        # This video's outfit (anchor_outfits.py): the same one she wears in the video.
+        inputs += ["-i", str(anchor_image(output_path.parent, ANCHOR_IMAGE))]
         parts += [
             f"[2]crop={w}:{h}:{x}:{ay},scale=-2:{THUMB_HEIGHT}[anchor]",
             f"[{current}][anchor]overlay=-20:0[withanchor]",
