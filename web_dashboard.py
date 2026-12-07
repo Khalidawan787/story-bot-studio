@@ -816,6 +816,25 @@ def channels_with_visuals(engine: str) -> list:
 app.jinja_env.globals.update(link_studio_history=link_studio_history, channels_with_visuals=channels_with_visuals)
 
 
+@app.post("/seo/profile-restore")
+def seo_profile_restore():
+    """Put back the channel page values the SEO Expert's last change replaced."""
+    from src import ai_studio, channel_profile
+
+    ch = current_channel()
+    rows = [r for r in ai_studio.latest(ch.id, "channel_profile", 10)
+            if (r.get("result") or {}).get("old") and not r["result"].get("restored")]
+    if not rows:
+        flash("There is no channel page change to undo.", "error")
+        return _back(ch, "seo")
+    try:
+        fields = channel_profile.restore(ch, rows[0]["result"])
+        flash(f"Channel page restored: {', '.join(fields)}.", "ok")
+    except Exception as exc:
+        flash(f"Could not restore the channel page: {exc}", "error")
+    return _back(ch, "seo")
+
+
 def _guardian_view() -> dict:
     """This PC's Guardian, and the GitHub runs' Guardian (from the loaded GitHub state)."""
     from src import guardian
@@ -4462,6 +4481,14 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
     <div style="margin-top:14px"><b>🤖 Applied by the SEO Expert</b> <span class="hint">These settings changed by themselves and every new video uses them. Change one yourself and yours wins.</span></div>
     <ul style="margin:6px 0 0 18px">{% for line in a.applied.applied %}<li>{{line}}</li>{% endfor %}</ul>
     {% if a.applied.advice %}<div class="hint" style="margin-top:6px">Only advice (no setting can do these): {{ a.applied.advice|length }} point(s) below.</div>{% endif %}
+    {% endif %}
+    {% if a.profile %}{% set pr = a.profile %}
+    <div style="margin-top:14px"><b>📺 Channel page updated by the SEO Expert</b> <span class="hint">About text, channel tags, country, language and the trailer for new visitors, from this audit. The name, picture, email and password are never touched.</span></div>
+    {% if pr.error %}<div style="color:var(--err);font-size:13px;margin-top:4px">Not updated: {{pr.error}}</div>
+    {% elif pr.changed %}<ul style="margin:6px 0 0 18px;font-size:13px">{% for k in pr.changed %}<li><b>{{ {'description':'About text','keywords':'Channel tags','country':'Country','defaultLanguage':'Language','unsubscribedTrailer':'Trailer for new visitors'}.get(k, k) }}</b>: {% if k == 'unsubscribedTrailer' %}<a href="https://youtu.be/{{pr.new[k]}}" target="_blank">{{pr.new[k]}}</a>{% else %}{{ pr.new[k][:300] }}{% if pr.new[k]|length > 300 %}...{% endif %}{% endif %}
+      {% if pr.old[k] %}<details style="display:inline"><summary class="hint" style="display:inline">before</summary><div class="muted">{{ pr.old[k][:600] }}</div></details>{% endif %}</li>{% endfor %}</ul>
+    <form method="post" action="/seo/profile-restore" style="margin-top:6px" onsubmit="return confirm('Put the channel page back as it was before this change?')"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">↩ Restore the previous channel page</button></form>
+    {% else %}<div class="hint">{{ pr.note or pr.skipped or 'No change needed.' }}</div>{% endif %}
     {% endif %}
     {% if a.problems %}
     <div style="margin-top:14px"><b>3 things to do now</b></div>

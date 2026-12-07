@@ -244,7 +244,6 @@ def seo_audit(channel) -> dict:
         "Give 5-8 problems, 10-15 keywords, 8 topics, 4 title formulas.", strong=True)
     result["videos_seen"] = len(videos)
     result["data_used"] = used
-    _save(channel.id, "seo_audit", result)
     # The fixable points go into the channel's settings (seo_apply.py).
     try:
         from .seo_apply import apply_audit
@@ -252,6 +251,15 @@ def seo_audit(channel) -> dict:
         result["applied"] = apply_audit(channel, result)
     except Exception as exc:
         print(f"[seo] audit not applied: {exc}")
+    # The channel's own page: About text, channel tags, country, language, trailer.
+    try:
+        from .channel_profile import apply_audit as apply_profile
+
+        result["profile"] = apply_profile(channel, result)
+    except Exception as exc:
+        print(f"[seo] channel page not updated: {exc}")
+    # Saved last, so the dashboard shows what was applied with the audit.
+    _save(channel.id, "seo_audit", result)
     return result
 
 
