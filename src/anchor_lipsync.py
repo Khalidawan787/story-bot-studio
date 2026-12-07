@@ -60,7 +60,10 @@ src = os.path.dirname(job)
 sh("pip install -q uv && uv python install 3.10 -q && uv venv -q /tmp/ls --python 3.10")
 PY = "/tmp/ls/bin/python"
 sh("git clone -q https://github.com/bytedance/LatentSync /tmp/LatentSync")
-sh(f"cd /tmp/LatentSync && uv pip install -q --python {PY} -r requirements.txt huggingface_hub")
+# LatentSync pins mediapipe==0.10.11, which PyPI no longer has; 0.10.21 is the
+# newest with Linux py3.10 wheels. Inference never imports mediapipe.
+open("/tmp/override.txt", "w").write("mediapipe==0.10.21\\n")
+sh(f"cd /tmp/LatentSync && uv pip install -q --python {PY} -r requirements.txt --override /tmp/override.txt huggingface_hub")
 sh(f"cd /tmp/LatentSync && {PY} -c \\"from huggingface_hub import hf_hub_download as d; "
    "d('ByteDance/LatentSync-1.5','whisper/tiny.pt',local_dir='checkpoints'); "
    "d('ByteDance/LatentSync-1.5','latentsync_unet.pt',local_dir='checkpoints')\\"")
