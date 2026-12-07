@@ -1,0 +1,438 @@
+{
+  "kids": {
+    "keywords": {
+      "value": [
+        "kids songs",
+        "kids christmas songs",
+        "learn colors for toddlers",
+        "animal sounds for kids",
+        "counting for kids",
+        "science experiments for kids",
+        "days of the week song",
+        "kids holiday music",
+        "body parts for kids",
+        "alphabet letters for kids",
+        "monster truck for kids",
+        "shapes for kids"
+      ],
+      "base": null,
+      "at": "2026-12-07T20:28:40+00:00"
+    },
+    "ideas": {
+      "value": [
+        "Monster Truck Colors for Kids: Can You Drive With Blippi Style?",
+        "Kids Christmas Songs: Jingle Bells and Holiday Fun!",
+        "Science Slime Experiments for Kids: Can We Mix Colors?",
+        "Counting for Kids: Can You Count Ten Christmas Ornaments?",
+        "Animal Sounds for Kids: Can You Guess Farm Friends?",
+        "Days of the Week Song: Sammy the Squirrel's Calendar",
+        "Learn Colors with Surprise Eggs: Red, Green, and Blue!",
+        "Vehicle Race for Kids: Cars on Land, Air, and Sea!"
+      ],
+      "base": null,
+      "at": "2026-12-07T20:28:40+00:00"
+    },
+    "early_subscribe_call": {
+      "value": true,
+      "base": null,
+      "at": "2026-12-07T20:28:40+00:00"
+    },
+    "seo_notes": {
+      "value": [
+        "Title formula: Monster Truck [Keyword] for Kids: Can You [Action]? | [Benefit]",
+        "Title formula: Kids Christmas Songs: [Song Name] and Holiday Fun for Toddlers",
+        "Title formula: Science Slime Experiments: Can We Mix [Color] and [Color]?",
+        "Title formula: Counting for Kids: Can You Count Ten [Object] in the Garden?",
+        "Fix: Incorporate high-demand competitor concepts like slime experiments and vehicle races into titles to capture trending search volume.",
+        "Fix: Improve the first 3 seconds of every video with an engaging hook and interactive question to prevent immediate drop-off.",
+        "Fix: Always place the exact target keyword and a curiosity hook within the first 150 characters of the video description.",
+        "Fix: Align video titles and tags with autocomplete search terms such as 'kids christmas songs' and basic learning queries."
+      ],
+      "base": null,
+      "at": "2026-12-07T20:28:40+00:00"
+    }
+  },
+  "crime": {
+    "keywords": {
+      "value": [
+        "crime story",
+        "true crime stories",
+        "bonnie and clyde",
+        "true crime",
+        "bumpy johnson",
+        "crime stories",
+        "crime documentary",
+        "billy the kid",
+        "john dillinger",
+        "true crime chronicles",
+        "wyatt earp",
+        "pablo escobar story",
+        "ned kelly",
+        "crime brief"
+      ],
+      "base": null,
+      "at": "2026-12-07T20:28:57+00:00"
+    },
+    "ideas": {
+      "value": [
+        "Bumpy Johnson: Harlem's Most Feared Boss",
+        "Billy the Kid: The True Outlaw Story",
+        "Bonnie and Clyde: The Final Ambush",
+        "John Dillinger: Public Enemy Number One",
+        "Pablo Escobar: The Fall of a Kingpin",
+        "Wyatt Earp: Lawman and Gunfighter",
+        "John Gotti: The Fall of the Teflon Don",
+        "Ned Kelly: The Armoured Bushranger"
+      ],
+      "base": null,
+      "at": "2026-12-07T20:28:57+00:00"
+    },
+    "title_limit": {
+      "value": 70,
+      "base": null,
+      "at": "2026-12-07T20:28:57+00:00"
+    },
+    "seo_notes": {
+      "value": [
+        "Title formula: [Criminal Name]: The True Crime Story | [Main Keyword]",
+        "Title formula: Why [Criminal Name] Made This Fatal Mistake | Crime Story",
+        "Title formula: Could [Criminal Name] Have Survived This Final Stand? | True Crime",
+        "Title formula: Inside the Rise and Fall of [Criminal Name] | Crime Documentary",
+        "Fix: Add high-performing search terms like 'true crime stories', 'crime documentary', and 'true crime' to the channel's core SEO keyword settings.",
+        "Fix: Implement a standardized 10-15 tag template featuring specific names first, followed by broader terms like 'true crime story'.",
+        "Fix: Rewrite the opening 150 characters of all video descriptions to immediately include the exact subject's name and a compelling narrative hook.",
+        "Fix: Produce and optimize targeted shorts and long-form videos specifically answering these exact high-demand search queries."
+      ],
+      "base": null,
+      "at": "2026-12-07T20:28:57+00:00"
+    }
+  },
+  "motivation": {
+    "keywords": {
+      "value": [
+        "motivational speech",
+        "motivation",
+        "motivational video",
+        "stories about resilience",
+        "silent motivational video",
+        "morning motivation",
+        "mindset",
+        "inspiration story",
+        "extreme motivation",
+        "motivational songs",
+        "rebuild yourself",
+        "overcoming adversity"
+      ],
+      "base": null,
+      "at": "2026-12-07T20:29:23+00:00"
+    },
+    "ideas": {
+      "value": [
+        "Motivational Speech: Rebuild Yourself and Focus",
+        "Morning Motivation to Start Your Day Right",
+        "The Power of Resilience: Stories That Inspire",
+        "Silent Motivational Speech for Deep Focus",
+        "No One Is Coming to Save You: Motivational Speech",
+        "The Cost of Greatness: A Motivational Speech",
+        "Warrior Mindset: Powerful Motivational Speech",
+        "Believe You Are Enough: Morning Motivation"
+      ],
+      "base": null,
+      "at": "2026-12-07T20:29:23+00:00"
+    },
+    "title_limit": {
+      "value": 70,
+      "base": null,
+      "at": "2026-12-07T20:29:23+00:00"
+    },
+    "seo_notes": {
+      "value": [
+        "Title formula: Keyword: Clear Benefit | Motivational Story (e.g., Motivational Speech: Rebuild Yourself | Motivational Story)",
+        "Title formula: The [Key Concept]: [Actionable Benefit] (e.g., The Morning Routine: How to Master Your Mindset)",
+        "Title formula: Why [Action] Changes Everything | Motivational Speech (e.g., Why Total Focus Changes Everything | Motivational Speech)",
+        "Title formula: The Truth About [Topic]: A Motivational Speech (e.g., The Truth About Resilience: A Motivational Speech)",
+        "Fix: Add high-intent core channel keywords in the studio settings matching high-volume terms like motivational speech and motivation.",
+        "Fix: Repackage long-form metadata using proven search terms and front-load the core keyword in the first 150 characters of the description.",
+        "Fix: Restructure the first spoken lines to immediately deliver a high-stakes benefit or question without slow intros.",
+        "Fix: Integrate clear search terms alongside the creative titles to capture active search demand."
+      ],
+      "base": null,
+      "at": "2026-12-07T20:29:23+00:00"
+    }
+  },
+  "trending": {
+    "keywords": {
+      "value": [
+        "trending world news",
+        "ukraine war news update",
+        "trump policy updates",
+        "rohingya news",
+        "middle east conflict updates",
+        "melbourne stars vs melbourne renegades",
+        "global economy crisis",
+        "international court ruling",
+        "ipl retention updates",
+        "breaking world news explained",
+        "nassr match highlights",
+        "space exploration news",
+        "european cost of living",
+        "geopolitics explained",
+        "asia cup cricket results"
+      ],
+      "base": null,
+      "at": "2026-12-07T20:29:24+00:00"
+    },
+    "ideas": {
+      "value": [
+        "US Warns Ukraine War Could Spread to NATO",
+        "Why Trump's Approval Rating Keeps Dropping",
+        "Russian Drone Strikes Kill 25 in Ukraine",
+        "Marco Rubio Discusses Iranian Economy Troubles",
+        "El Salvador Mass Trial for 560 Gang Members",
+        "Israel Settlers Set Fire to West Bank Churches",
+        "Israel Soldiers Haunted by Gaza Syndrome",
+        "Why North Korea Leader Avoids Flying Abroad"
+      ],
+      "base": null,
+      "at": "2026-12-07T20:29:24+00:00"
+    },
+    "title_limit": {
+      "value": 70,
+      "base": null,
+      "at": "2026-12-07T20:29:24+00:00"
+    },
+    "early_subscribe_call": {
+      "value": true,
+      "base": null,
+      "at": "2026-12-07T20:29:24+00:00"
+    },
+    "seo_notes": {
+      "value": [
+        "Title formula: Keyword: Clear Benefit or Explanation | Trending World News Explained (e.g., Ukraine War: What New NATO Warnings Mean | Trending World News Explained)",
+        "Title formula: Subject Action Update: Question Formulation (e.g., Trump Approval Rating: Why Is Support Dropping So Fast? | Trending World News Explained)",
+        "Title formula: Global Event Results Explained Clearly (e.g., El Salvador Mass Trial: 560 Gang Members Face Court | Trending World News Explained)",
+        "Title formula: Direct Fact-Based Headline with Curiosity Gap (e.g., Russian Drone Strikes: The Latest Casualties in Ukraine | Trending World News Explained)",
+        "Fix: Establish a consistent core set of global news and trending keywords in the channel settings and apply them to all uploads.",
+        "Fix: Condense the intro hook for sports content and lead immediately with the match outcome or major controversy to retain viewers.",
+        "Fix: Structure long-form titles around high-demand search questions and ensure the first 150 characters of the description contain the primary keyword.",
+        "Fix: Rapidly produce concise explanatory summaries of breaking political and international developments within 12 hours of their peak."
+      ],
+      "base": null,
+      "at": "2026-12-07T20:29:24+00:00"
+    }
+  },
+  "world_valor_chronicles": {
+    "keywords": {
+      "value": [
+        "true story",
+        "biography",
+        "life story",
+        "real heroes",
+        "sports legends",
+        "sitting bull",
+        "clara barton",
+        "neil armstrong first step",
+        "katherine johnson nasa story",
+        "nighttime biographies",
+        "historical mistakes",
+        "military history",
+        "cricket legends",
+        "famous scientists",
+        "great leaders",
+        "bollywood stars",
+        "hollywood stars"
+      ],
+      "base": [
+        "true story",
+        "biography",
+        "life story",
+        "real heroes",
+        "cricket legends",
+        "sports legends",
+        "famous scientists",
+        "great leaders",
+        "bollywood stars",
+        "hollywood stars"
+      ],
+      "at": "2026-12-07T20:29:39+00:00"
+    },
+    "ideas": {
+      "value": [
+        "Sitting Bull's True Story: The Legend Behind the Battle",
+        "Clara Barton: The True Story Behind the Red Cross",
+        "Katherine Johnson: The NASA Story They Don't Teach",
+        "Desmond Vail: The Untold True Story",
+        "Edmund Hillary: The True Story of Scaling Everest",
+        "The Stupidest Tactical Mistakes Ever Made in History",
+        "Wilma Rudolph: The True Story of an Olympic Icon",
+        "George Washington Carver: The True Story of Innovation",
+        "The Untold Life of a Cricket Legend",
+        "How a Scientist Changed the World",
+        "From Nothing to a Film Superstar",
+        "The Leader Who Built a Nation",
+        "Real Heroes Who Saved Lives"
+      ],
+      "base": [
+        "The Untold Life of a Cricket Legend",
+        "How a Scientist Changed the World",
+        "From Nothing to a Film Superstar",
+        "The Leader Who Built a Nation",
+        "Real Heroes Who Saved Lives"
+      ],
+      "at": "2026-12-07T20:29:39+00:00"
+    },
+    "seo_suffix": {
+      "value": "",
+      "base": "| Echoes of Greatness",
+      "at": "2026-12-07T20:29:39+00:00"
+    },
+    "seo_notes": {
+      "value": [
+        "Title formula: [Figure Name]: The True Story of [Major Achievement]",
+        "Title formula: Could [Historical Figure] Have Prevented [Major Event]?",
+        "Title formula: [Figure Name]: The Untold Biography of a Legend",
+        "Title formula: Why [Figure Name] Remains History's Greatest [Profession]",
+        "Fix: Repackage and optimize the title and first 150 characters of the description for search alignment before publishing long-form historical content.",
+        "Fix: Audit script hooks to ensure the first 3 seconds match the title's implied promise.",
+        "Fix: Manually track CTR in YouTube Studio for top-performing short IDs like nUGEIyuHBnA (63 views) to benchmark thumbnail success.",
+        "Fix: Expand biographical angles to include lesser-known historical mechanics, military gear used by real heroes, or tactical mistakes from historical battles."
+      ],
+      "base": null,
+      "at": "2026-12-07T20:29:39+00:00"
+    }
+  },
+  "snugglemoon_stories": {
+    "keywords": {
+      "value": [
+        "bedtime stories for kids",
+        "calming stories for sleep",
+        "soft sleep tales",
+        "children's audio stories",
+        "goodnight tales",
+        "relaxing kids stories",
+        "calming stories for preschoolers",
+        "children's audio bedtime stories",
+        "sleep stories for children",
+        "story time for sleep",
+        "gentle fantasy stories",
+        "audio stories",
+        "calming stories",
+        "dreamy children's stories",
+        "preschool bedtime stories"
+      ],
+      "base": [
+        "bedtime stories for kids",
+        "sleep stories for children",
+        "calming stories",
+        "goodnight tales",
+        "children's audio stories",
+        "relaxing kids stories",
+        "story time for sleep",
+        "dreamy children's stories",
+        "preschool bedtime stories",
+        "gentle fantasy stories"
+      ],
+      "at": "2026-12-07T20:31:18+00:00"
+    },
+    "ideas": {
+      "value": [
+        "Calming Stories for Sleep: The Gift of a Quiet Evening",
+        "Bedtime Stories for Kids: The Forest Bathing Lullaby",
+        "Soft Sleep Tales: When the Fog Rolls In",
+        "Children's Audio Stories: Crisp Air and Cozy Plans",
+        "Calming Stories for Sleep: A Brain Floss Journey",
+        "Bedtime Stories for Kids: Not Sleepy Yet?",
+        "Soft Sleep Tales: Your Thumb Needs 20 Seconds Off",
+        "Children's Audio Stories: A Little Shimmer of Light",
+        "The Star-Gazing Bunny's Big Adventure",
+        "The Sleepy Cloud Who Painted Dreams",
+        "When the Moon Whispered a Secret",
+        "The Little Firefly Who Found His Glow",
+        "Journey to the Land of Soft Pillows"
+      ],
+      "base": [
+        "The Star-Gazing Bunny's Big Adventure",
+        "The Sleepy Cloud Who Painted Dreams",
+        "When the Moon Whispered a Secret",
+        "The Little Firefly Who Found His Glow",
+        "Journey to the Land of Soft Pillows"
+      ],
+      "at": "2026-12-07T20:31:18+00:00"
+    },
+    "title_limit": {
+      "value": 70,
+      "base": null,
+      "at": "2026-12-07T20:31:18+00:00"
+    },
+    "early_subscribe_call": {
+      "value": true,
+      "base": null,
+      "at": "2026-12-07T20:31:18+00:00"
+    },
+    "seo_notes": {
+      "value": [
+        "Title formula: Bedtime Stories for Kids: [Benefit or Character] for Sweet Dreams",
+        "Title formula: Calming Stories for Sleep: [Topic] to Help You Wind Down",
+        "Title formula: Soft Sleep Tales: [Action] in a Gentle Nighttime Journey",
+        "Title formula: Children's Audio Stories: [Noun] That Whispers You to Sleep",
+        "Fix: Optimize long-form metadata using proven high-demand keywords like 'calming stories for sleep' and ensure the first 150 characters of the description hook the viewer immediately.",
+        "Fix: Integrate exact-match autocomplete terms directly into titles to capture high-intent search volume.",
+        "Fix: Rewrite all video descriptions to feature the exact search keyword and an engaging hook in the very first sentence.",
+        "Fix: Align topic selection with proven competitor trends like sensory escapes and cozy bathroom/evening wind-downs."
+      ],
+      "base": null,
+      "at": "2026-12-07T20:31:18+00:00"
+    }
+  },
+  "ain_news_alert": {
+    "keywords": {
+      "value": [
+        "nhl power rankings",
+        "trending news today",
+        "south dakota state basketball",
+        "iowa women's basketball",
+        "nhl standings",
+        "fantasy news today",
+        "weather disruption news",
+        "supreme court updates",
+        "college basketball live",
+        "breaking news alerts",
+        "ncaa wbb live",
+        "nhl news and rumors",
+        "basketball news",
+        "severe storm warnings",
+        "sports updates today"
+      ],
+      "base": null,
+      "at": "2026-12-07T20:31:19+00:00"
+    },
+    "ideas": {
+      "value": [
+        "U.S. Air Defenses and Recent Security Alerts",
+        "Southern California Storm and Flood Rescues",
+        "Kyiv Drone Strikes and European Security",
+        "NHL Power Rankings and Standings Update",
+        "South Dakota State Basketball Game Insights",
+        "Iowa Women's Basketball Season Updates",
+        "JFK Killer Report and Historical Files",
+        "Major New School Lunch Policy Changes"
+      ],
+      "base": null,
+      "at": "2026-12-07T20:31:19+00:00"
+    },
+    "seo_notes": {
+      "value": [
+        "Title formula: Keyword: Clear Benefit or Fact in Under 70 Chars (e.g., NHL Power Rankings: Who Takes the Number One Spot Today)",
+        "Title formula: Keyword Update: Question About Recent Events? (e.g., Southern California Storm: Could More Flooding Hit Today)",
+        "Title formula: Breaking News: Direct Summary of Event (e.g., Supreme Court Ruling: Key Details on the Latest Decision)",
+        "Title formula: Keyword Focus: What Viewers Need to Know (e.g., Iowa Women's Basketball: Latest Standings and Matchup News)",
+        "Fix: Re-align titles with high-velocity search terms derived from current trending news and verified channel search queries.",
+        "Fix: Improve the first 3 seconds of every video to instantly deliver on the title's promise and reduce drop-off.",
+        "Fix: Implement the core niche keywords identified in analytics across the channel settings and all new metadata.",
+        "Fix: Adopt structured title formulas that place the main keyword early and integrate a clear, truthful benefit or question."
+      ],
+      "base": null,
+      "at": "2026-12-07T20:31:19+00:00"
+    }
+  }
+}
