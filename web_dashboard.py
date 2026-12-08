@@ -4482,7 +4482,7 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
         {% set a = studio.audit.result if studio.audit else {} %}
         <div class="st-big" style="color:{{ 'var(--ok)' if (a.score or 0) >= 70 else 'var(--warn)' }}">{{ a.score or '–' }}<span class="muted" style="font-size:15px">/100</span></div>
         <div><b>Channel SEO score</b>
-          <div class="hint">{% if studio.audit %}{{studio.audit.created_at[:10]}} · {{ a.videos_seen }} videos · {{ 'with Analytics' if (a.data_used or {}).analytics else 'without Analytics' }}{% else %}No audit yet{% endif %}</div></div>
+          <div class="hint">{% if studio.audit %}{{studio.audit.created_at[:10]}} · {{ a.videos_seen }} videos · {{ 'with Analytics' if (a.data_used or {}).analytics else 'without Analytics' }}{% if a.scorecard %} · measured on every upload's title, description and tags{% if a.ai_score %} (AI opinion: {{a.ai_score}}){% endif %}{% endif %}{% else %}No audit yet{% endif %}</div></div>
       </div>
       <div class="row" style="gap:8px">
         <form method="post" action="/studio/seo-audit"><input type="hidden" name="channel" value="{{ch.id}}"><button class="green sm" type="submit">{{ 'Audit again' if studio.audit else 'Run audit' }}</button></form>
@@ -4502,6 +4502,15 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
       {% if pr.old[k] %}<details style="display:inline"><summary class="hint" style="display:inline">before</summary><div class="muted">{{ pr.old[k][:600] }}</div></details>{% endif %}</li>{% endfor %}</ul>
     <form method="post" action="/seo/profile-restore" style="margin-top:6px" onsubmit="return confirm('Put the channel page back as it was before this change?')"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">↩ Restore the previous channel page</button></form>
     {% else %}<div class="hint">{{ pr.note or pr.skipped or 'No change needed.' }}</div>{% endif %}
+    {% endif %}
+    {% if a.scorecard and a.scorecard.points_lost %}{% set sc = a.scorecard %}
+    <div style="margin-top:14px"><b>📏 Where the points were lost</b> <span class="hint">Rules, not opinion: the same upload always gets the same score. Fix these and the score goes up.</span></div>
+    <table style="width:100%;border-collapse:collapse;margin:6px 0;font-size:13px">{% for p in sc.points_lost[:8] %}<tr style="border-top:1px solid var(--line)"><td>{{p.meaning}}</td><td class="muted" style="width:120px">{{p.videos}} of {{sc.videos_checked}} videos</td><td style="width:70px;color:var(--warn)">-{{p.avg_points}}</td></tr>{% endfor %}</table>
+    {% if sc.unsupported_keywords %}<div class="hint">Channel keywords no recent video is about (removed by the audit): {{ sc.unsupported_keywords|join(', ') }}</div>{% endif %}
+    <details class="st-more"><summary>Every upload's score</summary>
+      <table style="width:100%;border-collapse:collapse;font-size:13px">{% for v in sc.videos %}<tr style="border-top:1px solid var(--line);vertical-align:top"><td style="width:46px"><b style="color:{{ 'var(--ok)' if v.score >= 80 else 'var(--warn)' }}">{{v.score}}</b></td><td><a href="https://youtu.be/{{v.id}}" target="_blank">{{v.title[:70]}}</a><div class="hint">{{v.views}} views · {{v.age_days}} days{% if v.outlier %} · {{v.outlier}}x the median of same-age uploads{% endif %}</div>{% for f in v.fails %}<div class="muted">• {{f.check.replace('_',' ')}}: {{f.detail[:120]}}</div>{% endfor %}</td></tr>{% endfor %}</table>
+    </details>
+    {% if a.fix_drafts %}<div class="hint" style="margin-top:6px">✍️ Rewrite drafts ready for {{ a.fix_drafts|length }} weakest upload(s){% for d in a.fix_drafts %}: <b>{{d.title[:40]}}</b> {{d.before}}→{{d.after or '?'}}{% endfor %}. Open each one in the video SEO tool below and press Apply only if you agree; nothing changes on YouTube by itself.</div>{% endif %}
     {% endif %}
     {% if a.problems %}
     <div style="margin-top:14px"><b>3 things to do now</b></div>

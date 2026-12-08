@@ -207,6 +207,33 @@ _SEO_RULES = (
 )
 
 
+# How many of the weakest uploads get a rewrite draft with each audit.
+FIX_DRAFTS = 3
+
+
+def _claim_sources(videos: list[dict]) -> dict[str, str]:
+    """Wikipedia text for uploads whose title makes a strong claim, so the
+    scorecard checks the claim against the source (video id -> article text)."""
+    from urllib.parse import unquote
+
+    from .seo_scorecard import _CLAIM_WORDS
+
+    out: dict[str, str] = {}
+    for v in videos:
+        if not any(re.search(rf"\b{re.escape(c)}\b", v["title"].lower()) for c in _CLAIM_WORDS):
+            continue
+        match = re.search(r"en\.wikipedia\.org/wiki/([^\s)]+)", v.get("description") or "")
+        if not match:
+            continue
+        try:
+            from .verified_facts import fetch_article
+
+            out[v["id"]] = fetch_article(unquote(match.group(1)).replace("_", " ")).text
+        except Exception as exc:
+            print(f"[seo] source for {v['id']} unavailable: {exc}")
+    return out
+
+
 def seo_audit(channel) -> dict:
     """Review the whole channel: what works, what to fix, keywords and next topics."""
     from .competitors import overview
@@ -227,16 +254,26 @@ def seo_audit(channel) -> dict:
     data, used = _data_block(summary, demand, {v["id"]: v["title"] for v in videos})
     theirs = "\n".join(f"- {v['ratio']}x their usual | {v['views']} views | {v['title']}"
                        for v in overview(channel.id, 20)["videos"]) or "- (no competitors set)"
+    # Measured checks on every upload's title, description and tags
+    # (seo_scorecard.py): the score comes from these, not from the AI.
+    from .seo_scorecard import audit as score_uploads, prompt_block
+
+    card = score_uploads(channel, videos, _claim_sources(videos))
     result = _ai(
         f"{_SEO_RULES}\n\n{_channel_brief(channel)}\n\nOur latest videos (views so far):\n{ours}\n\n"
+        f"{prompt_block(card)}\n\n"
         f"Competitors' best recent videos (views per day against their usual):\n{theirs}\n\n{data}\n\n"
         "Audit this channel's YouTube SEO. Base every point on the numbers above and name them "
         "(a video by its TITLE, a search term, a % watched); where a number is missing, say so instead "
         "of guessing. Impressions and click-through rate are not available unless listed above. "
+        "Start from the measured checks: the biggest point losses are the first problems. Mark each "
+        "problem as 'observed' (the data above shows it) or 'hypothesis' (a likely cause to test), and "
+        "never present a hypothesis as fact. Do not invent search volumes or retention numbers. "
         "Return JSON only:\n"
         '{"score": <0-100>, "summary": "<3 sentences>", '
         '"strengths": ["..."], '
-        '"problems": [{"issue": "...", "why": "...", "fix": "..."}], '
+        '"problems": [{"issue": "...", "kind": "observed|hypothesis", "evidence": "<the number or video>", '
+        '"why": "...", "fix": "..."}], '
         '"keywords": [{"term": "...", "intent": "what the viewer wants", "use_in": "title|tags|description"}], '
         '"topics": [{"title": "<our original title>", "why": "<evidence from the data above>", '
         '"search_intent": "...", "hook": "<first spoken line>"}], '
@@ -244,6 +281,20 @@ def seo_audit(channel) -> dict:
         "Give 5-8 problems, 10-15 keywords, 8 topics, 4 title formulas.", strong=True)
     result["videos_seen"] = len(videos)
     result["data_used"] = used
+    result["ai_score"] = result.get("score")
+    if card.get("score") is not None:
+        result["score"] = card["score"]
+    result["scorecard"] = {**card, "videos": card["videos"][:30]}
+    # Ready-to-approve rewrites for the weakest uploads; nothing goes to
+    # YouTube until the owner presses Apply on the video's SEO card.
+    result["fix_drafts"] = []
+    for row in [r for r in card["videos"] if r["score"] < 70][:FIX_DRAFTS]:
+        try:
+            draft = seo_for_video(channel, row["id"])
+            result["fix_drafts"].append({"id": row["id"], "title": row["title"],
+                                         "before": row["score"], "after": (draft.get("checks") or {}).get("after")})
+        except Exception as exc:
+            print(f"[seo] no draft for {row['id']}: {exc}")
     # The fixable points go into the channel's settings (seo_apply.py).
     try:
         from .seo_apply import apply_audit
@@ -308,6 +359,18 @@ def seo_for_video(channel, video_id: str) -> dict:
         strong=True)
     result = _clean_seo(result, video)
     result["data_used"] = used
+    # The same measured checks as the audit, on the old and the drafted copy.
+    try:
+        from .seo_scorecard import check_video
+
+        best = result["titles"][result["best"]] if result.get("titles") else video["title"]
+        before = check_video(video, channel)
+        after = check_video({**video, "title": best, "description": result["description"],
+                             "tags": result["tags"]}, channel)
+        result["checks"] = {"before": before["score"], "after": after["score"],
+                            "still_failing": [f"{f['check']}: {f['detail']}" for f in after["fails"]]}
+    except Exception as exc:
+        print(f"[seo] draft not scored: {exc}")
     _save(channel.id, "seo_video", result, target=video_id, title=video["title"])
     return result
 

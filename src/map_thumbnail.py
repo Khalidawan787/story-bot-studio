@@ -42,7 +42,31 @@ def clean_frame(run_dir: Path, seconds: float, out: Path) -> Path:
     return out
 
 
-def _headline(title: str) -> tuple[str, set[str]]:
+def _subjects(run_dir: Path) -> list[str]:
+    """The video's main names (Wikipedia article, then the narration's most used
+    names) from the run's story.json; [] when there is none."""
+    try:
+        from .title_check import main_entities
+
+        story = json.loads((Path(run_dir) / "story.json").read_text(encoding="utf-8"))
+        lines = [str(row.get("text") or "") for row in story.get("lines") or []]
+        return main_entities(str(story.get("source_title") or ""), lines, limit=3)
+    except Exception:
+        return []
+
+
+def _same_subject(headline: str, subjects: list[str]) -> bool:
+    """True when the headline names one of the video's main names (or there are none to check)."""
+    from .title_check import _JOINERS, _NOT_ENTITY, _stem, _words
+
+    wanted = {_stem(w) for name in subjects for w in _words(name)
+              if w not in _NOT_ENTITY and w not in _JOINERS and len(w) > 2}
+    if not wanted:
+        return True
+    return bool(wanted & {_stem(w) for w in _words(headline.replace("*", ""))})
+
+
+def _headline(title: str, subjects: list[str] | None = None) -> tuple[str, set[str]]:
     """3-6 words with the punch words marked: ("why portugal *never joined spain*")."""
     text = ""
     try:
@@ -53,8 +77,14 @@ def _headline(title: str) -> tuple[str, set[str]]:
             f"Video title: {title}\n"
             'Return ONLY JSON: {"headline": str}: 3 to 6 words, a curious hook a viewer must click, '
             "with the 1 to 3 strongest words wrapped in *stars* (e.g. \"Why Is *Africa* So *Straight?*\"). "
-            "No claim the title does not make.")
+            "Name the same place, country or event the title names"
+            + (f" ({subjects[0]})" if subjects else "") + ". No claim the title does not make.")
         text = str(raw.get("headline") or "").strip()
+        # The card must point at the title's own place: a Transnistria Short
+        # once went out with a Finland headline (Atlas Novera brief, 2026-12-09).
+        if text and not _same_subject(text, subjects or []):
+            print(f"[map thumbnail] headline {text!r} names something else; using the title")
+            text = ""
     except Exception as exc:
         print(f"[map thumbnail] headline from the title ({exc})")
     if not text or len(text.split()) > 8:
@@ -98,7 +128,7 @@ def compose(title: str, frame: Path, out: Path, vertical: bool = True, channel_i
         sd.line([(0, y), (W, y)], fill=int(200 * (1 - y / band) ** 1.4))
     card = Image.composite(Image.new("RGB", (W, H), (5, 10, 25)), card, shade)
 
-    text, marked = _headline(title)
+    text, marked = _headline(title, _subjects(Path(out).parent))
     draw = ImageDraw.Draw(card)
     size = 150 if vertical else 92
     while True:

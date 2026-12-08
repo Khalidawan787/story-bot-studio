@@ -163,6 +163,16 @@ def run_channel(channel) -> list[str]:
                 result = ai_studio.seo_for_video(channel, video["id"])
                 if result.get("warnings") or not result.get("titles"):
                     raise ValueError(f"the suggestion did not pass its checks {result.get('warnings')}")
+                # The measured checks (seo_scorecard.py) decide too: a rewrite goes
+                # up only when it scores higher and its title names the subject and
+                # makes no unproven claim.
+                checks = result.get("checks") or {}
+                if checks.get("after") is not None and checks["after"] <= int(checks.get("before") or 0):
+                    raise ValueError(f"the rewrite does not score higher ({checks.get('before')} -> {checks['after']})")
+                blocking = [f for f in checks.get("still_failing") or []
+                            if f.startswith(("title_subject", "title_claims"))]
+                if blocking:
+                    raise ValueError(f"the rewritten title still fails: {blocking[0][:150]}")
                 title = result["titles"][result.get("best", 0)]
                 changed = ai_studio.apply_seo(channel, video["id"], title, result["description"], result["tags"])
                 _log(channel.id, "seo", video["id"], video["title"], f"applied {', '.join(changed)}: {title}")

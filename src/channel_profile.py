@@ -77,7 +77,11 @@ def plan(channel, audit: dict, now: dict, videos: list[dict]) -> dict:
 
     lang = channel_language(channel)
     terms = [k.get("term") if isinstance(k, dict) else k for k in audit.get("keywords") or []]
-    result = _ai(
+    locked_about = str(getattr(channel, "about_text", "") or "").strip()
+    locked_tags = [str(k) for k in (getattr(channel, "channel_keywords", ()) or ())]
+    # Owner-approved text is put on the page as it is; the AI writes only what
+    # is not locked (Atlas Novera brief, 2026-12-09).
+    result = {"description": locked_about, "keywords": locked_tags} if locked_about and locked_tags else _ai(
         f"{_channel_brief(channel)}\nChannel tone: {getattr(channel, 'tone', '')[:300]}\n"
         f"Upload rhythm (state it truthfully): {_rhythm(channel)}\n"
         f"The channel's About text now:\n{(now.get('description') or '(empty)')[:1200]}\n\n"
@@ -92,10 +96,10 @@ def plan(channel, audit: dict, now: dict, videos: list[dict]) -> dict:
         "- tags: 10-15 search phrases real viewers type, most important first.\n"
         'Return JSON only: {"description": "...", "keywords": ["...", "..."]}', strong=True)
     new: dict = {}
-    desc = re.sub(r"[<>]", "", str(result.get("description") or "")).strip()[:1000]
-    if len(desc) >= 120 and desc != (now.get("description") or "").strip():
+    desc = locked_about or re.sub(r"[<>]", "", str(result.get("description") or "")).strip()[:1000]
+    if (len(desc) >= 120 or locked_about) and desc != (now.get("description") or "").strip():
         new["description"] = desc
-    kw = _keywords_text(list(result.get("keywords") or []) + list(getattr(channel, "keywords", ()) or ()))
+    kw = _keywords_text(locked_tags or (list(result.get("keywords") or []) + list(getattr(channel, "keywords", ()) or ())))
     if kw and kw != (now.get("keywords") or ""):
         new["keywords"] = kw
     if not now.get("country"):

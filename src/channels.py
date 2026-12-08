@@ -182,6 +182,11 @@ class Channel:
     # Free animated scenes (animation.py): "space" (3D space shots as a scene's
     # footage) and/or "animals" (doodle animal stickers over a scene). Empty = off.
     animation: tuple = ()
+    # An About text the owner approved: the weekly SEO audit puts exactly this
+    # on the channel page and no longer writes its own (channel_profile.py).
+    about_text: str = ""
+    # Approved channel tags for the channel page, used as they are (same rule).
+    channel_keywords: tuple = ()
 
     @property
     def client_secret_path(self) -> Path:

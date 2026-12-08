@@ -70,6 +70,15 @@ def plan(channel, audit: dict) -> tuple[dict, list[str], list[str]]:
     old_kw = [str(k) for k in (getattr(channel, "keywords", ()) or ())]
     terms = [_clean(k.get("term") if isinstance(k, dict) else k, 40) for k in audit.get("keywords") or []]
     terms = [t for t in terms if len(t) >= 3]
+    # Keywords none of the recent uploads is about are dropped, not kept forever
+    # ("world war battle maps" on a borders channel; seo_scorecard.py).
+    stale = {str(k).lower() for k in (audit.get("scorecard") or {}).get("unsupported_keywords") or []}
+    if stale:
+        kept = [k for k in old_kw if k.lower() not in stale]
+        if kept != old_kw:
+            changes["keywords"] = kept
+            said.append(f"keywords: removed {len(old_kw) - len(kept)} that no recent video is about")
+            old_kw = kept
     if len(terms) >= 3:
         merged = _merge(terms, old_kw, MAX_KEYWORDS)
         if merged != old_kw:

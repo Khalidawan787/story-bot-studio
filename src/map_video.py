@@ -262,7 +262,8 @@ def plan(topic: str, channel=None, source=None, long_form: bool = False) -> dict
         "You write a YouTube Short (45-60 seconds) that tells a TRUE history story on an animated "
         f"satellite map. Topic: {topic}" + source_rule + "\n\n"
         "Rules for the narration: 12-16 lines, each 5-14 words, spoken English, punchy and curious, "
-        "first line is a hook question or surprising fact. Only well "
+        "first line is a hook question or surprising fact that names the main place (the map opens on it). "
+        "Tell the events in time order, years written as digits. Only well "
         "established facts with correct dates; no invented numbers, quotes or people.\n"
         "The Short tells the WHOLE story on its own, beginning to end: the viewer must never feel "
         "it stopped halfway. The last 2 lines are the ending: what finally happened (the outcome) "
@@ -706,7 +707,30 @@ def build_for_pipeline(lesson, channel, run_dir: Path, content_type: str = "shor
         story["source_url"], story["source_title"] = article.url, article.title
         # The queued topic's title is the one that was checked and chosen; the
         # planner's own retitle once turned "Invade Canada" into "Invest Canada".
+        # It still has to name the video's place or event and make no claim the
+        # article does not support ("The Frozen Breakaway", "Rome ... Without a
+        # Single Drop of Blood"); title_check.py rewrites it when it does not.
         story["title"] = lesson.title
+        try:
+            from .genre_topics import _script_json
+            from .title_check import fix_title, years_out_of_order
+
+            said = [str(row.get("text") or "") for row in story.get("lines") or []]
+            fixed, issues = fix_title(lesson.title, article.title, article.text, said, ask=_script_json)
+            if issues:
+                print(f"[title check] {lesson.title!r} -> {fixed!r}: {'; '.join(issues)}")
+                story["title"] = fixed
+                story["title_check"] = {"original": lesson.title, "issues": issues}
+            if years_out_of_order(said) > 1:
+                story.setdefault("title_check", {})["timeline"] = "the narration's years jump backwards"
+            from .title_check import unsupported_claims
+
+            claims = {line: found for line in said if (found := unsupported_claims(line, article.text))}
+            if claims:  # reported only; script_review's Wikipedia check is the narration gate
+                story.setdefault("title_check", {})["narration_claims"] = claims
+                print(f"[title check] narration claims the source does not back: {claims}")
+        except Exception as exc:
+            print(f"[title check] skipped: {exc}")
         story_file.write_text(json.dumps(story, indent=1, ensure_ascii=False), encoding="utf-8")
     if story.get("source_url"):
         _record_source(channel, lesson.topic_key, story["source_url"], story.get("source_title", ""))
@@ -730,7 +754,8 @@ def build_for_pipeline(lesson, channel, run_dir: Path, content_type: str = "shor
     scenes = [Scene(label=f"Part {n}", line=line["text"], image=f"assets/generated/{key}_{n:02}.jpg",
                     image_prompt=f"{line['text']}, {getattr(channel, 'image_style', '')}")
               for n, line in enumerate(story["lines"], start=1)]
-    new = Lesson(topic_key=key, title=lesson.title, category=lesson.category, intro="", outro="", scenes=scenes)
+    new = Lesson(topic_key=key, title=str(story.get("title") or lesson.title), category=lesson.category,
+                 intro="", outro="", scenes=scenes)
     # The thumbnail starts from the video's own frame two thirds in, where
     # most of the map is coloured.
     gen = run_dir / "gen"
