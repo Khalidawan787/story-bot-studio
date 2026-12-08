@@ -498,10 +498,18 @@ def _verified_post(channel: Channel, work: Path) -> tuple[str, Path, str]:
                   and not _on_page(n, page_text)]
     article = photo = None
     credit = ""
-    for name in names[:12]:
+    # 25 tries, not 12: genre suggestions (deep-sea animals, stars) are often
+    # short articles, and 12 of them in a row stopped the Page's post for days.
+    for name in names[:25]:
         try:
             # The long article text: a hero's post tells the whole life, not a few lines.
-            candidate = vf.fetch_article(name, long_form=True)
+            try:
+                candidate = vf.fetch_article(name, long_form=True)
+            except RuntimeError as exc:
+                if "too short" not in str(exc):
+                    raise
+                # Too short for the long post: the 10-fact post still fits it.
+                candidate = vf.fetch_article(name)
             if candidate.title.lower() in used or _on_page(candidate.title, page_text):
                 continue
             found = _free_article_photo(candidate.title, work / "article_photo.jpg")
