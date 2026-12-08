@@ -35,6 +35,10 @@ MIN_AGE_DAYS = 3
 COOLDOWN_DAYS = 30
 
 
+# Uploads scoring this much on seo_scorecard are not rewritten by autopilot.
+SEO_GOOD_SCORE = 90
+
+
 def _on(name: str) -> bool:
     return (os.getenv(name) or "on").strip().lower() not in ("off", "false", "0", "no")
 
@@ -116,7 +120,27 @@ def candidates(channel, videos: list[dict], field: str) -> list[dict]:
     usual = statistics.median(r[0] for r in rows)
     skip = _recently_changed(channel.id, field)
     weak = [(pace, v) for pace, v in rows if pace <= usual and v["id"] not in skip]
-    return [v for _pace, v in sorted(weak, key=lambda r: r[0])]
+    if field != "title":
+        return [v for _pace, v in sorted(weak, key=lambda r: r[0])]
+    # Titles: the SEO Expert's measured scorecard picks the order. The lowest
+    # score goes first (most points to win back), the slowest pace breaks ties,
+    # and a video that already scores SEO_GOOD_SCORE or more is left alone: a
+    # rewrite there has nothing measurable to fix.
+    scored = []
+    try:
+        from .seo_scorecard import check_video, repeated_paragraphs
+
+        repeated = repeated_paragraphs(videos)
+        for pace, v in weak:
+            card = check_video(v, channel, repeated=repeated)
+            v["seo_score"] = card["score"]
+            v["seo_fails"] = [f["check"] for f in card["fails"]]
+            if card["score"] < SEO_GOOD_SCORE:
+                scored.append((card["score"], pace, v))
+    except Exception as exc:
+        print(f"[autopilot] {channel.id}: scorecard unavailable, ranking by pace only ({exc})")
+        return [v for _pace, v in sorted(weak, key=lambda r: r[0])]
+    return [v for _score, _pace, v in sorted(scored, key=lambda r: (r[0], r[1]))]
 
 
 def run_channel(channel) -> list[str]:
@@ -175,7 +199,8 @@ def run_channel(channel) -> list[str]:
                     raise ValueError(f"the rewritten title still fails: {blocking[0][:150]}")
                 title = result["titles"][result.get("best", 0)]
                 changed = ai_studio.apply_seo(channel, video["id"], title, result["description"], result["tags"])
-                _log(channel.id, "seo", video["id"], video["title"], f"applied {', '.join(changed)}: {title}")
+                _log(channel.id, "seo", video["id"], video["title"],
+                     f"applied {', '.join(changed)} (SEO score {checks.get('before')} -> {checks.get('after')}): {title}")
                 notes.append(f"[autopilot] {channel.id}: SEO on '{video['title'][:50]}' -> '{title}'")
             except Exception as exc:
                 _log(channel.id, "seo", video["id"], video["title"], f"skipped: {str(exc)[:200]}")

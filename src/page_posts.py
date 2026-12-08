@@ -485,6 +485,17 @@ def _verified_post(channel: Channel, work: Path) -> tuple[str, Path, str]:
     page_text = _squash(" ".join(_page_messages(channel.id)))
     names = [name for name in vf._listed_subjects(channel)
              if name.lower() not in used and not _on_page(name, page_text)]
+    if len(names) < 6:
+        # No list of its own (space, earth, ocean, finance) or the list is used
+        # up: subjects of the channel's own genre, each still a Wikipedia
+        # article with a free photo ("no unused real subject", 2026-12-08).
+        try:
+            extra = [str(n) for n in vf._suggested_subjects(channel, used)]
+        except Exception as exc:
+            print(f"[page_posts] {channel.id}: no suggested subjects ({exc})")
+            extra = []
+        names += [n for n in extra if n.lower() not in used and n not in names
+                  and not _on_page(n, page_text)]
     article = photo = None
     credit = ""
     for name in names[:12]:

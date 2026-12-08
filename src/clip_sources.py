@@ -222,6 +222,18 @@ def _gemini_pairs() -> list[tuple[str, str]]:
     return [pair for pair in pairs if pair not in _dead_pairs]
 
 
+def _fits(text: str, default: bool) -> bool:
+    """Gemini's {"fits": ...} answer. It sometimes comes back as a list
+    ([{"fits": false}]) or a bare true/false; a list once stopped the frame
+    check with "'list' object has no attribute 'get'" (2026-12-08)."""
+    data = json.loads(text)
+    if isinstance(data, list):
+        data = next((item for item in data if isinstance(item, (dict, bool))), default)
+    if isinstance(data, dict):
+        return bool(data.get("fits", default))
+    return data if isinstance(data, bool) else default
+
+
 def _ask_fits(parts: list[dict]) -> bool | None:
     """Gemini's yes/no on the frames, or None when no key or model will answer."""
     global _checks_off
@@ -236,7 +248,7 @@ def _ask_fits(parts: list[dict]) -> bool | None:
             with urllib.request.urlopen(gemini_request(model, key, body), timeout=60) as response:
                 payload = json.loads(response.read())
             text = payload["candidates"][0]["content"]["parts"][0]["text"]
-            return bool(json.loads(text).get("fits", False))
+            return _fits(text, False)
         except urllib.error.HTTPError as exc:
             if exc.code in (429, 403, 404):
                 # Quota or a retired model: the next key or model may still answer.
@@ -327,7 +339,7 @@ def frame_matches(clip: Path, scene: Scene, no_people: bool = False, generic: bo
             with urllib.request.urlopen(request, timeout=60) as response:
                 payload = json.loads(response.read())
             text = payload["candidates"][0]["content"]["parts"][0]["text"]
-            fits = bool(json.loads(text).get("fits", True))
+            fits = _fits(text, True)
         if not fits:
             print(f"[clips] frame does not fit '{line[:60]}'; trying another clip")
         return fits
