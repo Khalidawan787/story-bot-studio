@@ -1,0 +1,516 @@
+{
+  "kids": {
+    "keywords": {
+      "value": [
+        "learn colors for toddlers",
+        "alphabet letters for kids",
+        "days of the week song",
+        "kids christmas songs",
+        "animal sounds for kids to learn",
+        "counting for kids",
+        "science experiments for kids easy",
+        "body parts for kids",
+        "learn colors for toddlers trucks",
+        "kids songs to dance to",
+        "shapes for kids",
+        "learn colors for toddlers balls",
+        "kids songs",
+        "animal sounds for kids",
+        "science experiments for kids",
+        "kids holiday music",
+        "monster truck for kids"
+      ],
+      "base": null,
+      "at": "2026-12-10T21:30:51+00:00"
+    },
+    "ideas": {
+      "value": [
+        "Alphabet Letters for Kids: Can You Spot the Hidden A, B, C?",
+        "Days of the Week Song: Sing Monday to Sunday with Us!",
+        "Learn Colors for Toddlers with Monster Trucks!",
+        "Counting for Kids: Count 1 to 10 with Crunchy Apples!",
+        "Kids Christmas Songs: Sing Jingle Bells with Holiday Toys!",
+        "Science Experiments for Kids: Easy Fizzy Color Volcano!",
+        "Body Parts for Kids: Can You Touch Your Head and Toes?",
+        "Animal Sounds for Kids: Can You Guess Who Makes This Sound?",
+        "Monster Truck Colors for Kids: Can You Drive With Blippi Style?",
+        "Kids Christmas Songs: Jingle Bells and Holiday Fun!",
+        "Science Slime Experiments for Kids: Can We Mix Colors?",
+        "Counting for Kids: Can You Count Ten Christmas Ornaments?",
+        "Animal Sounds for Kids: Can You Guess Farm Friends?",
+        "Days of the Week Song: Sammy the Squirrel's Calendar",
+        "Learn Colors with Surprise Eggs: Red, Green, and Blue!",
+        "Vehicle Race for Kids: Cars on Land, Air, and Sea!"
+      ],
+      "base": null,
+      "at": "2026-12-10T21:30:51+00:00"
+    },
+    "early_subscribe_call": {
+      "value": true,
+      "base": null,
+      "at": "2026-12-07T20:28:40+00:00"
+    },
+    "seo_notes": {
+      "value": [
+        "Title formula: [Main Keyword]: Can You Find [Subject]?",
+        "Title formula: [Main Keyword] Song: Learn [Topic] in Order!",
+        "Title formula: Learn [Topic] for Toddlers with [Toy/Object]!",
+        "Title formula: Easy [Main Keyword]: What Happens When [Action]?",
+        "Fix: Reduce tags to 10-15 per video, ordering them strictly from ultra-specific (e.g., 'alphabet letters for kids', 'learn letters a b c') to broad (e.g., 'preschool learning'). Keep total tag characters under 450.",
+        "Fix: Write 2-3 custom sentences for each upload describing exactly what the child will learn and see in that specific video.",
+        "Fix: Include exactly 3 clickable, space-free hashtags at the very bottom of the description (e.g., #LearnColors #ToddlerLearning #KidsShorts).",
+        "Fix: Front-load the exact target keywords and lesson hook into the first 150 characters before any links or credits."
+      ],
+      "base": null,
+      "at": "2026-12-10T21:30:51+00:00"
+    },
+    "title_limit": {
+      "value": 70,
+      "base": null,
+      "at": "2026-12-10T21:30:51+00:00"
+    }
+  },
+  "crime": {
+    "keywords": {
+      "value": [
+        "crime story",
+        "true crime documentary",
+        "bonnie and clyde death",
+        "bumpy johnson documentary",
+        "true crime stories",
+        "john dillinger escape",
+        "pablo escobar story",
+        "billy the kid fatal mistake",
+        "crime documentary real stories",
+        "vincenzo peruggia mona lisa",
+        "kray twins true crime",
+        "h h holmes murder castle",
+        "bonnie and clyde",
+        "true crime",
+        "bumpy johnson",
+        "crime stories",
+        "crime documentary",
+        "wyatt earp"
+      ],
+      "base": null,
+      "at": "2026-12-10T21:35:55+00:00"
+    },
+    "ideas": {
+      "value": [
+        "Bonnie and Clyde: The Fatal Trap That Ended Them",
+        "Bumpy Johnson: How He Controlled Harlem's Underworld",
+        "John Dillinger: The Careless Clue That Caught Him",
+        "Pablo Escobar: The Phone Call That Ended His Cartel",
+        "Vincenzo Peruggia: How He Walked Out With the Mona Lisa",
+        "Billy the Kid: Why Did Pat Garrett Find Him in the Dark?",
+        "The Lufthansa Heist: Why the Gang Began Eliminating Its Own",
+        "H. H. Holmes: What Investigators Discovered in His Hotel",
+        "Bumpy Johnson: Harlem's Most Feared Boss",
+        "Billy the Kid: The True Outlaw Story",
+        "Bonnie and Clyde: The Final Ambush",
+        "John Dillinger: Public Enemy Number One",
+        "Pablo Escobar: The Fall of a Kingpin",
+        "Wyatt Earp: Lawman and Gunfighter",
+        "John Gotti: The Fall of the Teflon Don",
+        "Ned Kelly: The Armoured Bushranger"
+      ],
+      "base": null,
+      "at": "2026-12-10T21:35:55+00:00"
+    },
+    "title_limit": {
+      "value": 70,
+      "base": null,
+      "at": "2026-12-07T20:28:57+00:00"
+    },
+    "seo_notes": {
+      "value": [
+        "Title formula: [Notorious Name]: The [Mistake/Clue] That Ended [Him/Them] (e.g., Bonnie and Clyde: The Fatal Trap That Ended Them)",
+        "Title formula: Why [Historical Criminal] Made This Fatal Mistake (e.g., Why Roy DeMeo Made This Fatal Mistake)",
+        "Title formula: How [Subject] Pulled Off the [Crime/Heist] | True Crime (e.g., How Vincenzo Peruggia Stole the Mona Lisa | True Crime)",
+        "Title formula: What Investigators Found Inside [Subject's Location] (e.g., What Investigators Found Inside H. H. Holmes' Hotel)",
+        "Fix: Remove all standardized stock blocks. Write bespoke 2-3 sentence summaries where the first 150 characters directly hook the viewer and name the subject.",
+        "Fix: Limit tags strictly to 10-15 focused terms, ordering them from exact subject identity to primary categories, eliminating all broad recycled names.",
+        "Fix: Standardize on exactly 3 clean, space-free hashtags per upload placed at the end of the description (e.g., #TrueCrime #CrimeDocumentary #WildWest).",
+        "Fix: Format titles strictly under 70 characters placing the primary keyword or target name within the first 40 characters followed by an outcome hook."
+      ],
+      "base": null,
+      "at": "2026-12-10T21:35:55+00:00"
+    }
+  },
+  "motivation": {
+    "keywords": {
+      "value": [
+        "motivational speech",
+        "motivation",
+        "motivational video",
+        "stories about resilience",
+        "silent motivational video",
+        "morning motivation",
+        "mindset",
+        "inspiration story",
+        "extreme motivation",
+        "motivational songs",
+        "rebuild yourself",
+        "overcoming adversity"
+      ],
+      "base": null,
+      "at": "2026-12-07T20:29:23+00:00"
+    },
+    "ideas": {
+      "value": [
+        "Motivational Speech: Rebuild Yourself and Focus",
+        "Morning Motivation to Start Your Day Right",
+        "The Power of Resilience: Stories That Inspire",
+        "Silent Motivational Speech for Deep Focus",
+        "No One Is Coming to Save You: Motivational Speech",
+        "The Cost of Greatness: A Motivational Speech",
+        "Warrior Mindset: Powerful Motivational Speech",
+        "Believe You Are Enough: Morning Motivation"
+      ],
+      "base": null,
+      "at": "2026-12-07T20:29:23+00:00"
+    },
+    "title_limit": {
+      "value": 70,
+      "base": null,
+      "at": "2026-12-07T20:29:23+00:00"
+    },
+    "seo_notes": {
+      "value": [
+        "Title formula: Keyword: Clear Benefit | Motivational Story (e.g., Motivational Speech: Rebuild Yourself | Motivational Story)",
+        "Title formula: The [Key Concept]: [Actionable Benefit] (e.g., The Morning Routine: How to Master Your Mindset)",
+        "Title formula: Why [Action] Changes Everything | Motivational Speech (e.g., Why Total Focus Changes Everything | Motivational Speech)",
+        "Title formula: The Truth About [Topic]: A Motivational Speech (e.g., The Truth About Resilience: A Motivational Speech)",
+        "Fix: Add high-intent core channel keywords in the studio settings matching high-volume terms like motivational speech and motivation.",
+        "Fix: Repackage long-form metadata using proven search terms and front-load the core keyword in the first 150 characters of the description.",
+        "Fix: Restructure the first spoken lines to immediately deliver a high-stakes benefit or question without slow intros.",
+        "Fix: Integrate clear search terms alongside the creative titles to capture active search demand."
+      ],
+      "base": null,
+      "at": "2026-12-07T20:29:23+00:00"
+    }
+  },
+  "trending": {
+    "keywords": {
+      "value": [
+        "middle east conflict updates",
+        "ukraine war news update today",
+        "trending world news",
+        "melbourne stars vs melbourne renegades",
+        "abu dhabi knight riders",
+        "trump policy updates",
+        "rohingya news today",
+        "dimorphos impact",
+        "jensen huang nvidia",
+        "strait of hormuz tanker",
+        "ipl retention updates",
+        "serie a match highlights",
+        "ukraine war news update",
+        "rohingya news",
+        "global economy crisis",
+        "international court ruling",
+        "breaking world news explained",
+        "geopolitics explained",
+        "asia cup cricket results"
+      ],
+      "base": null,
+      "at": "2026-12-10T21:38:26+00:00"
+    },
+    "ideas": {
+      "value": [
+        "Middle East Conflict: US Warns After Hormuz Tanker Attack",
+        "Trump Policy on China: What New Tariff Plans Mean",
+        "Why Jensen Huang Reclaimed the CEO Role at Nvidia",
+        "Did NASA's Asteroid Impact Actually Work? New Dimorphos Data",
+        "Melbourne Stars vs Melbourne Renegades: Derby Highlights",
+        "Abu Dhabi Knight Riders vs Gulf Giants: Key ILT20 Moments",
+        "Ukraine War News Update: What the Black Sea Ship Strike Means",
+        "ICJ Myanmar Genocide Case: Landmark Ruling Explained",
+        "US Warns Ukraine War Could Spread to NATO",
+        "Why Trump's Approval Rating Keeps Dropping",
+        "Russian Drone Strikes Kill 25 in Ukraine",
+        "Marco Rubio Discusses Iranian Economy Troubles",
+        "El Salvador Mass Trial for 560 Gang Members",
+        "Israel Settlers Set Fire to West Bank Churches",
+        "Israel Soldiers Haunted by Gaza Syndrome",
+        "Why North Korea Leader Avoids Flying Abroad"
+      ],
+      "base": null,
+      "at": "2026-12-10T21:38:26+00:00"
+    },
+    "title_limit": {
+      "value": 70,
+      "base": null,
+      "at": "2026-12-07T20:29:24+00:00"
+    },
+    "early_subscribe_call": {
+      "value": true,
+      "base": null,
+      "at": "2026-12-07T20:29:24+00:00"
+    },
+    "seo_notes": {
+      "value": [
+        "Title formula: [Primary Keyword]: [Clear Fact or Incident] (e.g., Middle East Conflict: US Warns After Hormuz Tanker Attack)",
+        "Title formula: Why [Entity] Did [Action]: [Core Implication] (e.g., Why Jensen Huang Reclaimed the CEO Role at Nvidia)",
+        "Title formula: [Team A] vs [Team B]: [Decisive Turning Point] (e.g., Melbourne Stars vs Melbourne Renegades: Derby Highlights)",
+        "Title formula: Could [Event] Cause [Consequence]? [Subject Explained] (e.g., Could New US Tariffs Spark Inflation? Trade War Explained)",
+        "Fix: Remove all standardized 'Topics covered' blocks and write 2-3 custom, narrative sentences unique to the video's specific reporting.",
+        "Fix: Limit all uploads strictly to 10-15 focused tags, placing the exact primary entity and match/event names first before adding broader category tags.",
+        "Fix: Strip '| Trending World News Explained' from titles and keep all titles strictly under 70 characters with the primary entity placed in the first 35 characters.",
+        "Fix: Include exactly 3 clickable, space-free hashtags per description placed naturally at the end."
+      ],
+      "base": null,
+      "at": "2026-12-10T21:38:26+00:00"
+    }
+  },
+  "world_valor_chronicles": {
+    "keywords": {
+      "value": [
+        "neil armstrong first step",
+        "clara barton biography",
+        "sitting bull true story",
+        "katherine johnson nasa story",
+        "nighttime biographies",
+        "military history documentary",
+        "real heroes in history",
+        "sports legends true story",
+        "malala yousafzai story",
+        "jahangir khan squash streak",
+        "historical mistakes documentary",
+        "uncle tom's cabin true story",
+        "true story",
+        "biography",
+        "life story",
+        "real heroes",
+        "sports legends",
+        "historical mistakes",
+        "military history",
+        "cricket legends"
+      ],
+      "base": [
+        "true story",
+        "biography",
+        "life story",
+        "real heroes",
+        "cricket legends",
+        "sports legends",
+        "famous scientists",
+        "great leaders",
+        "bollywood stars",
+        "hollywood stars"
+      ],
+      "at": "2026-12-10T21:41:41+00:00"
+    },
+    "ideas": {
+      "value": [
+        "Neil Armstrong: What Really Happened Before the First Step",
+        "Clara Barton: The Angel of the Battlefield True Story",
+        "Sitting Bull: The True Story Behind Little Bighorn",
+        "Katherine Johnson: The NASA Trajectory That Saved Apollo",
+        "Jahangir Khan: How He Won 555 Consecutive Squash Matches",
+        "Harriet Tubman: The Raid That Freed 700 Enslaved People",
+        "Raja Aziz Bhatti: The 1965 Defense of Burki",
+        "The 1953 Everest Expedition: The Oxygen Disaster at 28,000 Feet",
+        "Sitting Bull's True Story: The Legend Behind the Battle",
+        "Clara Barton: The True Story Behind the Red Cross",
+        "Katherine Johnson: The NASA Story They Don't Teach",
+        "Desmond Vail: The Untold True Story",
+        "Edmund Hillary: The True Story of Scaling Everest",
+        "The Stupidest Tactical Mistakes Ever Made in History",
+        "Wilma Rudolph: The True Story of an Olympic Icon",
+        "George Washington Carver: The True Story of Innovation",
+        "The Untold Life of a Cricket Legend",
+        "How a Scientist Changed the World",
+        "From Nothing to a Film Superstar",
+        "The Leader Who Built a Nation",
+        "Real Heroes Who Saved Lives"
+      ],
+      "base": [
+        "The Untold Life of a Cricket Legend",
+        "How a Scientist Changed the World",
+        "From Nothing to a Film Superstar",
+        "The Leader Who Built a Nation",
+        "Real Heroes Who Saved Lives"
+      ],
+      "at": "2026-12-10T21:41:41+00:00"
+    },
+    "seo_suffix": {
+      "value": "",
+      "base": "| Echoes of Greatness",
+      "at": "2026-12-07T20:29:39+00:00"
+    },
+    "seo_notes": {
+      "value": [
+        "Title formula: [Historic Figure]: The True Story of [Notable Achievement] (e.g. Neil Armstrong: The True Story of the First Step)",
+        "Title formula: Why [Historical Entity or Soldier] Relied on [Unexpected Tactic/Tool] (e.g. Why WWI Scouts Relied on Bicycle Messengers)",
+        "Title formula: [Historic Figure]: The [Time Period/Crisis] That Defined Them (e.g. Clara Barton: The Battle of Antietam Crisis)",
+        "Title formula: How [Historic Figure] Survived [Dangerous Event or Feat] (e.g. How Harriet Jacobs Survived Seven Years in Hiding)",
+        "Fix: Remove canned prompts ('which part hit hardest', 'story every day') and write a unique 2-3 sentence narrative summary for each video.",
+        "Fix: Strictly limit tags to 10-15 hyper-relevant tags (specific subject names first, followed by historical era and format) keeping total character length under 450.",
+        "Fix: Use exactly 3 functional, single-word or camelCase hashtags per video description without spaces (e.g., #MilitaryHistory #Biography #TrueStory).",
+        "Fix: Produce dedicated biographical videos targeting 'Neil Armstrong first step', 'Clara Barton biography', and 'Sitting Bull true story'."
+      ],
+      "base": null,
+      "at": "2026-12-10T21:41:41+00:00"
+    },
+    "title_limit": {
+      "value": 70,
+      "base": null,
+      "at": "2026-12-10T21:41:41+00:00"
+    }
+  },
+  "snugglemoon_stories": {
+    "keywords": {
+      "value": [
+        "bedtime stories for kids",
+        "calming stories for sleep",
+        "soft sleep tales",
+        "children's audio stories",
+        "goodnight tales",
+        "relaxing kids stories",
+        "calming stories for preschoolers",
+        "children's audio bedtime stories",
+        "sleep stories for children",
+        "story time for sleep",
+        "gentle fantasy stories",
+        "audio stories",
+        "calming stories",
+        "dreamy children's stories",
+        "preschool bedtime stories"
+      ],
+      "base": [
+        "bedtime stories for kids",
+        "sleep stories for children",
+        "calming stories",
+        "goodnight tales",
+        "children's audio stories",
+        "relaxing kids stories",
+        "story time for sleep",
+        "dreamy children's stories",
+        "preschool bedtime stories",
+        "gentle fantasy stories"
+      ],
+      "at": "2026-12-07T20:31:18+00:00"
+    },
+    "ideas": {
+      "value": [
+        "Calming Stories for Sleep: The Gift of a Quiet Evening",
+        "Bedtime Stories for Kids: The Forest Bathing Lullaby",
+        "Soft Sleep Tales: When the Fog Rolls In",
+        "Children's Audio Stories: Crisp Air and Cozy Plans",
+        "Calming Stories for Sleep: A Brain Floss Journey",
+        "Bedtime Stories for Kids: Not Sleepy Yet?",
+        "Soft Sleep Tales: Your Thumb Needs 20 Seconds Off",
+        "Children's Audio Stories: A Little Shimmer of Light",
+        "The Star-Gazing Bunny's Big Adventure",
+        "The Sleepy Cloud Who Painted Dreams",
+        "When the Moon Whispered a Secret",
+        "The Little Firefly Who Found His Glow",
+        "Journey to the Land of Soft Pillows"
+      ],
+      "base": [
+        "The Star-Gazing Bunny's Big Adventure",
+        "The Sleepy Cloud Who Painted Dreams",
+        "When the Moon Whispered a Secret",
+        "The Little Firefly Who Found His Glow",
+        "Journey to the Land of Soft Pillows"
+      ],
+      "at": "2026-12-07T20:31:18+00:00"
+    },
+    "title_limit": {
+      "value": 70,
+      "base": null,
+      "at": "2026-12-07T20:31:18+00:00"
+    },
+    "early_subscribe_call": {
+      "value": true,
+      "base": null,
+      "at": "2026-12-07T20:31:18+00:00"
+    },
+    "seo_notes": {
+      "value": [
+        "Title formula: Bedtime Stories for Kids: [Benefit or Character] for Sweet Dreams",
+        "Title formula: Calming Stories for Sleep: [Topic] to Help You Wind Down",
+        "Title formula: Soft Sleep Tales: [Action] in a Gentle Nighttime Journey",
+        "Title formula: Children's Audio Stories: [Noun] That Whispers You to Sleep",
+        "Fix: Optimize long-form metadata using proven high-demand keywords like 'calming stories for sleep' and ensure the first 150 characters of the description hook the viewer immediately.",
+        "Fix: Integrate exact-match autocomplete terms directly into titles to capture high-intent search volume.",
+        "Fix: Rewrite all video descriptions to feature the exact search keyword and an engaging hook in the very first sentence.",
+        "Fix: Align topic selection with proven competitor trends like sensory escapes and cozy bathroom/evening wind-downs."
+      ],
+      "base": null,
+      "at": "2026-12-07T20:31:18+00:00"
+    }
+  },
+  "ain_news_alert": {
+    "keywords": {
+      "value": [
+        "nhl power rankings",
+        "iowa women's basketball",
+        "baylor women's basketball",
+        "nhl standings today",
+        "dominican winter league baseball",
+        "weather disruption news",
+        "supreme court updates",
+        "ncaa wbb live",
+        "nhl news and rumors",
+        "college basketball live",
+        "trending news today usa",
+        "breaking news alerts",
+        "trending news today",
+        "nhl standings",
+        "basketball news",
+        "severe storm warnings",
+        "sports updates today"
+      ],
+      "base": null,
+      "at": "2026-12-10T21:44:55+00:00"
+    },
+    "ideas": {
+      "value": [
+        "NHL Power Rankings: Who Takes the Top Spot This Week?",
+        "Iowa Women's Basketball: Key Takeaways From the Big Matchup",
+        "NHL Standings Update: Playoff Race Tightens Across Divisions",
+        "Baylor Women's Basketball: How They Secured Their Latest Win",
+        "Dominican Winter League Baseball: Star Players Make an Impact",
+        "Weather Disruption News: Severe Storms Impact Holiday Travel",
+        "Supreme Court Updates: Major Rulings Handed Down Today",
+        "Could Tech Outages Threaten Major Financial Platforms?",
+        "U.S. Air Defenses and Recent Security Alerts",
+        "Southern California Storm and Flood Rescues",
+        "Kyiv Drone Strikes and European Security",
+        "NHL Power Rankings and Standings Update",
+        "South Dakota State Basketball Game Insights",
+        "Iowa Women's Basketball Season Updates",
+        "JFK Killer Report and Historical Files",
+        "Major New School Lunch Policy Changes"
+      ],
+      "base": null,
+      "at": "2026-12-10T21:44:55+00:00"
+    },
+    "seo_notes": {
+      "value": [
+        "Title formula: [Primary Keyword]: [Clear Event or Outcome] (e.g., NHL Power Rankings: Contenders Stumble in Shocking Week)",
+        "Title formula: [Primary Keyword]: Why [Team or Entity] Changes Everything (e.g., Iowa Women's Basketball: Why This Road Win Changes Everything)",
+        "Title formula: Could [Event or Condition] Disrupt [System or Schedule]? (e.g., Could Severe Weather Disruption Halt Flights This Weekend?)",
+        "Title formula: [Primary Keyword] Update: [Specific Critical Detail] (e.g., NHL Standings Update: Wild Card Race Separated by One Point)",
+        "Fix: Remove all standardized 'Topics covered:' blocks and write 2-3 unique sentences summarizing the specific facts of each video.",
+        "Fix: Limit all uploads to between 10 and 15 specific, highly relevant tags kept under 450 total characters.",
+        "Fix: Strictly include only 3 relevant, space-free hashtags at the very bottom of each description.",
+        "Fix: Ensure the first sentence directly states the primary search keyword and main subject of the video."
+      ],
+      "base": null,
+      "at": "2026-12-10T21:44:55+00:00"
+    },
+    "seo_suffix": {
+      "value": "",
+      "base": "| Ain News Alert",
+      "at": "2026-12-10T21:44:55+00:00"
+    },
+    "title_limit": {
+      "value": 70,
+      "base": null,
+      "at": "2026-12-10T21:44:55+00:00"
+    }
+  }
+}
