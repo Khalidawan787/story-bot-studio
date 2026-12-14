@@ -3409,6 +3409,8 @@ PAGE = r"""
       <div class="conn-top"><span class="conn-name">YouTube</span><span class="conn-pill">{{ '✅ Connected' if setup.youtube else '❌ Setup required' }}</span></div>
       <div class="conn-who">{% if setup.youtube %}{% set live = accounts|selectattr('connected')|list %}{{ live|length }} channel{{ '' if live|length == 1 else 's' }}: {{ live|map(attribute='name')|join(', ') }}{% else %}No YouTube channel connected{% endif %}</div>
       <div class="conn-auto">Google OAuth: {{ '✅ own project' if setup.project else '⚠️ project shared/missing' }} &middot; {% if setup.youtube %}every new video uploads automatically{% else %}uploads off{% endif %}</div>
+      {% set yt_me = idents.get(ch.id, {}) if idents is defined and ch is defined else {} %}
+      {% if setup.youtube and yt_me.handle %}<div class="conn-link" style="margin:4px 0 8px;font-size:13px"><a href="https://www.youtube.com/{{ yt_me.handle }}" target="_blank" rel="noopener">youtube.com/{{ yt_me.handle }} &#8599;</a></div>{% endif %}
       {% if setup.youtube and setup.project %}<button type="button" class="ghost sm" onclick="openPlatform('youtube')">Details</button>{% else %}<button type="button" class="green sm" onclick="openSetup()">Setup required →</button>{% endif %}
     </div>
     {# Facebook #}
@@ -3418,6 +3420,7 @@ PAGE = r"""
       <div class="conn-who">{{ social.facebook.verified_name if fb_ok else ('Page ID saved, not verified yet' if social.facebook.configured else 'Optional') }}</div>
       {{ fb_owner_line() }}
       <div class="conn-auto">{% if fb_ok and social.facebook.auto_upload %}Auto post ON &middot; posts to: {{ social.facebook_places.get(social.facebook_place, social.facebook_place) }}{% elif fb_ok %}Auto post OFF (button only){% else %}Nothing gets posted{% endif %}</div>
+      {% if social.facebook.page_id %}<div class="conn-link" style="margin:4px 0 8px;font-size:13px"><a href="https://www.facebook.com/{{ social.facebook.page_id }}" target="_blank" rel="noopener">facebook.com/{{ social.facebook.page_id }} &#8599;</a></div>{% endif %}
       <button type="button" class="{{ 'ghost' if fb_ok else 'green' }} sm" onclick="openPlatform('facebook')">{{ 'Settings' if fb_ok else 'Setup required →' }}</button>
     </div>
     {# TikTok #}
@@ -3427,6 +3430,8 @@ PAGE = r"""
       <div class="conn-top"><span class="conn-name">TikTok</span><span class="conn-pill">{{ '✅ Connected' if tt_ok else ('⚠️ Needs verify' if tt.configured else '❌ Not connected') }}</span></div>
       <div class="conn-who">{{ tt.verified_name if tt_ok else ('Saved, not verified yet' if tt.configured else 'Optional') }}</div>
       <div class="conn-auto">{% if not tt_ok %}Nothing gets posted{% elif not tt.auto_upload %}Auto post OFF (button only){% elif tt.mode == 'zernio' %}Auto PUBLIC post ON (Zernio){% elif tt.mode == 'private' %}Auto: private post (you make it public){% else %}Auto: to TikTok drafts{% endif %}</div>
+      {% set tt_user = (tt.zernio_username or (tt.verified_name.split(' (')[0] if tt_ok and tt.mode == 'zernio' else ''))|replace('@', '')|trim %}
+      {% if tt_user %}<div class="conn-link" style="margin:4px 0 8px;font-size:13px"><a href="https://www.tiktok.com/@{{ tt_user }}" target="_blank" rel="noopener">tiktok.com/@{{ tt_user }} &#8599;</a></div>{% endif %}
       <button type="button" class="{{ 'ghost' if tt_ok else 'green' }} sm" onclick="openPlatform('tiktok')">{{ 'Settings' if tt_ok else 'Setup required →' }}</button>
     </div>
     {# GitHub #}
