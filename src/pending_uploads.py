@@ -540,6 +540,67 @@ def enable_thumbnail_upload(channel_id: str) -> None:
         _THUMBNAIL_REENABLED_PATH.write_text(json.dumps(raw, indent=2), encoding="utf-8")
 
 
+_PROBED: dict[str, bool] = {}
+
+
+def probe_thumbnail_permission(channel) -> bool:
+    """Has YouTube started allowing custom thumbnails on this held channel?
+
+    Held uploads never try a thumbnail, so nothing told the bot when the owner
+    verified the channel: DimeHorizon waited 12+ days after verifying
+    (2026-12-14). Once per run, the picture a public upload of the channel
+    already shows is set on it again (the video does not change). If YouTube
+    takes it, thumbnails are switched back on.
+    """
+    channel_id = str(channel.id)
+    if channel_id in _PROBED:
+        return _PROBED[channel_id]
+    _PROBED[channel_id] = False
+    conn = sqlite3.connect(settings.db_path, timeout=30)
+    try:
+        rows = conn.execute(
+            """SELECT video_url FROM videos WHERE channel = ? AND COALESCE(video_url, '') != ''
+               ORDER BY id DESC LIMIT 5""", (channel_id,)).fetchall()
+    finally:
+        conn.close()
+    import tempfile
+    import urllib.request
+
+    from googleapiclient.http import MediaFileUpload
+    from .youtube_upload import _youtube
+
+    for (url,) in rows:
+        video_id = _video_id_from_url(url)
+        if not video_id:
+            continue
+        try:
+            youtube = _youtube(channel.client_secret_path, channel.token_path)
+            items = youtube.videos().list(part="snippet,status", id=video_id).execute().get("items") or []
+            if not items or items[0]["status"].get("privacyStatus") != "public":
+                continue
+            thumbs = items[0]["snippet"].get("thumbnails") or {}
+            best = thumbs.get("maxres") or thumbs.get("standard") or thumbs.get("high")
+            if not best:
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                picture = Path(tmp) / "shown.jpg"
+                urllib.request.urlretrieve(best["url"], picture)
+                youtube.thumbnails().set(
+                    videoId=video_id, media_body=MediaFileUpload(str(picture), mimetype="image/jpeg")).execute()
+        except Exception as exc:
+            text = str(exc)
+            if "permissions to upload and set custom video thumbnails" in text:
+                print(f"[thumbnails] {channel_id}: still not allowed by YouTube (verify at youtube.com/verify)")
+            else:
+                print(f"[thumbnails] {channel_id}: permission check could not run ({text[:160]})")
+            return False
+        enable_thumbnail_upload(channel_id)
+        print(f"[thumbnails] {channel_id}: YouTube now allows custom thumbnails; held uploads go ahead")
+        _PROBED[channel_id] = True
+        return True
+    return False
+
+
 def thumbnail_upload_allowed(channel_id: str) -> bool:
     """False after YouTube has confirmed that this channel cannot set thumbnails."""
     if str(channel_id) in _thumbnail_disabled_channels():
@@ -787,7 +848,8 @@ def _process_row(row: sqlite3.Row, *, bypass_safety_cap: bool = False) -> str:
             except ThumbnailNotReady as exc:
                 _hold(video_id, row, f"Held: thumbnail not ready ({exc}). Press 'Remake thumbnail'.")
                 return f"{video_id}: held, thumbnail not ready: {exc}"
-            if not row["video_url"] and not thumbnail_upload_allowed(channel.id):
+            if (not row["video_url"] and not thumbnail_upload_allowed(channel.id)
+                    and not probe_thumbnail_permission(channel)):
                 # Known before any upload: do not mark it 'uploading' or spend quota.
                 _hold(video_id, row, "Held: YouTube does not allow custom thumbnails on this channel yet. "
                                      "Verify it at youtube.com/verify, then press 'Thumbnails Are Verified'.")

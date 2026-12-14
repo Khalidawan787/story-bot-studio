@@ -46,7 +46,12 @@ TABLE = "thumbnail_cards"
 VERIFY_DELAY_SECONDS = 45    # YouTube needs a moment to show a freshly set thumbnail
 REFIX_AFTER = timedelta(minutes=30)
 MAX_FIXES = 4                # per video, so a stubborn video cannot eat the thumbnail allowance
-KEEP_DAYS = 45
+# 14, not 45: cards are checked for 7 days, and 45 days of full-size cards
+# pushed bot.sqlite3 past GitHub's 100 MB file limit (state not saved, 2026-12-13).
+KEEP_DAYS = 14
+STORE_MAX_SIDE = 1280       # longest side of a stored card (YouTube's own thumbnail size)
+STORE_QUALITY = 80
+SHRINK_ABOVE = 160_000      # bytes: older cards stored before the limit are re-encoded
 
 _LOCK = threading.Lock()
 _PENDING: list[threading.Thread] = []
@@ -74,6 +79,17 @@ def _conn() -> sqlite3.Connection:
     return conn
 
 
+def _store_size(image):
+    """The card scaled down so its longest side is at most STORE_MAX_SIDE."""
+    import cv2
+
+    h, w = image.shape[:2]
+    scale = STORE_MAX_SIDE / max(h, w)
+    if scale >= 1:
+        return image
+    return cv2.resize(image, (max(1, round(w * scale)), max(1, round(h * scale))), interpolation=cv2.INTER_AREA)
+
+
 def _portrait(image) -> bool:
     return image.shape[0] > image.shape[1]
 
@@ -99,7 +115,7 @@ def remember(video_url_or_id: str, channel, thumbnail_path: Path) -> bool:
         print(f"[thumbnail-memory] nothing to remember for {video_url_or_id}: {path}")
         return False
     # Stored in its own shape: a Short's card is 9:16 and must stay 9:16.
-    ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    ok, encoded = cv2.imencode(".jpg", _store_size(image), [cv2.IMWRITE_JPEG_QUALITY, STORE_QUALITY])
     if not ok:
         return False
     fingerprint = _fingerprint(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), _portrait(image))
@@ -180,9 +196,37 @@ def prune(days: int = KEEP_DAYS) -> int:
         try:
             removed = conn.execute(f"DELETE FROM {TABLE} WHERE saved_at < ?", (since,)).rowcount
             conn.commit()
+            shrunk = _shrink_old_cards(conn)
+            if removed or shrunk:
+                # DELETE alone leaves the file as big as before; VACUUM gives the space back.
+                conn.execute("VACUUM")
         finally:
             conn.close()
     return int(removed or 0)
+
+
+def _shrink_old_cards(conn: sqlite3.Connection) -> int:
+    """Re-encode cards saved before STORE_MAX_SIDE/STORE_QUALITY at the smaller size."""
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return 0
+    rows = conn.execute(
+        f"SELECT video_id, image FROM {TABLE} WHERE LENGTH(image) > ?", (SHRINK_ABOVE,)).fetchall()
+    done = 0
+    for video_id, blob in rows:
+        image = cv2.imdecode(np.frombuffer(bytes(blob), np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            continue
+        ok, encoded = cv2.imencode(".jpg", _store_size(image), [cv2.IMWRITE_JPEG_QUALITY, STORE_QUALITY])
+        if ok and len(encoded) < len(blob):
+            conn.execute(f"UPDATE {TABLE} SET image = ? WHERE video_id = ?", (encoded.tobytes(), video_id))
+            done += 1
+    conn.commit()
+    if done:
+        print(f"[thumbnail-memory] {done} stored card(s) made smaller")
+    return done
 
 
 # ------------------------------------------------------------------ checking
