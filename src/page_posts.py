@@ -496,7 +496,22 @@ def _verified_post(channel: Channel, work: Path) -> tuple[str, Path, str]:
             extra = []
         names += [n for n in extra if n.lower() not in used and n not in names
                   and not _on_page(n, page_text)]
+    category_subjects = getattr(vf, "_category_subjects", None)
+    if len(names) < 6 and category_subjects:
+        # The model gave nothing new (rate limits, or every name already a
+        # Reel on this Page): real people from Wikipedia's own categories
+        # (Crime's Page stopped on 15 Nov, 2026-12-14).
+        try:
+            pool = [str(n) for n in category_subjects(channel, used)]
+        except Exception as exc:
+            print(f"[page_posts] {channel.id}: Wikipedia categories unreadable ({exc})")
+            pool = []
+        names += [n for n in pool if n.lower() not in used and n not in names
+                  and not _on_page(n, page_text)]
+    print(f"[page_posts] {channel.id}: {len(names)} candidate subject(s) "
+          f"({len(used)} used, {len(page_text)} chars of Page text)")
     article = photo = None
+    already = 0
     credit = ""
     # 25 tries, not 12: genre suggestions (deep-sea animals, stars) are often
     # short articles, and 12 of them in a row stopped the Page's post for days.
@@ -511,6 +526,7 @@ def _verified_post(channel: Channel, work: Path) -> tuple[str, Path, str]:
                 # Too short for the long post: the 10-fact post still fits it.
                 candidate = vf.fetch_article(name)
             if candidate.title.lower() in used or _on_page(candidate.title, page_text):
+                already += 1
                 continue
             found = _free_article_photo(candidate.title, work / "article_photo.jpg")
         except Exception as exc:
@@ -522,7 +538,8 @@ def _verified_post(channel: Channel, work: Path) -> tuple[str, Path, str]:
         article, (photo, credit) = candidate, found
         break
     if article is None:
-        raise RuntimeError("no unused real subject with a real photo was found for a picture post")
+        raise RuntimeError(f"no unused real subject with a real photo was found for a picture post "
+                           f"({len(names)} candidates, {already} already posted under another name)")
     # Long form: about 22 single facts, each checked, joined into 6 paragraphs.
     # When too few of them stand in the article, 10 checked facts instead.
     try:
