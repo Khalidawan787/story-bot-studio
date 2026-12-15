@@ -23,7 +23,7 @@ from pathlib import Path
 from .config import settings
 from .visuals import escape_filter_path, ffmpeg_bin, ffprobe_bin, font_path
 
-FEATURES = ("punch", "emphasis", "callouts", "chapters", "progress", "pacing", "beat")
+FEATURES = ("punch", "emphasis", "callouts", "chapters", "progress", "pacing", "beat", "grade")
 HOOK_SECONDS = 5.5  # the preview montage / animated hook owns the first seconds
 
 
@@ -184,10 +184,10 @@ def _size(path: Path) -> tuple[int, int]:
     return int(w), int(h)
 
 
-def punch_filter(punches: list, width: int, height: int, fps: int) -> str:
-    """zoompan over the finished video: 1.0 normally, eases to 1.10 within 0.08 s on a punch."""
+def punch_filter(punches: list, width: int, height: int, fps: int, strength: float = 0.10) -> str:
+    """zoompan over the finished video: 1.0 normally, eases to 1+strength within 0.08 s on a punch."""
     terms = "+".join(f"between(it,{a},{b})*min(1,(it-{a})/0.08)" for a, b in punches)
-    return (f"zoompan=z='1+0.10*({terms})':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+    return (f"zoompan=z='1+{strength:.3f}*({terms})':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
             f"s={width}x{height}:fps={fps}")
 
 
@@ -197,7 +197,8 @@ def _text_file(folder: Path, name: str, text: str) -> str:
     return escape_filter_path(str(path.resolve()))
 
 
-def callout_filters(callouts: list, folder: Path, width: int, height: int, content_type: str) -> list[str]:
+def callout_filters(callouts: list, folder: Path, width: int, height: int, content_type: str,
+                    bg: str = "0xFFC400", fg: str = "black") -> list[str]:
     font = font_path()
     font_arg = f"fontfile='{escape_filter_path(font)}':" if font else ""
     size = 58 if content_type == "short" else 44
@@ -209,8 +210,8 @@ def callout_filters(callouts: list, folder: Path, width: int, height: int, conte
         x = f"if(lt(t-{a},0.25),-tw+(60+tw)*(t-{a})/0.25,60)"
         alpha = f"if(lt(t,{b}-0.25),1,max(0,({b}-t)/0.25))"
         out.append(
-            f"drawtext={font_arg}textfile='{textfile}':fontsize={size}:fontcolor=black:"
-            f"box=1:boxcolor=0xFFC400@0.95:boxborderw=22:x='{x}':y={y}:alpha='{alpha}':"
+            f"drawtext={font_arg}textfile='{textfile}':fontsize={size}:fontcolor={fg}:"
+            f"box=1:boxcolor={bg}@0.95:boxborderw=22:x='{x}':y={y}:alpha='{alpha}':"
             f"enable='between(t,{a},{b})'"
         )
     return out
@@ -261,21 +262,27 @@ def chapter_filters(cards: list, folder: Path, width: int, height: int) -> list[
     return out
 
 
-def apply(video_path: Path, run_dir: Path, lesson, scene_marks: list | None, content_type: str) -> Path:
+def apply(video_path: Path, run_dir: Path, lesson, scene_marks: list | None, content_type: str,
+          channel=None) -> Path:
     """One extra encode of the finished picture with punch-ins, callouts and, on
     long videos, chapter cards and a progress bar. Audio is copied as it is."""
     if os.getenv("PREMIUM_EDIT", "true").strip().lower() in ("false", "0", "off", "no"):
         return video_path
     try:
+        from .channel_style import style_for
+
+        style = style_for(channel) if channel is not None else {}
+        strength = float(style.get("punch", 0.10))
+        grade = str(style.get("grade") or "") if on("grade") else ""
         duration = _duration(video_path)
         width, height = _size(video_path)
         words = global_words(run_dir, scene_marks)
-        punches = pick_punches(words, duration, content_type) if on("punch") else []
+        punches = pick_punches(words, duration, content_type) if on("punch") and strength > 0 else []
         callouts = pick_callouts(words, duration, content_type) if on("callouts") else []
         long = content_type == "long"
         cards = chapter_cards(lesson, run_dir, duration) if long and on("chapters") else []
         progress = long and on("progress") and duration > 60
-        if not (punches or callouts or cards or progress):
+        if not (punches or callouts or cards or progress or grade):
             print("[edit] nothing to add")
             return video_path
         folder = Path(run_dir) / "premium_edit"
@@ -283,8 +290,11 @@ def apply(video_path: Path, run_dir: Path, lesson, scene_marks: list | None, con
         fps = int(settings.video_fps)
         chain = []
         if punches:
-            chain.append(punch_filter(punches, width, height, fps))
-        chain += callout_filters(callouts, folder, width, height, content_type)
+            chain.append(punch_filter(punches, width, height, fps, strength))
+        if grade:
+            chain.append(grade)  # the channel's own colour look
+        chain += callout_filters(callouts, folder, width, height, content_type,
+                                 str(style.get("callout_bg") or "0xFFC400"), str(style.get("callout_fg") or "black"))
         chain += chapter_filters(cards, folder, width, height)
         graph = f"[0:v]{','.join(chain) if chain else 'null'}[v0]"
         out_label = "v0"
@@ -306,7 +316,7 @@ def apply(video_path: Path, run_dir: Path, lesson, scene_marks: list | None, con
         if _duration(out) < duration - 1.0:
             raise RuntimeError("the edited video came out shorter")
         out.replace(video_path)
-        print(f"[edit] {len(punches)} punch-in(s), {len(callouts)} callout(s)"
+        print(f"[edit] {style.get('name', 'default')} style: {len(punches)} punch-in(s), {len(callouts)} callout(s)"
               + (f", {len(cards)} chapter card(s)" if long else "")
               + (", progress bar" if progress else ""))
     except Exception as exc:

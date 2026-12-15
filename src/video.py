@@ -179,6 +179,11 @@ def _ass_timestamp(seconds: float) -> str:
     return f"{hours}:{minutes:02}:{secs:02}.{cs:02}"
 
 
+# The editing style of the channel being rendered (channel_style.py), set by
+# _render_and_join; captions and transitions read it.
+_ACTIVE_STYLE: dict = {}
+
+
 def _write_karaoke_ass(marks: list[tuple[str, float, float]], duration: float, out_path: Path, content_type: str = "short", pop: bool = False) -> Path | None:
     """Build an ASS subtitle where each word lights up (white -> yellow) as it is
     spoken. Returns the file path, or None if there is nothing usable to show.
@@ -193,7 +198,7 @@ def _write_karaoke_ass(marks: list[tuple[str, float, float]], duration: float, o
     # A few words on screen at a time, not the whole scene's narration: a long
     # line used to fill four rows and cover the picture. Each group stays up
     # until the next one starts, and breaks early at the end of a sentence.
-    max_words = 7 if content_type == "long" else 4
+    max_words = 7 if content_type == "long" else int(_ACTIVE_STYLE.get("words") or 4)
     groups: list[list[tuple[str, float, float]]] = [[]]
     for item in words:
         groups[-1].append(item)
@@ -222,13 +227,18 @@ def _write_karaoke_ass(marks: list[tuple[str, float, float]], duration: float, o
             next_start = group[i + 1][1] if i + 1 < len(group) else min(end, start + dur)
             hold = max(1, int(round((next_start - start) * 100)))
             safe = word.replace("{", "(").replace("}", ")").replace("\\", "")
+            if _ACTIVE_STYLE.get("upper"):
+                safe = safe.upper()
             # \kf sweeps the highlight across the word instead of snapping it on,
             # which reads as smooth motion rather than a blinking word.
             if i == strong:
                 # The group's key word (a number, a name, a strong word): bigger,
                 # yellow before it is said and orange as it is said.
-                parts.append(f"{{\\kf{hold}\\1c&H003C8CFF&\\2c&H0000E5FF&\\fscx122\\fscy122}}{safe.upper()}"
-                             f"{{\\1c&H0000E5FF&\\2c&H00FFFFFF&\\fscx100\\fscy100}} ")
+                st = _ACTIVE_STYLE
+                key_sung, key_unsung = st.get("key_sung", "&H003C8CFF"), st.get("key_unsung", "&H0000E5FF")
+                sung, unsung = st.get("sung", "&H0000E5FF"), st.get("unsung", "&H00FFFFFF")
+                parts.append(f"{{\\kf{hold}\\1c{key_sung}&\\2c{key_unsung}&\\fscx122\\fscy122}}{safe.upper()}"
+                             f"{{\\1c{sung}&\\2c{unsung}&\\fscx100\\fscy100}} ")
             else:
                 parts.append(f"{{\\kf{hold}}}{safe} ")
         spring = r"{\fscx70\fscy70\t(0,110,\fscx108\fscy108)\t(110,200,\fscx100\fscy100)}" if pop else ""
@@ -248,8 +258,11 @@ def _write_karaoke_ass(marks: list[tuple[str, float, float]], duration: float, o
         # PrimaryColour = sung (yellow), SecondaryColour = not yet sung (white).
         # Heavier face, thicker outline and a real drop shadow: captions have to
         # survive being watched on a phone over a busy photo.
-        f"Style: Kids,Arial Black,{48 if content_type == 'long' else 64},&H0000E5FF,&H00FFFFFF,&H00101010,&H96000000,"
-        f"-1,0,0,0,100,100,1,0,1,5,3,2,{160 if content_type == 'long' else 110},{160 if content_type == 'long' else 110},{100 if content_type == 'long' else 470},1\n\n"
+        f"Style: Kids,{_ACTIVE_STYLE.get('font', 'Arial Black')},"
+        f"{round((48 if content_type == 'long' else 64) * float(_ACTIVE_STYLE.get('size', 1.0)))},"
+        f"{_ACTIVE_STYLE.get('sung', '&H0000E5FF')},{_ACTIVE_STYLE.get('unsung', '&H00FFFFFF')},&H00101010,&H96000000,"
+        f"-1,0,0,0,100,100,1,0,1,5,3,2,{160 if content_type == 'long' else 110},{160 if content_type == 'long' else 110},"
+        f"{100 if content_type == 'long' else int(H * float(_ACTIVE_STYLE.get('height', 0.245)))},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
@@ -779,7 +792,8 @@ def _crossfade_join(
         for index in range(1, count):
             offset = sum(holds[:index])
             label = f"vx{index}"
-            transition_name = _TRANSITIONS[(index - 1) % len(_TRANSITIONS)]
+            names = _ACTIVE_STYLE.get("transitions") or _TRANSITIONS
+            transition_name = names[(index - 1) % len(names)]
             parts.append(
                 f"[{previous}][{index}:v]xfade=transition={transition_name}:"
                 f"duration={transition:.3f}:offset={offset:.3f}[{label}]"
@@ -1032,6 +1046,12 @@ def _render_and_join(lesson: Lesson, audio_path: Path, output_path: Path, run_di
     for the second-language copy of a video (dual_language.py)."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     scene_count = max(1, len(lesson.scenes))
+    global _ACTIVE_STYLE
+    from .channel_style import style_for
+
+    _ACTIVE_STYLE = style_for(channel) if channel is not None else {}
+    if _ACTIVE_STYLE:
+        print(f"[video] editing style: {_ACTIVE_STYLE['name']}")
     from .stock_video import plan_clip_shots, stock_video_enabled
 
     if stock_video_enabled(channel) and reuse_from is None:

@@ -75,7 +75,14 @@ def prosody_for(channel) -> dict:
 
     if is_cinematic(channel):
         return {"rate": "-12%", "pitch": "-6Hz"}
-    return {}
+    if channel is None:
+        return {}
+    # The channel's own pace: its voice_rate/voice_pitch, else its edit style's.
+    from .channel_style import style_for
+
+    style = style_for(channel)
+    return {"rate": str(getattr(channel, "voice_rate", "") or style.get("rate") or "") or None,
+            "pitch": str(getattr(channel, "voice_pitch", "") or style.get("pitch") or "") or None}
 
 
 def _communicate(text: str, voice: str, rate: str | None, pitch: str | None):

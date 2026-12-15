@@ -175,6 +175,12 @@ class Channel:
     # is ducked harder under the voice, so it fills the gaps without covering
     # the narrator.
     music_volume: float = 0.0
+    # This channel's own editing style (channel_style.py PRESETS) and any
+    # single values changed from it; speaking rate/pitch ("+4%", "-2Hz").
+    edit_style: str = ""
+    edit_style_overrides: dict | None = None
+    voice_rate: str = ""
+    voice_pitch: str = ""
     # Competitor YouTube channels (URLs or @handles). Their best-performing
     # recent topics become this channel's next video ideas, written as our
     # own original videos (competitors.py).

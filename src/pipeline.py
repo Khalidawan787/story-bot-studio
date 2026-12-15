@@ -558,7 +558,7 @@ def _run_pipeline_once(
         # bar (premium_edit.py); before the outro so they stay on the story.
         from .premium_edit import apply as premium_edit
 
-        video_path = premium_edit(video_path, run_dir, lesson, scene_marks, content_type)
+        video_path = premium_edit(video_path, run_dir, lesson, scene_marks, content_type, channel)
         if content_type == "long":
             from .end_screen import add_end_screen
 
