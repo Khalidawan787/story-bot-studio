@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import hashlib
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
@@ -598,8 +599,38 @@ def reserve_publish_slot(
             soonest = now + timedelta(minutes=45)
             local_today = now.astimezone(fixed_tz).date()
             candidate = None
+            # The owner's rule (15 Dec 2026): at most 2 releases a day per
+            # channel, even when it lists more release times. 0 = no cap.
+            try:
+                day_cap = int(os.getenv("RELEASES_PER_DAY_MAX", "2") or 0)
+            except ValueError:
+                day_cap = 2
+            per_day: dict = {}
+            day_start = datetime(local_today.year, local_today.month, local_today.day,
+                                 tzinfo=fixed_tz).astimezone(timezone.utc)
+            todays = [
+                _as_utc(str(value))
+                for (value,) in conn.execute(
+                    """
+                    SELECT DISTINCT publish_at FROM (
+                        SELECT publish_at FROM videos
+                         WHERE publish_at IS NOT NULL AND channel = ?
+                        UNION ALL
+                        SELECT publish_at FROM publish_slots WHERE channel = ?
+                    ) WHERE publish_at >= ? AND publish_at < ?
+                    """,
+                    (channel, channel, day_start.isoformat(),
+                     (now - timedelta(hours=1)).isoformat()),
+                ).fetchall()
+                if value
+            ]
+            for slot in taken + todays:
+                key = slot.astimezone(fixed_tz).date()
+                per_day[key] = per_day.get(key, 0) + 1
             for day in range(30):
                 date = local_today + timedelta(days=day)
+                if day_cap > 0 and per_day.get(date, 0) >= day_cap:
+                    continue
                 for value in sorted(fixed_times):
                     hour, minute = (int(part) for part in value.split(":", 1))
                     moment = datetime(date.year, date.month, date.day, hour, minute,
