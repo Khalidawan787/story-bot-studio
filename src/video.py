@@ -215,13 +215,22 @@ def _write_karaoke_ass(marks: list[tuple[str, float, float]], duration: float, o
         lead = int(round((group[0][1] - begin) * 100))
         if lead > 0:
             parts.append(f"{{\\k{lead}}}")
+        from .premium_edit import emphasis_index
+
+        strong = emphasis_index(group)
         for i, (word, start, dur) in enumerate(group):
             next_start = group[i + 1][1] if i + 1 < len(group) else min(end, start + dur)
             hold = max(1, int(round((next_start - start) * 100)))
             safe = word.replace("{", "(").replace("}", ")").replace("\\", "")
             # \kf sweeps the highlight across the word instead of snapping it on,
             # which reads as smooth motion rather than a blinking word.
-            parts.append(f"{{\\kf{hold}}}{safe} ")
+            if i == strong:
+                # The group's key word (a number, a name, a strong word): bigger,
+                # yellow before it is said and orange as it is said.
+                parts.append(f"{{\\kf{hold}\\1c&H003C8CFF&\\2c&H0000E5FF&\\fscx122\\fscy122}}{safe.upper()}"
+                             f"{{\\1c&H0000E5FF&\\2c&H00FFFFFF&\\fscx100\\fscy100}} ")
+            else:
+                parts.append(f"{{\\kf{hold}}}{safe} ")
         spring = r"{\fscx70\fscy70\t(0,110,\fscx108\fscy108)\t(110,200,\fscx100\fscy100)}" if pop else ""
         events.append((begin, end, spring + "".join(parts).rstrip()))
 
@@ -731,7 +740,10 @@ def _encode_scene(scene: Scene, duration: float, output_path: Path, run_dir: Pat
     return output_path
 
 
-_TRANSITIONS = ["fade", "smoothleft", "fade", "smoothup", "fade", "smoothright", "fade", "circleopen"]
+# Varied on purpose: a plain fade between moves, a zoom, a whip (hblur), a
+# slide, a quick glitch (pixelize). All exist in ffmpeg 4.4 and later.
+_TRANSITIONS = ["fade", "smoothleft", "zoomin", "fade", "hblur", "slideup", "fade",
+                "circleopen", "pixelize", "smoothright", "fade", "wipeleft"]
 
 
 def _crossfade_join(

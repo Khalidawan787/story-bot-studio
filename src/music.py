@@ -165,8 +165,13 @@ def add_background_music(video_path: Path, run_dir: Path, seed_text: str = "",
         return video_path
 
     duration = _media_duration(video_path)
-    music_path, looped = _music_for(run_dir, duration, seed_text or run_dir.name, channel, lesson)
+    # One second spare, so the music can start a little way in (beat alignment).
+    music_path, looped = _music_for(run_dir, duration + 1.0, seed_text or run_dir.name, channel, lesson)
     mixed_path = run_dir / "video_with_music.mp4"
+    # Start the music where its beats land on the scene cuts (premium_edit.py).
+    from .premium_edit import music_offset, scene_cuts
+
+    offset = music_offset(music_path, scene_cuts(run_dir))
 
     own_level = float(getattr(channel, "music_volume", 0) or 0)
     volume = own_level or settings.background_music_volume
@@ -212,6 +217,7 @@ def add_background_music(video_path: Path, run_dir: Path, seed_text: str = "",
             str(video_path),
             # An owner's track is repeated until the video ends (-shortest cuts it).
             *(["-stream_loop", "-1"] if looped else []),
+            *(["-ss", f"{offset:.3f}"] if offset else []),
             "-i",
             str(music_path),
             "-filter_complex",

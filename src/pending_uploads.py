@@ -136,7 +136,19 @@ def _env_suffix(value: str) -> str:
 
 
 def upload_limit_for_channel(channel_id: str, account_id: str | None = None) -> int:
-    """Daily upload cap for one YouTube account of one channel.
+    """Daily upload cap for one YouTube account of one channel, never above the
+    owner's ceiling (UPLOAD_DAILY_CEILING_PER_CHANNEL, default 2; 0 = none):
+    one or two good videos a day, not four."""
+    limit = _configured_upload_limit(channel_id, account_id)
+    ceiling = _env_int("UPLOAD_DAILY_CEILING_PER_CHANNEL")
+    ceiling = 2 if ceiling is None else ceiling
+    if ceiling <= 0:
+        return limit
+    return ceiling if limit <= 0 else min(limit, ceiling)
+
+
+def _configured_upload_limit(channel_id: str, account_id: str | None = None) -> int:
+    """Daily upload cap for one YouTube account of one channel, from the settings.
 
     Each connected account gets its own budget, because each is a separate
     YouTube channel. Set a per-account cap with

@@ -523,6 +523,11 @@ def _run_pipeline_once(
                     marks = display_marks(marks, scene.line)
             else:
                 path, marks = generate_voice(scene.speech or scene.line, out, voice=voice, **prosody), None
+            if not completed_clip.exists():
+                # Long pauses in the voice are shortened; the word times move with them.
+                from .premium_edit import tighten_voice
+
+                marks = tighten_voice(path, marks)
             scene_audio_paths.append(path)
             scene_marks.append(marks)
         full_voice = run_dir / "voice.mp3"
@@ -549,6 +554,11 @@ def _run_pipeline_once(
                 video_path = add_presenter(video_path, run_dir, channel, content_type)
             except Exception as exc:
                 print(f"[presenter] left out of this video: {exc}")
+        # Punch-ins, callouts and, on long videos, chapter cards and a progress
+        # bar (premium_edit.py); before the outro so they stay on the story.
+        from .premium_edit import apply as premium_edit
+
+        video_path = premium_edit(video_path, run_dir, lesson, scene_marks, content_type)
         if content_type == "long":
             from .end_screen import add_end_screen
 
