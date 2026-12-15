@@ -443,6 +443,12 @@ def _clip_filter(duration: float, content_type: str = "short", edge_fades: bool 
 
 def _scene_clip(scene: Scene, duration: float, output_path: Path, run_dir: Path, channel, content_type: str) -> Path | None:
     """A stock video clip for this scene, or None to use a still image."""
+    # A real AI clip from a GPU (gpu_animation.py), when that is switched on.
+    from .gpu_animation import scene_clip as gpu_scene_clip
+
+    made = gpu_scene_clip(scene, output_path, run_dir, channel, content_type)
+    if made is not None:
+        return made
     from .stock_video import fetch_scene_clip, stock_video_enabled
 
     if not stock_video_enabled(channel):
