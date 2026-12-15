@@ -677,6 +677,22 @@ def _run_pipeline_once(
     if qa.verdict == "blocked":
         quality_report = {**quality_report, "passed": False,
                           "issues": [*quality_report.get("issues", []), summary_line(qa)]}
+    if qa.verdict == "review":
+        # No video waits for a person (auto_review.py): the bot decides here.
+        from .auto_review import WHO, qa_rejects
+        from .video_qa import decide as qa_decide
+
+        qa_why = qa_rejects(qa.issues)
+        try:
+            qa_decide(qa_id, "reject" if qa_why else "approve", who=WHO,
+                      note="; ".join(qa_why)[:300] or "passed the bot's policy rules")
+        except Exception as exc:
+            print(f"[auto-review] QA decision not saved: {exc}")
+        print(f"[auto-review] QA review -> {'rejected: ' + '; '.join(qa_why)[:200] if qa_why else 'approved'}")
+        if qa_why:
+            quality_report = {**quality_report, "passed": False, "issues": [
+                *quality_report.get("issues", []),
+                "Rejected by the bot (unverified claims): " + "; ".join(qa_why)[:400]]}
 
     try:
         from .learning import record_visuals
@@ -685,7 +701,7 @@ def _run_pipeline_once(
     except Exception as exc:
         print(f"[learning] visuals not recorded: {exc}")
     # YouTube Partner Program check (policy_check.py): templated or misleading
-    # videos are what gets a channel refused, so the serious cases wait for a person.
+    # videos are what gets a channel refused, so the bot rejects the serious cases itself.
     policy_hold = False
     if channel is not None:
         try:
@@ -694,15 +710,19 @@ def _run_pipeline_once(
             policy = check_video(lesson, channel, content_type, run_dir=run_dir, metadata=metadata,
                                  thumbnail_path=thumbnail_path, narration_seconds=narration_seconds, job_id=job_id)
             metadata["contains_synthetic_media"] = policy["contains_synthetic_media"]
-            serious = [r for r in policy["reasons"] if r["level"] == "block"
-                       or r["code"] in ("fiction_as_fact", "misleading_title", "similar_script")]
+            from .auto_review import policy_rejects
+
+            serious = policy_rejects(policy["reasons"])
             print(f"[policy] {policy['verdict']}: "
                   + "; ".join(r["text"] for r in policy["reasons"] if r["level"] != "note")[:300])
-            if policy["verdict"] == "block":
+            # Strict and automatic (auto_review.py): every serious policy
+            # finding rejects the video; nothing waits for a person.
+            if serious:
                 quality_report = {**quality_report, "passed": False, "issues": [
                     *quality_report.get("issues", []),
-                    "Policy: " + "; ".join(r["text"] for r in policy["reasons"] if r["level"] == "block")]}
-            policy_hold = bool(serious) and policy["verdict"] != "block"
+                    "Rejected by the bot (YouTube policy): " + "; ".join(serious)[:400]]}
+                print("[auto-review] policy -> rejected: " + "; ".join(serious)[:200])
+            policy_hold = False
         except Exception as exc:
             print(f"[policy] check skipped: {exc}")
 
@@ -710,8 +730,9 @@ def _run_pipeline_once(
     # (Story Bot Studio, the owner's decision 2026-12-02). Policy holds stay.
     if qa.verdict == "review":
         print("[qa] review items: the video still goes up (owner's rule); see the QA report")
-    approval_required = upload and quality_report["passed"] and (
-        policy_hold or (not is_daily and approval_mode_enabled(channel_id)))
+    # The owner's rule (15 Dec 2026): no approval step. The bot has already
+    # uploaded-or-rejected above (auto_review.py), so nothing is held.
+    approval_required = False
     # There is no timed upload queue: a rendered video uploads straight away,
     # limited only by this channel's own daily budget. YouTube then keeps it
     # private until its scheduled publish time. The `queue` argument is kept so

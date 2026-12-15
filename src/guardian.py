@@ -304,16 +304,17 @@ def watch_videos(channel) -> list[Finding]:
             done = f"retry failed: {str(exc)[:150]}"
         out.append(Finding(f"stuck:{r['id']}", channel.id, "videos", "warn",
                            f"Waiting to upload for {age.days} days: {r['title'][:60]}", (r["error"] or "")[:300], done=done))
-    for r in _videos_rows("""SELECT id, title, created_at FROM videos WHERE channel = ? AND status = 'awaiting_approval'
-                             AND hidden_at IS NULL""", (channel.id,)):
-        try:
-            age = now - datetime.fromisoformat(r["created_at"]).astimezone(timezone.utc)
-        except Exception:
-            continue
-        if age >= APPROVAL_REMIND_AFTER:
-            out.append(Finding(f"approve:{r['id']}", channel.id, "videos", "warn",
-                               f"Waiting for your approval for {age.days} day(s): {r['title'][:60]}",
-                               "Approve or reject it in Video QA (or the Telegram message)."))
+    # No approval step any more (auto_review.py): anything still waiting from
+    # an older build is decided by the bot now, uploaded or rejected.
+    try:
+        from .auto_review import sweep
+
+        for line in sweep(channel.id):
+            out.append(Finding(f"auto-review:{line.split(':', 1)[0]}", channel.id, "videos", "info",
+                               "Decided by the bot: " + line[:120], done=line[:200]))
+    except Exception as exc:
+        out.append(Finding("auto-review", channel.id, "videos", "warn", "Bot review of held videos failed",
+                           str(exc)[:200]))
     return out
 
 

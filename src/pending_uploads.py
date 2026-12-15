@@ -728,7 +728,8 @@ def _qa_gate(video_id: int, row, lesson, channel, video_path: Path, metadata: di
             major INTEGER, minor INTEGER, report TEXT, created_at TEXT,
             decision TEXT, decided_by TEXT, decided_at TEXT, note TEXT)""")
         done = conn.execute(
-            "SELECT verdict, decision FROM video_qa WHERE video_id = ? ORDER BY id DESC LIMIT 1", (video_id,),
+            "SELECT verdict, decision, id, report FROM video_qa WHERE video_id = ? ORDER BY id DESC LIMIT 1",
+            (video_id,),
         ).fetchone()
     finally:
         conn.close()
@@ -747,6 +748,30 @@ def _qa_gate(video_id: int, row, lesson, channel, video_path: Path, metadata: di
             return None
     else:
         verdict, line = done[0], f"QA {done[0]} (see the Video QA tab)"
+    if verdict == "review":
+        # No approval step (auto_review.py): the bot uploads or rejects it now.
+        import json as _json
+
+        from .auto_review import WHO, qa_rejects
+        from .video_qa import decide as qa_decide
+
+        if done is None:
+            issues, this_id = qa.issues, qa_id
+        else:
+            try:
+                issues = _json.loads(done[3] or "{}").get("issues", [])
+            except Exception:
+                issues = []
+            this_id = int(done[2])
+        why = qa_rejects(issues)
+        try:
+            qa_decide(this_id, "reject" if why else "approve", who=WHO,
+                      note="; ".join(why)[:300] or "passed the bot's policy rules")
+        except Exception as exc:
+            print(f"[auto-review] QA decision not saved: {exc}")
+        if not why:
+            return None
+        verdict, line = "blocked", "Rejected by the bot (unverified claims): " + "; ".join(why)
     status = "quality_failed" if verdict == "blocked" else "awaiting_approval"
     if done is None:
         try:
