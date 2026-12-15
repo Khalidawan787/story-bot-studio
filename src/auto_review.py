@@ -4,8 +4,17 @@ The owner's rule (15 Dec 2026): no approval step, on the dashboard or in
 Telegram. Every finished video is either uploaded or rejected by the bot,
 and the policy side is strict: anything YouTube could read as misleading,
 templated, copied or unverified is rejected, never uploaded "to be safe".
-A rejected video is simply not published (status quality_failed); the
-channel's next run makes a new one.
+A rejected video is never published as it is. It is re-edited first:
+
+  1. Title only (clickbait, misleading title, title the script does not
+     cover): a new honest title is written from the script and the policy
+     check runs again, at most TITLE_TRIES times, inside the same run.
+  2. Anything else, or a title that still fails: pipeline.run_pipeline
+     makes one new copy on the same subject (a new script, told exactly why
+     the first one was rejected; the reasons are kept in auto_review.json in
+     the run folder), and that copy goes through every check again.
+  If the new copy is rejected too, nothing is uploaded; the channel's next
+  run makes another video.
 
 What rejects a video
 --------------------
@@ -34,6 +43,9 @@ POLICY_REJECT = {
     "similar_script", "thin_narration", "thin_narration_over_stock", "title_script_mismatch",
 }
 QA_REJECT_CHECKS = {"facts"}
+TITLE_CODES = {"clickbait", "misleading_title", "title_script_mismatch"}
+TITLE_TRIES = 2
+NOTES_FILE = "auto_review.json"
 WHO = "bot"
 
 
@@ -56,6 +68,68 @@ def qa_rejects(issues) -> list[str]:
     return [str(_get(i, "message") or _get(i, "check"))
             for i in issues or []
             if _get(i, "severity") == "review" and _get(i, "check") in QA_REJECT_CHECKS]
+
+
+def title_fixable(reasons) -> bool:
+    """True when every finding that stops the video is about its title."""
+    codes = {_get(r, "code") for r in reasons or []
+             if _get(r, "level") == "block" or (_get(r, "level") == "review" and _get(r, "code") in POLICY_REJECT)}
+    return bool(codes) and codes <= TITLE_CODES
+
+
+def honest_title(title: str, script: str, channel, problems: list[str] | None = None) -> str | None:
+    """A new title that only promises what the narration delivers, or None.
+
+    It must pass the same rules the policy check applies: no clickbait words,
+    ALL-CAPS or repeated punctuation, and most of its words in the script."""
+    from .genre_topics import _script_json
+    from .policy_check import _clickbait, _title_overlap, clean_title
+
+    suffix = title.split(" | ", 1)[1].strip() if " | " in title else ""
+    prompt = (
+        f"A YouTube video on the channel '{getattr(channel, 'name', '')}' was stopped before upload because of "
+        f"its title: {'; '.join(problems or []) or 'the title does not match the video'}.\n"
+        f"OLD TITLE: {clean_title(title)}\n"
+        f"NARRATION:\n{script[:3000]}\n\n"
+        "Write one new title, at most 70 characters, that:\n"
+        "- promises only what the narration actually shows and answers;\n"
+        "- uses the narration's own key words (names, places, the main thing it explains);\n"
+        "- is curious and specific, but has no clickbait words (shocking, insane, you won't believe, exposed, "
+        "the truth about, ...), no ALL-CAPS words, no '!!' or '??', no emoji;\n"
+        "- states nothing as fact that the narration does not.\n"
+        'Return JSON: {"title": "..."}'
+    )
+    try:
+        data = _script_json(prompt)
+    except Exception as exc:
+        print(f"[auto-review] title re-edit failed: {exc}")
+        return None
+    new = str(data.get("title", "") if isinstance(data, dict) else "").strip().strip('"').strip()
+    if suffix and " | " not in new:
+        new = f"{new} | {suffix}"
+    if not new or len(new) > 100 or new == title or _clickbait(new) or _title_overlap(new, script) < 0.6:
+        return None
+    return new
+
+
+def remember(run_dir, reasons: list[str]) -> None:
+    """Keep why the bot rejected this copy, for the remake's script writer."""
+    try:
+        from pathlib import Path
+
+        Path(run_dir, NOTES_FILE).write_text(json.dumps({"rejected": reasons}, ensure_ascii=False, indent=2),
+                                             encoding="utf-8")
+    except Exception:
+        pass
+
+
+def remembered(run_dir) -> list[str]:
+    try:
+        from pathlib import Path
+
+        return list(json.loads(Path(run_dir, NOTES_FILE).read_text(encoding="utf-8")).get("rejected", []))
+    except Exception:
+        return []
 
 
 def _conn():

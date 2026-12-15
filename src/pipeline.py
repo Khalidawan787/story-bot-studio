@@ -432,8 +432,16 @@ def _remake_plan(run_dir: Path, lesson: Lesson, channel, content_type: str):
         report = {}
     issues = [i for i in report.get("issues", []) if i.get("severity") in ("critical", "major")]
     critical = {i.get("check") for i in issues if i.get("severity") == "critical"}
-    notes = "; ".join(f"[{i.get('severity')}] {i.get('message', '')} {i.get('fix', '')}".strip()
-                      for i in issues)[:1500] or "the video did not pass its quality checks"
+    from .auto_review import remembered
+
+    policy_notes = remembered(run_dir)
+    notes = "; ".join([*(f"[{i.get('severity')}] {i.get('message', '')} {i.get('fix', '')}".strip()
+                         for i in issues),
+                       *(f"[YouTube policy] {why}" for why in policy_notes)])[:1500] \
+        or "the video did not pass its quality checks"
+    if policy_notes:
+        notes += (" Keep it original and honest: every claim must be real and checkable, the title must "
+                  "promise only what the narration delivers, and the script must not repeat an earlier video.")
     run_dir = Path(run_dir)
     if critical and critical <= {"render"}:
         for leftover in run_dir.glob("*.mp4"):
@@ -690,6 +698,9 @@ def _run_pipeline_once(
             print(f"[auto-review] QA decision not saved: {exc}")
         print(f"[auto-review] QA review -> {'rejected: ' + '; '.join(qa_why)[:200] if qa_why else 'approved'}")
         if qa_why:
+            from .auto_review import remember
+
+            remember(run_dir, ["Claims that could not be checked against a source: " + w for w in qa_why])
             quality_report = {**quality_report, "passed": False, "issues": [
                 *quality_report.get("issues", []),
                 "Rejected by the bot (unverified claims): " + "; ".join(qa_why)[:400]]}
@@ -715,9 +726,29 @@ def _run_pipeline_once(
             serious = policy_rejects(policy["reasons"])
             print(f"[policy] {policy['verdict']}: "
                   + "; ".join(r["text"] for r in policy["reasons"] if r["level"] != "note")[:300])
+            # Re-edit before rejecting (auto_review.py): a title problem gets
+            # a new honest title and the check runs again, in this same run.
+            from .auto_review import TITLE_TRIES, honest_title, remember, title_fixable
+
+            for attempt in range(TITLE_TRIES):
+                if not serious or not title_fixable(policy["reasons"]):
+                    break
+                script_text = " ".join(str(getattr(s, "line", "") or "") for s in lesson.scenes)
+                new_title = honest_title(str(metadata.get("title", "")), script_text, channel, serious)
+                if not new_title:
+                    break
+                print(f"[auto-review] re-edit {attempt + 1}/{TITLE_TRIES}: title "
+                      f"'{metadata.get('title')}' -> '{new_title}'")
+                metadata["title"] = new_title
+                policy = check_video(lesson, channel, content_type, run_dir=run_dir, metadata=metadata,
+                                     thumbnail_path=thumbnail_path, narration_seconds=narration_seconds,
+                                     job_id=job_id)
+                metadata["contains_synthetic_media"] = policy["contains_synthetic_media"]
+                serious = policy_rejects(policy["reasons"])
             # Strict and automatic (auto_review.py): every serious policy
-            # finding rejects the video; nothing waits for a person.
+            # finding left rejects this copy; run_pipeline then remakes it once.
             if serious:
+                remember(run_dir, serious)
                 quality_report = {**quality_report, "passed": False, "issues": [
                     *quality_report.get("issues", []),
                     "Rejected by the bot (YouTube policy): " + "; ".join(serious)[:400]]}

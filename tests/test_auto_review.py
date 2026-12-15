@@ -48,6 +48,30 @@ class AutoReviewTest(unittest.TestCase):
         finally:
             object.__setattr__(settings, "db_path", old)
 
+    def test_title_reedit(self):
+        from unittest import mock
+        from types import SimpleNamespace
+
+        title_only = [{"level": "review", "code": "clickbait", "text": "x"},
+                      {"level": "note", "code": "same_music", "text": "y"}]
+        self.assertTrue(auto_review.title_fixable(title_only))
+        self.assertFalse(auto_review.title_fixable(title_only + [{"level": "review", "code": "similar_script",
+                                                                   "text": "z"}]))
+        script = "The Visigoths under Alaric entered Rome in 410 and sacked the city for three days."
+        ch = SimpleNamespace(name="Atlas")
+        with mock.patch("src.genre_topics._script_json",
+                        return_value={"title": "How Alaric's Visigoths Sacked Rome in 410"}):
+            self.assertEqual(auto_review.honest_title("SHOCKING Rome!! | Atlas History", script, ch),
+                             "How Alaric's Visigoths Sacked Rome in 410 | Atlas History")
+        with mock.patch("src.genre_topics._script_json", return_value={"title": "You Won't Believe Rome"}):
+            self.assertIsNone(auto_review.honest_title("Old", script, ch))
+
+    def test_reasons_kept_for_remake(self):
+        d = Path(tempfile.mkdtemp())
+        auto_review.remember(d, ["bad title"])
+        self.assertEqual(auto_review.remembered(d), ["bad title"])
+        self.assertEqual(auto_review.remembered(Path(tempfile.mkdtemp())), [])
+
 
 if __name__ == "__main__":
     unittest.main()
